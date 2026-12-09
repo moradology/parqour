@@ -9,6 +9,13 @@ pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 pub const MAX_FOOTER_METADATA_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum Parquet schema nesting depth below the root message element.
 pub const MAX_SCHEMA_DEPTH: usize = 128;
+/// Maximum aggregate bytes of materialized leaf schema paths (`LeafColumn::path`) per footer.
+///
+/// Every leaf owns a copy of its full ancestor path, so a long shared ancestor name
+/// multiplies by the leaf count. The serialized footer cap does not bound that product;
+/// this budget does. Each leaf is charged its path component bytes plus one `String`
+/// header per component.
+pub const MAX_SCHEMA_PATH_BYTES: usize = 32 * 1024 * 1024;
 pub const SPECULATIVE_FOOTER_BYTES: u64 = 65536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -562,6 +569,26 @@ pub enum FooterParse {
     NeedBytes { offset: u64, length: u64 },
 }
 
+/// Shared footer-size limit applied by every metadata entry point.
+fn check_footer_len(meta_len: usize) -> Result<(), ParquetError> {
+    if meta_len == 0 || meta_len > MAX_FOOTER_METADATA_BYTES {
+        return Err(ParquetError::Format(format!(
+            "invalid Parquet footer length {meta_len} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that a fetched footer buffer is exactly the `expected` length requested.
+pub(crate) fn check_fetched_footer_len(actual: usize, expected: u64) -> Result<(), ParquetError> {
+    if actual as u64 != expected {
+        return Err(ParquetError::Format(format!(
+            "fetched Parquet footer is {actual} bytes, expected exactly {expected}"
+        )));
+    }
+    Ok(())
+}
+
 /// Parse a Parquet `FileMetaData` from a suffix slice `tail` ending at `file_size`.
 pub fn parse_footer_from_tail(tail: &[u8], file_size: u64) -> Result<FooterParse, ParquetError> {
     if file_size < 12 {
@@ -581,11 +608,7 @@ pub fn parse_footer_from_tail(tail: &[u8], file_size: u64) -> Result<FooterParse
         .try_into()
         .map_err(|_| ParquetError::Format("Parquet tail buffer < 8 bytes".into()))?;
     let meta_len = u32::from_le_bytes(len_bytes) as usize;
-    if meta_len == 0 || meta_len > MAX_FOOTER_METADATA_BYTES {
-        return Err(ParquetError::Format(format!(
-            "invalid Parquet footer length {meta_len} bytes"
-        )));
-    }
+    check_footer_len(meta_len)?;
     let needed_tail = meta_len
         .checked_add(8)
         .ok_or_else(|| ParquetError::Format("footer length overflow".into()))?;
@@ -605,7 +628,12 @@ pub fn parse_footer_from_tail(tail: &[u8], file_size: u64) -> Result<FooterParse
     Ok(FooterParse::Complete(meta))
 }
 
+/// Parse a Thrift-encoded Parquet `FileMetaData` (the footer body without length or magic).
+///
+/// Rejects inputs larger than [`MAX_FOOTER_METADATA_BYTES`], the same limit
+/// [`parse_footer_from_tail`] enforces on the declared footer length.
 pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
+    check_footer_len(bytes.len())?;
     let mut r = CompactReader::new(bytes);
     let mut version = 0i32;
     let mut schema = Vec::new();
@@ -1069,14 +1097,18 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
     });
     let mut idx = 1usize;
     let mut path: Vec<String> = Vec::new();
+    // Bytes of the current ancestor path (names + one `String` header per component).
+    let mut path_bytes = 0usize;
+    // Aggregate bytes charged across every materialized leaf path.
+    let mut total_path_bytes = 0usize;
     let mut leaves = Vec::new();
 
     while let Some(top) = stack.last_mut() {
         if top.remaining_children == 0 {
             let pushed_name = top.pushed_name;
             stack.pop();
-            if pushed_name {
-                path.pop();
+            if pushed_name && let Some(name) = path.pop() {
+                path_bytes -= name.len() + size_of::<String>();
             }
             continue;
         }
@@ -1117,6 +1149,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                     "Parquet schema nesting depth exceeds limit {MAX_SCHEMA_DEPTH}"
                 )));
             }
+            path_bytes += elem.name.len() + size_of::<String>();
             path.push(elem.name.clone());
             stack.push(SchemaFrame {
                 remaining_children: n_kids as usize,
@@ -1125,6 +1158,15 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                 pushed_name: true,
             });
         } else if let Some(ptype) = elem.physical_type {
+            let leaf_path_bytes = path_bytes + elem.name.len() + size_of::<String>();
+            total_path_bytes = total_path_bytes
+                .checked_add(leaf_path_bytes)
+                .filter(|&t| t <= MAX_SCHEMA_PATH_BYTES)
+                .ok_or_else(|| {
+                    ParquetError::Format(format!(
+                        "Parquet schema leaf paths exceed aggregate limit {MAX_SCHEMA_PATH_BYTES} bytes"
+                    ))
+                })?;
             path.push(elem.name.clone());
             let leaf_index = leaves.len();
             leaves.push(LeafColumn {
@@ -1346,3 +1388,5 @@ mod compression_codec_tests;
 
 #[cfg(test)]
 mod schema_depth_tests;
+#[cfg(test)]
+mod schema_path_tests;

@@ -83,8 +83,9 @@ pub use geoparquet::{
 pub use metadata::{
     ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, Encoding,
     FileMetaData, FooterParse, LeafColumn, LogicalType, MAX_FOOTER_METADATA_BYTES,
-    MAX_SCHEMA_DEPTH, PARQUET_MAGIC, PhysicalType, Repetition, RowGroupMetaData,
-    SPECULATIVE_FOOTER_BYTES, SchemaElement, TimeUnit, parse_file_metadata, parse_footer_from_tail,
+    MAX_SCHEMA_DEPTH, MAX_SCHEMA_PATH_BYTES, PARQUET_MAGIC, PhysicalType, Repetition,
+    RowGroupMetaData, SPECULATIVE_FOOTER_BYTES, SchemaElement, TimeUnit, parse_file_metadata,
+    parse_footer_from_tail,
 };
 pub use range::ByteRange;
 
@@ -159,6 +160,9 @@ pub fn footer_tail_range(file_size: u64, max_tail_bytes: u64) -> (u64, u64) {
 
 /// Parse a Parquet [`FileMetaData`] from a speculative `tail` slice, calling
 /// `fetch_range(offset, length)` when the Thrift footer metadata extends earlier than `tail`.
+///
+/// The fetched buffer must be exactly `length` bytes; shorter or longer responses are
+/// rejected with [`ParquetError::Format`].
 pub async fn parse_footer_with_fetch<B, E, F, Fut>(
     tail: &[u8],
     file_size: u64,
@@ -174,7 +178,9 @@ where
         Ok(FooterParse::Complete(meta)) => Ok(meta),
         Ok(FooterParse::NeedBytes { offset, length }) => {
             let meta_bytes = fetch_range(offset, length).await?;
-            parse_file_metadata(meta_bytes.as_ref()).map_err(map_parquet_err)
+            metadata::check_fetched_footer_len(meta_bytes.as_ref().len(), length)
+                .and_then(|()| parse_file_metadata(meta_bytes.as_ref()))
+                .map_err(map_parquet_err)
         }
         Err(e) => Err(map_parquet_err(e)),
     }
@@ -432,6 +438,14 @@ fn decode_row_group_leaves_inner<B: AsRef<[u8]>>(
         if leaf.max_rep_level == 0 && cm.num_values != rg.num_rows {
             return Err(ParquetError::Format(format!(
                 "Parquet scalar column '{}' num_values {} does not match row group num_rows {}",
+                leaf.path.join("."),
+                cm.num_values,
+                rg.num_rows
+            )));
+        }
+        if leaf.max_rep_level > 0 && cm.num_values < rg.num_rows {
+            return Err(ParquetError::Format(format!(
+                "Parquet repeated column '{}' num_values {} is less than row group num_rows {}",
                 leaf.path.join("."),
                 cm.num_values,
                 rg.num_rows

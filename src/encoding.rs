@@ -31,18 +31,53 @@ pub const MAX_PAGE_VALUES: usize = 4 * 1024 * 1024;
 /// Maximum number of values allowed in a single Parquet column chunk.
 pub const MAX_COLUMN_CHUNK_VALUES: usize = 16 * 1024 * 1024;
 
-/// Validate that a decoded non-repeated (scalar) column produced exact row-group cardinality (#1688).
+/// Count the top-level rows implied by a repeated column's repetition levels.
+///
+/// Every row begins with a `rep_level == 0` entry, so a non-empty column whose first
+/// entry is non-zero is corrupt.
+pub(crate) fn repeated_row_count(rep_levels: &[u16]) -> Result<usize, ParquetError> {
+    if rep_levels.first().is_some_and(|&r| r != 0) {
+        return Err(ParquetError::Format(
+            "repeated column does not start a row (first repetition level != 0)".into(),
+        ));
+    }
+    Ok(rep_levels.iter().filter(|&&r| r == 0).count())
+}
+
+/// Validate that a decoded column produced exact row-group cardinality (#1688).
+///
+/// Scalar leaves must have one slot per row. Repeated leaves must start exactly
+/// `row_group_num_rows` rows (entries with `rep_level == 0`) and carry one repetition
+/// level per definition level.
 pub(crate) fn validate_scalar_cardinality(
     leaf: &LeafColumn,
     decoded: &DecodedColumn,
     row_group_num_rows: i64,
 ) -> Result<(), ParquetError> {
-    if leaf.max_rep_level == 0 && decoded.def_levels.len() as i64 != row_group_num_rows {
+    if leaf.max_rep_level == 0 {
+        if decoded.def_levels.len() as i64 != row_group_num_rows {
+            return Err(ParquetError::Format(format!(
+                "Parquet scalar column '{}' decoded {} slots, expected {} rows",
+                leaf.path.join("."),
+                decoded.def_levels.len(),
+                row_group_num_rows
+            )));
+        }
+        return Ok(());
+    }
+    if decoded.rep_levels.len() != decoded.def_levels.len() {
         return Err(ParquetError::Format(format!(
-            "Parquet scalar column '{}' decoded {} slots, expected {} rows",
+            "Parquet repeated column '{}' has {} repetition levels for {} definition levels",
             leaf.path.join("."),
-            decoded.def_levels.len(),
-            row_group_num_rows
+            decoded.rep_levels.len(),
+            decoded.def_levels.len()
+        )));
+    }
+    let rows = repeated_row_count(&decoded.rep_levels)?;
+    if rows as i64 != row_group_num_rows {
+        return Err(ParquetError::Format(format!(
+            "Parquet repeated column '{}' decoded {rows} rows, expected {row_group_num_rows}",
+            leaf.path.join("."),
         )));
     }
     Ok(())
@@ -314,6 +349,9 @@ impl DecodedColumn {
 
     /// Group a repeated leaf column (`max_rep_level == 1`, e.g. `MAP` key or value leaf) into
     /// one `Vec<Option<String>>` per top-level row.
+    ///
+    /// Returns [`ParquetError::Format`] unless the repetition levels encode exactly
+    /// `num_rows` rows.
     pub fn into_row_grouped_strings(
         self,
         num_rows: usize,
@@ -323,6 +361,9 @@ impl DecodedColumn {
     }
 
     /// Group nested strings, retaining a slot whenever the repeated entry itself is defined.
+    ///
+    /// Returns [`ParquetError::Format`] unless the repetition levels encode exactly
+    /// `num_rows` rows; the check runs before any row storage is allocated.
     pub fn into_row_grouped_strings_at(
         self,
         num_rows: usize,
@@ -331,7 +372,23 @@ impl DecodedColumn {
         let TypedValues::ByteArray(raw) = self.values else {
             return Err(ParquetError::Format("expected BYTE_ARRAY column".into()));
         };
-        let mut rows: Vec<Vec<Option<String>>> = Vec::with_capacity(num_rows);
+        if self.rep_levels.len() != self.def_levels.len() {
+            return Err(ParquetError::Format(format!(
+                "repeated column has {} repetition levels for {} definition levels",
+                self.rep_levels.len(),
+                self.def_levels.len()
+            )));
+        }
+        // Validate the caller's row count against the rows the levels actually encode
+        // before allocating, so an untrusted `num_rows` can neither over-allocate nor
+        // silently pad or truncate.
+        let observed = repeated_row_count(&self.rep_levels)?;
+        if observed != num_rows {
+            return Err(ParquetError::Format(format!(
+                "repeated column encodes {observed} rows, expected {num_rows}"
+            )));
+        }
+        let mut rows: Vec<Vec<Option<String>>> = Vec::with_capacity(observed);
         let mut vi = 0usize;
         for (i, (&d, &rep)) in self.def_levels.iter().zip(&self.rep_levels).enumerate() {
             if i == 0 || rep == 0 {
@@ -350,9 +407,6 @@ impl DecodedColumn {
             {
                 cur.push(None);
             }
-        }
-        while rows.len() < num_rows {
-            rows.push(Vec::new());
         }
         Ok(rows)
     }
