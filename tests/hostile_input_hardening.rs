@@ -1,7 +1,7 @@
 //! Regression tests for hostile-input hardening (issue #2, findings 2 and 3).
 
 use mini_parquet::{
-    ByteRange, DecodedColumn, FooterParse, ParquetError, ParquetFile, TypedValues,
+    ByteRange, DecodedColumn, FooterParse, MAX_ROW_GROUPS, ParquetError, ParquetFile, TypedValues,
     decode_row_group_leaves_from_slice, parse_footer_from_tail, parse_footer_with_fetch,
 };
 
@@ -192,4 +192,33 @@ fn parse_footer_with_fetch_requires_exact_response_length() {
     assert_eq!(run(0, false).unwrap().num_rows, 4);
     assert!(run(0, true).is_err());
     assert!(run(32, false).is_err());
+}
+
+// --- Row-group count amplification ---------------------------------------------------------
+
+fn footer_with_empty_row_groups(count: usize) -> Vec<u8> {
+    let mut b = vec![0x49, 0xFC]; // field 4 (row_groups): list; long-form header, struct elems
+    let mut n = count;
+    while n >= 0x80 {
+        b.push((n as u8 & 0x7F) | 0x80);
+        n >>= 7;
+    }
+    b.push(n as u8);
+    b.resize(b.len() + count, 0); // each empty row group is a lone STOP byte
+    b.push(0); // end of FileMetaData
+    b
+}
+
+#[test]
+fn footer_rejects_row_group_count_above_limit() {
+    let err = mini_parquet::parse_file_metadata(&footer_with_empty_row_groups(MAX_ROW_GROUPS + 1))
+        .unwrap_err();
+    assert!(err.to_string().contains("row group count"), "{err}");
+}
+
+#[test]
+fn footer_accepts_row_group_count_at_limit() {
+    let meta =
+        mini_parquet::parse_file_metadata(&footer_with_empty_row_groups(MAX_ROW_GROUPS)).unwrap();
+    assert_eq!(meta.row_groups.len(), MAX_ROW_GROUPS);
 }

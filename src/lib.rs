@@ -82,7 +82,7 @@ pub use geoparquet::{
 };
 pub use metadata::{
     ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, Encoding,
-    FileMetaData, FooterParse, LeafColumn, LogicalType, MAX_FOOTER_METADATA_BYTES,
+    FileMetaData, FooterParse, LeafColumn, LogicalType, MAX_FOOTER_METADATA_BYTES, MAX_ROW_GROUPS,
     MAX_SCHEMA_DEPTH, MAX_SCHEMA_PATH_BYTES, PARQUET_MAGIC, PhysicalType, Repetition,
     RowGroupMetaData, SPECULATIVE_FOOTER_BYTES, SchemaElement, TimeUnit, parse_file_metadata,
     parse_footer_from_tail,

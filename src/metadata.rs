@@ -18,6 +18,11 @@ pub const MAX_SCHEMA_DEPTH: usize = 128;
 /// this budget does. Each leaf is charged its path component bytes plus one `String`
 /// header per component.
 pub const MAX_SCHEMA_PATH_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum number of row groups accepted in one footer.
+///
+/// An empty row group serializes to a single byte, so the footer byte cap alone still
+/// permits tens of millions of entries (hundreds of MB of decoded metadata).
+pub const MAX_ROW_GROUPS: usize = 1 << 20;
 /// Suggested suffix length for a speculative 1-RTT footer read.
 pub const SPECULATIVE_FOOTER_BYTES: u64 = 65536;
 
@@ -785,6 +790,11 @@ pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
                     return Err(ParquetError::Thrift(
                         "row_groups must contain structs".into(),
                     ));
+                }
+                if count > MAX_ROW_GROUPS {
+                    return Err(ParquetError::Thrift(format!(
+                        "row group count {count} exceeds limit {MAX_ROW_GROUPS}"
+                    )));
                 }
                 row_groups.reserve(count.min(4096));
                 for _ in 0..count {
