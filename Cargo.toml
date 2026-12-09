@@ -1,0 +1,31 @@
+[package]
+name = "mini-parquet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/moradology/mini-parquet"
+description = "Minimal pure-Rust, sans-IO ranged Apache Parquet reader and writer with GeoParquet bbox pruning; no arrow/parquet/thrift"
+readme = "README.md"
+keywords = ["parquet", "geoparquet", "ranged-read", "wasm", "gis"]
+categories = ["parsing", "encoding", "science::geo"]
+
+[package.metadata.docs.rs]
+features = ["brotli"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["brotli"]
+brotli = ["dep:brotli"]
+test-util = []
+
+[dependencies]
+brotli = { version = "8", default-features = false, features = ["std"], optional = true }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+serde_json = "1"
+snap = "1"
+thiserror = "2"
+
+[lints.clippy]
+needless_range_loop = "allow"

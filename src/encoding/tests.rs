@@ -1,0 +1,469 @@
+use std::time::{Duration, Instant};
+
+use super::*;
+use crate::compact::{CompactType, CompactWriter};
+use crate::{
+    FooterParse, PARQUET_MAGIC, Repetition, decode_row_group_leaves_from_slice,
+    parse_footer_from_tail,
+};
+
+fn encode_uleb128(mut v: u32, dst: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        dst.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn encode_zigzag_i64(v: i64, dst: &mut Vec<u8>) {
+    let mut zz = ((v << 1) ^ (v >> 63)) as u64;
+    loop {
+        let mut b = (zz & 0x7f) as u8;
+        zz >>= 7;
+        if zz != 0 {
+            b |= 0x80;
+        }
+        dst.push(b);
+        if zz == 0 {
+            break;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SinglePageSpec {
+    rg_num_rows: i64,
+    col_num_values: i64,
+    page_num_values: i32,
+    repetition: Repetition,
+    physical_type: PhysicalType,
+    type_length: Option<i32>,
+    encoding: Encoding,
+}
+
+/// Build a minimal single-column Parquet file with custom row-group/column/page counts,
+/// schema metadata, encoding, and raw page payload.
+fn build_single_page_parquet(spec: SinglePageSpec, page_raw: &[u8]) -> Vec<u8> {
+    build_single_page_with_levels(spec, page_raw, Encoding::Rle, Encoding::Rle)
+}
+
+fn build_single_page_with_levels(
+    spec: SinglePageSpec,
+    page_raw: &[u8],
+    def: Encoding,
+    rep: Encoding,
+) -> Vec<u8> {
+    let SinglePageSpec {
+        rg_num_rows,
+        col_num_values,
+        page_num_values,
+        repetition,
+        physical_type,
+        type_length,
+        encoding,
+    } = spec;
+    let mut file = Vec::from(*PARQUET_MAGIC);
+    let data_off = file.len() as i64;
+
+    let mut dp_hdr = CompactWriter::new();
+    let mut l = 0i16;
+    dp_hdr.write_i32_field(&mut l, 1, 0); // DATA_PAGE
+    dp_hdr.write_i32_field(&mut l, 2, page_raw.len() as i32);
+    dp_hdr.write_i32_field(&mut l, 3, page_raw.len() as i32);
+    dp_hdr.write_field_hdr(&mut l, 5, CompactType::Struct);
+    let mut dh = 0i16;
+    dp_hdr.write_i32_field(&mut dh, 1, page_num_values);
+    dp_hdr.write_i32_field(&mut dh, 2, encoding as i32);
+    dp_hdr.write_i32_field(&mut dh, 3, def as i32);
+    dp_hdr.write_i32_field(&mut dh, 4, rep as i32);
+    dp_hdr.write_stop();
+    dp_hdr.write_stop();
+    file.extend_from_slice(&dp_hdr.buf);
+    file.extend_from_slice(page_raw);
+    let total_comp = file.len() as i64 - data_off;
+
+    let mut fmd = CompactWriter::new();
+    let mut fl = 0i16;
+    fmd.write_i32_field(&mut fl, 1, 2);
+    fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, 2);
+    // root
+    let mut sl = 0i16;
+    fmd.write_str_field(&mut sl, 4, "schema");
+    fmd.write_i32_field(&mut sl, 5, 1);
+    fmd.write_stop();
+    // geometry column
+    let mut sl = 0i16;
+    fmd.write_i32_field(&mut sl, 1, physical_type as i32);
+    if let Some(tlen) = type_length {
+        fmd.write_i32_field(&mut sl, 2, tlen);
+    }
+    fmd.write_i32_field(&mut sl, 3, repetition as i32);
+    fmd.write_str_field(&mut sl, 4, "geometry");
+    fmd.write_stop();
+
+    fmd.write_i64_field(&mut fl, 3, rg_num_rows);
+    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, 1);
+    let mut rl = 0i16;
+    fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, 1);
+    let mut cc = 0i16;
+    fmd.write_i64_field(&mut cc, 2, data_off);
+    fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
+    let mut cm = 0i16;
+    fmd.write_i32_field(&mut cm, 1, physical_type as i32);
+    fmd.write_field_hdr(&mut cm, 2, CompactType::List);
+    fmd.write_list_header(CompactType::I32, 1);
+    fmd.write_i32(encoding as i32);
+    fmd.write_field_hdr(&mut cm, 3, CompactType::List);
+    fmd.write_list_header(CompactType::Binary, 1);
+    fmd.write_binary(b"geometry");
+    fmd.write_i32_field(&mut cm, 4, CompressionCodec::Uncompressed as i32);
+    fmd.write_i64_field(&mut cm, 5, col_num_values);
+    fmd.write_i64_field(&mut cm, 6, total_comp);
+    fmd.write_i64_field(&mut cm, 7, total_comp);
+    fmd.write_i64_field(&mut cm, 9, data_off);
+    fmd.write_stop();
+    fmd.write_stop();
+    fmd.write_i64_field(&mut rl, 2, total_comp);
+    fmd.write_i64_field(&mut rl, 3, rg_num_rows);
+    fmd.write_stop();
+    fmd.write_stop();
+
+    let meta_bytes = fmd.buf;
+    file.extend_from_slice(&meta_bytes);
+    file.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    file.extend_from_slice(PARQUET_MAGIC);
+    file
+}
+
+#[test]
+fn v1_bit_packed_levels_and_short_delta_count() {
+    let spec = SinglePageSpec {
+        rg_num_rows: 8,
+        col_num_values: 8,
+        page_num_values: 8,
+        repetition: Repetition::Optional,
+        physical_type: PhysicalType::Int32,
+        type_length: None,
+        encoding: Encoding::Plain,
+    };
+    let decode = |file: Vec<u8>| {
+        let FooterParse::Complete(meta) = parse_footer_from_tail(&file, file.len() as u64).unwrap()
+        else {
+            panic!("missing footer")
+        };
+        decode_row_group_leaves_from_slice(&meta, 0, &file, &[0])
+    };
+    let mut payload = vec![0; 33];
+    payload[0] = 0xff;
+    let mut cols = decode(build_single_page_with_levels(
+        spec,
+        &payload,
+        Encoding::BitPacked,
+        Encoding::Rle,
+    ))
+    .unwrap();
+    assert_eq!(
+        cols.remove(&0).unwrap().into_flat_i64().unwrap(),
+        [Some(0); 8]
+    );
+
+    // Repeated pairs with BIT_PACKED repetition levels and RLE definition levels.
+    let repeated = SinglePageSpec {
+        repetition: Repetition::Repeated,
+        rg_num_rows: 4,
+        ..spec
+    };
+    let mut payload = vec![0x55, 2, 0, 0, 0, 16, 1];
+    payload.extend([0; 32]);
+    let cols = decode(build_single_page_with_levels(
+        repeated,
+        &payload,
+        Encoding::Rle,
+        Encoding::BitPacked,
+    ))
+    .unwrap();
+    assert_eq!(cols[&0].rep_levels, [0, 1, 0, 1, 0, 1, 0, 1]);
+    assert_eq!(cols[&0].def_levels, [1; 8]);
+
+    let bytes = [0x05, 0x39, 0x77]; // 0..8 in three-bit, MSB-first order
+    let mut cur = bytes.as_slice();
+    let (levels, _) = LevelBytes::take_v1(&mut cur, Encoding::BitPacked, 7, 8)
+        .unwrap()
+        .unwrap()
+        .decode(7, 8, None)
+        .unwrap();
+    assert_eq!(levels, [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert!(cur.is_empty());
+
+    let spec = SinglePageSpec {
+        rg_num_rows: 2,
+        col_num_values: 2,
+        page_num_values: 2,
+        repetition: Repetition::Required,
+        physical_type: PhysicalType::Int32,
+        type_length: None,
+        encoding: Encoding::DeltaBinaryPacked,
+    };
+    let err = decode(build_single_page_parquet(spec, &[0x80, 1, 4, 1, 14])).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("total_count 1 does not match expected 2")
+    );
+}
+
+#[test]
+fn rejects_tiny_parquet_with_huge_page_num_values_and_rle_repeat_run() {
+    // Issue #1180: ~252-byte Parquet file with OPTIONAL BYTE_ARRAY column, huge page
+    // num_values, and a single RLE repeat run of 1s (all non-null) with 0 value bytes.
+    for &(rg_rows, col_vals, page_vals) in &[
+        (1i64, 1i64, 1i32 << 27),             // page > column chunk remaining
+        (1i64 << 27, 1i64 << 27, 1i32 << 27), // all declared 2^27 (> cap)
+        (1i64 << 20, 1i64 << 20, 1i32 << 20), // within MAX_PAGE_VALUES, caught by payload cap
+        (1i64, 10i64, 10i32),                 // non-repeated col_num_values > rg.num_rows
+    ] {
+        let mut rle = Vec::new();
+        encode_uleb128((page_vals as u32) << 1, &mut rle); // repeat run of `page_vals`
+        rle.push(1u8); // def_level = 1 (non-null)
+
+        let mut page_raw = Vec::new();
+        page_raw.extend_from_slice(&(rle.len() as u32).to_le_bytes());
+        page_raw.extend_from_slice(&rle);
+
+        let file = build_single_page_parquet(
+            SinglePageSpec {
+                rg_num_rows: rg_rows,
+                col_num_values: col_vals,
+                page_num_values: page_vals,
+                repetition: Repetition::Optional,
+                physical_type: PhysicalType::ByteArray,
+                type_length: None,
+                encoding: Encoding::Plain,
+            },
+            &page_raw,
+        );
+        assert!(
+            file.len() < 300,
+            "crafted file should stay tiny, got {}",
+            file.len()
+        );
+
+        let FooterParse::Complete(meta) = parse_footer_from_tail(&file, file.len() as u64).unwrap()
+        else {
+            panic!("expected complete footer");
+        };
+        let start = Instant::now();
+        let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+        assert!(
+            matches!(err, ParquetError::Format(_)),
+            "expected Format error for ({rg_rows}, {col_vals}, {page_vals}), got {err:?}"
+        );
+        assert!(start.elapsed() < Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn rejects_required_page_with_huge_num_values_and_rle_bit_width_zero() {
+    // Required column (no definition levels): must fail before allocating `def_levels`.
+    for page_vals in [1i32 << 20, 1i32 << 27, i32::MAX] {
+        let file = build_single_page_parquet(
+            SinglePageSpec {
+                rg_num_rows: page_vals as i64,
+                col_num_values: page_vals as i64,
+                page_num_values: page_vals,
+                repetition: Repetition::Required,
+                physical_type: PhysicalType::ByteArray,
+                type_length: None,
+                encoding: Encoding::Plain,
+            },
+            &[],
+        );
+        let FooterParse::Complete(meta) = parse_footer_from_tail(&file, file.len() as u64).unwrap()
+        else {
+            panic!("expected complete footer");
+        };
+        let start = Instant::now();
+        let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+        assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    // Direct decode_rle_hybrid with bit_width == 0 above MAX_PAGE_VALUES must fail.
+    let err = decode_rle_hybrid(&[], 0, 1 << 27).unwrap_err();
+    assert!(matches!(err, ParquetError::Format(_)));
+}
+
+#[test]
+fn rejects_delta_binary_packed_huge_total_count_and_invalid_headers() {
+    // Crafted DELTA_BINARY_PACKED stream with total_count = u32::MAX and miniblock bit width 0.
+    let mut delta = Vec::new();
+    encode_uleb128(128, &mut delta); // block_size = 128
+    encode_uleb128(4, &mut delta); // miniblocks_per_block = 4
+    encode_uleb128(u32::MAX, &mut delta); // total_count = u32::MAX (32 GiB of i64 if unchecked)
+    encode_zigzag_i64(0, &mut delta); // first_value = 0
+    encode_zigzag_i64(0, &mut delta); // min_delta = 0
+    delta.extend_from_slice(&[0, 0, 0, 0]); // 4 miniblocks with bit width 0
+
+    let start = Instant::now();
+    let err = decode_delta_binary_packed(&delta, 10).unwrap_err();
+    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(err.to_string().contains("does not match expected"));
+    assert!(start.elapsed() < Duration::from_millis(50));
+
+    // Same payload inside a tiny Parquet file must fail cleanly without allocating.
+    let file = build_single_page_parquet(
+        SinglePageSpec {
+            rg_num_rows: 10,
+            col_num_values: 10,
+            page_num_values: 10,
+            repetition: Repetition::Required,
+            physical_type: PhysicalType::Int64,
+            type_length: None,
+            encoding: Encoding::DeltaBinaryPacked,
+        },
+        &delta,
+    );
+    let FooterParse::Complete(meta) = parse_footer_from_tail(&file, file.len() as u64).unwrap()
+    else {
+        panic!("expected complete footer");
+    };
+    let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+    assert!(matches!(err, ParquetError::Format(_)));
+
+    // Invalid block_size (not multiple of 128, or not divisible by miniblocks_per_block, or 0)
+    for &(bs, mb) in &[(0u32, 4u32), (128, 0), (64, 2), (129, 3), (128, 3)] {
+        let mut bad = Vec::new();
+        encode_uleb128(bs, &mut bad);
+        encode_uleb128(mb, &mut bad);
+        encode_uleb128(2, &mut bad);
+        encode_zigzag_i64(0, &mut bad);
+        let err = decode_delta_binary_packed(&bad, 10).unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+    }
+
+    // Invalid miniblock bit width > 64 must return Format error (no shift panic)
+    let mut bad_bw = Vec::new();
+    encode_uleb128(128, &mut bad_bw);
+    encode_uleb128(4, &mut bad_bw);
+    encode_uleb128(2, &mut bad_bw);
+    encode_zigzag_i64(0, &mut bad_bw);
+    encode_zigzag_i64(0, &mut bad_bw);
+    bad_bw.extend_from_slice(&[65, 0, 0, 0]);
+    let err = decode_delta_binary_packed(&bad_bw, 2).unwrap_err();
+    assert!(matches!(err, ParquetError::Format(_)));
+
+    // Valid DELTA_BINARY_PACKED round-trip: [10, 12, 14, 16, 18] (constant delta +2, bw = 0)
+    let mut valid = Vec::new();
+    encode_uleb128(128, &mut valid);
+    encode_uleb128(4, &mut valid);
+    encode_uleb128(5, &mut valid);
+    encode_zigzag_i64(10, &mut valid);
+    encode_zigzag_i64(2, &mut valid); // min_delta = 2
+    valid.extend_from_slice(&[0, 0, 0, 0]);
+    let (vals, used) = decode_delta_binary_packed(&valid, 5).unwrap();
+    assert_eq!(vals, vec![10, 12, 14, 16, 18]);
+    assert_eq!(used, valid.len());
+}
+
+#[test]
+fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
+    // Issue #1180 comment: `plen` from DELTA_BINARY_PACKED must be validated against
+    // `prev.len()` BEFORE `Vec::with_capacity(plen + suf.len())`.
+    let mut buf = Vec::new();
+    // prefixes: [0, 1_000_000_000_000_000] (min_delta = 10^15, bw = 0)
+    encode_uleb128(128, &mut buf);
+    encode_uleb128(4, &mut buf);
+    encode_uleb128(2, &mut buf);
+    encode_zigzag_i64(0, &mut buf);
+    encode_zigzag_i64(1_000_000_000_000_000, &mut buf);
+    buf.extend_from_slice(&[0, 0, 0, 0]);
+    // suffixes: lengths [1, 1] + bytes "ab"
+    encode_uleb128(128, &mut buf);
+    encode_uleb128(4, &mut buf);
+    encode_uleb128(2, &mut buf);
+    encode_zigzag_i64(1, &mut buf);
+    encode_zigzag_i64(0, &mut buf);
+    buf.extend_from_slice(&[0, 0, 0, 0]);
+    buf.extend_from_slice(b"ab");
+
+    let err = decode_delta_byte_array(&buf, 2, None).unwrap_err();
+    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(err.to_string().contains("prefix overflow"));
+}
+
+#[test]
+fn rejects_plain_byte_array_and_fixed_len_oversized_counts() {
+    // Issue #1180 comment: dictionary / plain BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY
+    // must validate count against payload bytes (and reject flen == 0) before allocating.
+    let err =
+        decode_plain_values(PhysicalType::ByteArray, None, &[0u8; 16], 1_000_000).unwrap_err();
+    assert!(matches!(err, ParquetError::Format(_)));
+
+    // FIXED_LEN_BYTE_ARRAY with type_length = None or Some(0) and count > 0
+    for tlen in [None, Some(0)] {
+        let err = decode_plain_values(PhysicalType::FixedLenByteArray, tlen, &[0u8; 16], 1_000_000)
+            .unwrap_err();
+        assert!(matches!(err, ParquetError::Format(_)));
+    }
+
+    // FIXED_LEN_BYTE_ARRAY with valid type_length but truncated payload
+    let err = decode_plain_values(
+        PhysicalType::FixedLenByteArray,
+        Some(16),
+        &[0u8; 16],
+        1_000_000,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ParquetError::Format(_)));
+}
+
+#[test]
+fn cumulative_dict_byte_array_cap_and_uncompressed_len_check_1688() {
+    let dict = TypedValues::ByteArray(vec![b"abcdefgh".to_vec()]);
+    let mut out = TypedValues::ByteArray(Vec::new());
+    let mut decoded_bytes = 0usize;
+    let entry_cost = 8 + std::mem::size_of::<Vec<u8>>();
+    let cap = entry_cost + 4;
+    // First page fits within cap.
+    out.extend_from_dict(&dict, &[0], &mut decoded_bytes, cap)
+        .expect("first page fits cap");
+    assert_eq!(decoded_bytes, entry_cost);
+    // Second page individually fits cap, but cumulative 2 * entry_cost > cap must fail.
+    let err = out
+        .extend_from_dict(&dict, &[0], &mut decoded_bytes, cap)
+        .unwrap_err();
+    assert!(err.to_string().contains("exceed cap"));
+
+    // Uncompressed page whose actual length != declared uncompressed_len must fail.
+    let err = decompress_page(CompressionCodec::Uncompressed, &[1, 2, 3, 4], 2).unwrap_err();
+    assert!(err.to_string().contains("does not match declared"));
+
+    // Scalar cardinality rejects 1 decoded slot when row_group_num_rows == 2.
+    let leaf = LeafColumn {
+        leaf_index: 0,
+        path: vec!["x".into()],
+        physical_type: PhysicalType::Int32,
+        type_length: None,
+        converted_type: None,
+        logical_type: None,
+        max_def_level: 0,
+        max_rep_level: 0,
+    };
+    let short = DecodedColumn {
+        max_def_level: 0,
+        max_rep_level: 0,
+        def_levels: vec![0],
+        rep_levels: Vec::new(),
+        values: TypedValues::Int32(vec![42]),
+    };
+    let err = validate_scalar_cardinality(&leaf, &short, 2).unwrap_err();
+    assert!(err.to_string().contains("decoded 1 slots, expected 2 rows"));
+}
