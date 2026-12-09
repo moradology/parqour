@@ -1,0 +1,39 @@
+[package]
+name = "mini-parquet-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+mini-parquet = { path = ".." }
+
+# Keep the fuzz crate out of any parent workspace.
+[workspace]
+members = ["."]
+
+[lib]
+path = "src/lib.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "footer_projection"
+path = "fuzz_targets/footer_projection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "page_and_rows"
+path = "fuzz_targets/page_and_rows.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = 1
