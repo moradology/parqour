@@ -8,6 +8,7 @@ use crate::metadata::{
     read_page_header,
 };
 
+/// Maximum uncompressed size of a single Parquet page.
 pub const MAX_UNCOMPRESSED_PAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum cumulative decoded value bytes allowed across all pages of one Parquet column chunk (#1688).
 pub const MAX_DECODED_COLUMN_BYTES: usize = 512 * 1024 * 1024;
@@ -83,6 +84,7 @@ pub(crate) fn validate_scalar_cardinality(
     Ok(())
 }
 
+/// Bit width needed to RLE/bit-pack levels in `0..=max_val` (0 when `max_val == 0`).
 #[inline]
 pub fn bits_required(max_val: u16) -> u8 {
     if max_val == 0 {
@@ -95,11 +97,17 @@ pub fn bits_required(max_val: u16) -> u8 {
 /// Decoded typed value sequence across all non-null entries of a column chunk.
 #[derive(Debug, Clone)]
 pub enum TypedValues {
+    /// `BOOLEAN` values.
     Boolean(Vec<bool>),
+    /// `INT32` values.
     Int32(Vec<i32>),
+    /// `INT64` values.
     Int64(Vec<i64>),
+    /// `FLOAT` values.
     Float(Vec<f32>),
+    /// `DOUBLE` values.
     Double(Vec<f64>),
+    /// `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY` values, one buffer per value.
     ByteArray(Vec<Vec<u8>>),
 }
 
@@ -244,10 +252,15 @@ fn dict_oob(idx: u32, len: usize) -> ParquetError {
 /// Decoded column chunk with exact definition/repetition levels aligned per slot.
 #[derive(Debug, Clone)]
 pub struct DecodedColumn {
+    /// Schema maximum definition level; slots at this level carry a value.
     pub max_def_level: u16,
+    /// Schema maximum repetition level; non-zero for repeated (list/map) leaves.
     pub max_rep_level: u16,
+    /// Definition level per slot.
     pub def_levels: Vec<u16>,
+    /// Repetition level per slot (empty for non-repeated leaves).
     pub rep_levels: Vec<u16>,
+    /// Non-null values in slot order.
     pub values: TypedValues,
 }
 
@@ -289,6 +302,7 @@ impl DecodedColumn {
         Ok(out)
     }
 
+    /// Consume a scalar UTF-8 `BYTE_ARRAY` column into a row-aligned `Vec<Option<String>>`.
     pub fn into_flat_strings(self) -> Result<Vec<Option<String>>, ParquetError> {
         self.ensure_scalar("into_flat_strings")?;
         let TypedValues::ByteArray(raw) = self.values else {
@@ -321,6 +335,7 @@ impl DecodedColumn {
         Self::scatter_flat(&self.def_levels, self.max_def_level, vals, Ok)
     }
 
+    /// Consume a scalar `INT64` or `INT32` column into a row-aligned `Vec<Option<i64>>`.
     pub fn into_flat_i64(self) -> Result<Vec<Option<i64>>, ParquetError> {
         self.ensure_scalar("into_flat_i64")?;
         match self.values {
@@ -334,6 +349,7 @@ impl DecodedColumn {
         }
     }
 
+    /// Consume a scalar `DOUBLE` or `FLOAT` column into a row-aligned `Vec<Option<f64>>`.
     pub fn into_flat_f64(self) -> Result<Vec<Option<f64>>, ParquetError> {
         self.ensure_scalar("into_flat_f64")?;
         match self.values {

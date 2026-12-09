@@ -9,9 +9,12 @@ description = "Minimal pure-Rust, sans-IO ranged Apache Parquet reader and write
 readme = "README.md"
 keywords = ["parquet", "geoparquet", "ranged-read", "wasm", "gis"]
 categories = ["parsing", "encoding", "science::geo"]
+# Ship only the library sources: test fixtures, integration tests, examples, CI
+# config and the `fuzz/` crate stay out of the crates.io tarball.
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [package.metadata.docs.rs]
-features = ["brotli"]
+all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]

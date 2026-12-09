@@ -25,7 +25,9 @@ pub struct ParquetWriterOptions {
     pub compression: CompressionCodec,
     /// Zstandard compression level used when `compression == CompressionCodec::Zstd`.
     pub zstd_level: i32,
+    /// Maximum rows per row group (defaults to 65 536).
     pub row_group_size: usize,
+    /// Extra footer key-value metadata entries.
     pub key_value_metadata: BTreeMap<String, String>,
 }
 
@@ -43,18 +45,26 @@ impl Default for ParquetWriterOptions {
 /// Typed column payload for [`write_parquet`].
 #[derive(Debug, Clone)]
 pub enum WriteColumnData {
+    /// `BOOLEAN` values.
     Bool(Vec<Option<bool>>),
+    /// `INT32` values.
     Int32(Vec<Option<i32>>),
+    /// `INT64` values.
     Int64(Vec<Option<i64>>),
+    /// `FLOAT` values.
     Float32(Vec<Option<f32>>),
+    /// `DOUBLE` values.
     Float64(Vec<Option<f64>>),
+    /// `BYTE_ARRAY` values annotated as UTF-8 strings.
     Utf8(Vec<Option<String>>),
+    /// Raw `BYTE_ARRAY` values (e.g. WKB geometries).
     Binary(Vec<Option<Vec<u8>>>),
     /// GeoParquet v1.1 nested `bbox` struct (`xmin`, `ymin`, `xmax`, `ymax` as `REQUIRED DOUBLE`).
     BboxStruct(Vec<[f64; 4]>),
 }
 
 impl WriteColumnData {
+    /// Number of rows in this column.
     pub fn len(&self) -> usize {
         match self {
             Self::Bool(v) => v.len(),
@@ -68,6 +78,7 @@ impl WriteColumnData {
         }
     }
 
+    /// Returns `true` when the column has no rows.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -76,7 +87,9 @@ impl WriteColumnData {
 /// Named column passed to [`write_parquet`].
 #[derive(Debug, Clone)]
 pub struct WriteColumn {
+    /// Top-level column name.
     pub name: String,
+    /// Column values.
     pub data: WriteColumnData,
     /// When `false`, the column is emitted as `REQUIRED` (fails if any element is `None`).
     /// Ignored for `BboxStruct`, which is always emitted as a `REQUIRED` struct of 4 `REQUIRED` doubles.
@@ -84,6 +97,7 @@ pub struct WriteColumn {
 }
 
 impl WriteColumn {
+    /// Create a `REQUIRED` (non-nullable) column.
     pub fn required(name: impl Into<String>, data: WriteColumnData) -> Self {
         Self {
             name: name.into(),
@@ -92,6 +106,7 @@ impl WriteColumn {
         }
     }
 
+    /// Create an `OPTIONAL` (nullable) column.
     pub fn optional(name: impl Into<String>, data: WriteColumnData) -> Self {
         Self {
             name: name.into(),
@@ -104,7 +119,9 @@ impl WriteColumn {
 /// GeoParquet v1.1 `"geo"` metadata specification attached to `key_value_metadata["geo"]`.
 #[derive(Debug, Clone)]
 pub struct GeoParquetV11Spec {
+    /// Name of the primary geometry column (default `"geometry"`).
     pub primary_column: String,
+    /// Geometry types written to `geometry_types` (default `["Polygon"]`).
     pub geometry_types: Vec<String>,
     /// Overall `[xmin, ymin, xmax, ymax]` bounds in CRS84/WGS84 (or `crs` if specified).
     pub bbox: Option<[f64; 4]>,

@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use crate::ParquetError;
 use crate::compact::{CompactReader, CompactType};
 
+/// Magic bytes that open and close every Parquet file.
 pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+/// Maximum accepted Thrift footer (`FileMetaData`) length in bytes, applied by every metadata entry point.
 pub const MAX_FOOTER_METADATA_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum Parquet schema nesting depth below the root message element.
 pub const MAX_SCHEMA_DEPTH: usize = 128;
@@ -16,17 +18,27 @@ pub const MAX_SCHEMA_DEPTH: usize = 128;
 /// this budget does. Each leaf is charged its path component bytes plus one `String`
 /// header per component.
 pub const MAX_SCHEMA_PATH_BYTES: usize = 32 * 1024 * 1024;
+/// Suggested suffix length for a speculative 1-RTT footer read.
 pub const SPECULATIVE_FOOTER_BYTES: u64 = 65536;
 
+/// Parquet physical (storage) type of a leaf column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PhysicalType {
+    /// Single-bit boolean.
     Boolean = 0,
+    /// 32-bit signed integer.
     Int32 = 1,
+    /// 64-bit signed integer.
     Int64 = 2,
+    /// Deprecated 96-bit integer (legacy timestamps).
     Int96 = 3,
+    /// IEEE-754 32-bit float.
     Float = 4,
+    /// IEEE-754 64-bit float.
     Double = 5,
+    /// Variable-length byte array.
     ByteArray = 6,
+    /// Fixed-length byte array (`type_length` bytes per value).
     FixedLenByteArray = 7,
 }
 
@@ -48,16 +60,23 @@ impl PhysicalType {
     }
 }
 
+/// Page compression codec supported by this crate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompressionCodec {
+    /// No compression.
     Uncompressed = 0,
+    /// Snappy (raw block format).
     Snappy = 1,
+    /// Gzip (DEFLATE with gzip framing).
     Gzip = 2,
+    /// Brotli.
     Brotli = 4,
+    /// Zstandard.
     Zstd = 6,
 }
 
 impl CompressionCodec {
+    /// Lowercase codec name (`"uncompressed"`, `"snappy"`, ...).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Uncompressed => "uncompressed",
@@ -105,15 +124,24 @@ impl std::str::FromStr for CompressionCodec {
     }
 }
 
+/// Parquet value or level encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoding {
+    /// `PLAIN`: values stored back-to-back.
     Plain = 0,
+    /// Deprecated `PLAIN_DICTIONARY` (dictionary page + RLE/bit-packed indices).
     PlainDictionary = 2,
+    /// `RLE`: hybrid run-length / bit-packed encoding.
     Rle = 3,
+    /// Deprecated `BIT_PACKED` level encoding.
     BitPacked = 4,
+    /// `DELTA_BINARY_PACKED` integer encoding.
     DeltaBinaryPacked = 5,
+    /// `DELTA_LENGTH_BYTE_ARRAY`: delta-encoded lengths followed by concatenated bytes.
     DeltaLengthByteArray = 6,
+    /// `DELTA_BYTE_ARRAY`: incremental (prefix/suffix) byte-array encoding.
     DeltaByteArray = 7,
+    /// `RLE_DICTIONARY`: dictionary page + RLE/bit-packed indices.
     RleDictionary = 8,
 }
 
@@ -135,10 +163,14 @@ impl Encoding {
     }
 }
 
+/// Schema field repetition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Repetition {
+    /// Exactly one value per parent.
     Required = 0,
+    /// Zero or one value per parent (nullable).
     Optional = 1,
+    /// Zero or more values per parent (list).
     Repeated = 2,
 }
 
@@ -155,58 +187,97 @@ impl Repetition {
     }
 }
 
+/// Time resolution of `TIME` / `TIMESTAMP` logical types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeUnit {
+    /// Milliseconds.
     Millis,
+    /// Microseconds.
     Micros,
+    /// Nanoseconds.
     Nanos,
 }
 
+/// Parquet `LogicalType` annotation on a schema element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicalType {
+    /// UTF-8 string.
     String,
+    /// Map group.
     Map,
+    /// List group.
     List,
+    /// Enum stored as UTF-8 string.
     Enum,
+    /// Fixed-point decimal.
     Decimal {
+        /// Digits after the decimal point.
         scale: i32,
+        /// Total significant digits.
         precision: i32,
     },
+    /// Days since the Unix epoch (`INT32`).
     Date,
+    /// Time of day.
     Time {
+        /// Whether the value is normalized to UTC.
         is_adjusted_to_utc: bool,
+        /// Value resolution.
         unit: TimeUnit,
     },
+    /// Instant or local date-time since the Unix epoch.
     Timestamp {
+        /// Whether the value is normalized to UTC.
         is_adjusted_to_utc: bool,
+        /// Value resolution.
         unit: TimeUnit,
     },
+    /// Integer with explicit width and signedness.
     Integer {
+        /// Width in bits (8, 16, 32 or 64).
         bit_width: i8,
+        /// Whether the integer is signed.
         is_signed: bool,
     },
+    /// `UNKNOWN` (always-null) column.
     Unknown,
+    /// JSON stored as UTF-8 string.
     Json,
+    /// BSON document.
     Bson,
+    /// 16-byte UUID.
     Uuid,
+    /// IEEE-754 half-precision float.
     Float16,
+    /// Logical type this crate does not recognize, or no recognized annotation.
     Other,
 }
 
+/// Sort order that column statistics were computed with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnOrder {
+    /// Statistics follow the type-defined order; min/max are usable.
     TypeDefinedOrder,
+    /// Order unknown; min/max must not be trusted for pruning.
     Undefined,
 }
 
+/// One element of the flattened, depth-first `FileMetaData.schema` list.
 #[derive(Debug, Clone)]
 pub struct SchemaElement {
+    /// Field name (the first element is the root message).
     pub name: String,
+    /// Physical type; `None` for group elements.
     pub physical_type: Option<PhysicalType>,
+    /// Byte width for `FIXED_LEN_BYTE_ARRAY`.
     pub type_length: Option<i32>,
+    /// Repetition; `None` for the root (treated as required).
     pub repetition: Option<Repetition>,
+    /// Number of child elements for groups.
     pub num_children: Option<i32>,
+    /// Raw legacy `ConvertedType` value, if any.
     pub converted_type: Option<i32>,
+    /// Logical type annotation, if any.
     pub logical_type: Option<LogicalType>,
 }
 
@@ -214,13 +285,21 @@ pub struct SchemaElement {
 /// definition depths so nested STRUCT / MAP / LIST columns decode cleanly row-by-row.
 #[derive(Debug, Clone)]
 pub struct LeafColumn {
+    /// Zero-based index among leaf columns; matches the column chunk index in each row group.
     pub leaf_index: usize,
+    /// Full schema path from below the root to this leaf.
     pub path: Vec<String>,
+    /// Physical storage type.
     pub physical_type: PhysicalType,
+    /// Byte width for `FIXED_LEN_BYTE_ARRAY`.
     pub type_length: Option<i32>,
+    /// Maximum definition level (number of optional/repeated ancestors, inclusive).
     pub max_def_level: u16,
+    /// Maximum repetition level (number of repeated ancestors, inclusive).
     pub max_rep_level: u16,
+    /// Raw legacy `ConvertedType` value, if any.
     pub converted_type: Option<i32>,
+    /// Logical type annotation, if any.
     pub logical_type: Option<LogicalType>,
 }
 
@@ -272,10 +351,14 @@ impl LeafColumn {
     }
 }
 
+/// Column-chunk statistics from Thrift `Statistics`.
 #[derive(Debug, Clone, Default)]
 pub struct ColumnStats {
+    /// Plain-encoded minimum value.
     pub min_value: Option<Vec<u8>>,
+    /// Plain-encoded maximum value.
     pub max_value: Option<Vec<u8>>,
+    /// Number of null values, when recorded.
     pub null_count: Option<i64>,
     /// Count of NaN values in the column chunk (Parquet Thrift `Statistics.nan_count`, field 9).
     /// Only present for floating-point columns; per PARQUET-2249, `None` means NaNs may be present.
@@ -378,18 +461,30 @@ impl ColumnStats {
     }
 }
 
+/// Per-chunk column metadata (Thrift `ColumnMetaData`).
 #[derive(Debug, Clone)]
 pub struct ColumnMetaData {
+    /// Physical type of the column.
     pub physical_type: PhysicalType,
+    /// Encodings used across this chunk's pages.
     pub encodings: Vec<Encoding>,
+    /// Schema path of the column.
     pub path_in_schema: Vec<String>,
+    /// Page compression codec.
     pub codec: CompressionCodec,
+    /// Number of level entries (values including nulls) in the chunk.
     pub num_values: i64,
+    /// Total uncompressed bytes of all pages, including headers.
     pub total_uncompressed_size: i64,
+    /// Total compressed bytes of all pages, including headers.
     pub total_compressed_size: i64,
+    /// File offset of the first data page.
     pub data_page_offset: i64,
+    /// File offset of the index page, if any.
     pub index_page_offset: Option<i64>,
+    /// File offset of the dictionary page, if any.
     pub dictionary_page_offset: Option<i64>,
+    /// Chunk statistics, if any.
     pub statistics: Option<ColumnStats>,
 }
 
@@ -468,32 +563,49 @@ impl ColumnMetaData {
     }
 }
 
+/// One column chunk within a row group (Thrift `ColumnChunk`).
 #[derive(Debug, Clone)]
 pub struct ColumnChunkMetaData {
+    /// External file holding the chunk; `None` means this file.
     pub file_path: Option<String>,
+    /// Deprecated offset of the chunk's `ColumnMetaData`.
     pub file_offset: i64,
+    /// Inline column metadata, when present.
     pub meta_data: Option<ColumnMetaData>,
 }
 
+/// Row-group metadata (Thrift `RowGroup`).
 #[derive(Debug, Clone)]
 pub struct RowGroupMetaData {
+    /// Column chunks, one per leaf column in schema order.
     pub columns: Vec<ColumnChunkMetaData>,
+    /// Total uncompressed byte size of all column data.
     pub total_byte_size: i64,
+    /// Number of rows in this row group.
     pub num_rows: i64,
 }
 
+/// Parsed Parquet footer (Thrift `FileMetaData`) plus derived leaf descriptors.
 #[derive(Debug, Clone)]
 pub struct FileMetaData {
+    /// Format version written by the producer.
     pub version: i32,
+    /// Flattened depth-first schema, root first.
     pub schema: Vec<SchemaElement>,
+    /// Leaf columns derived from `schema`, in column-chunk order.
     pub leaves: Vec<LeafColumn>,
+    /// Total number of rows in the file.
     pub num_rows: i64,
+    /// Row groups in file order.
     pub row_groups: Vec<RowGroupMetaData>,
+    /// Footer key/value metadata (entries with no value are dropped).
     pub key_value_metadata: HashMap<String, String>,
+    /// Per-leaf statistics sort orders; empty when the writer omitted them.
     pub column_orders: Vec<ColumnOrder>,
 }
 
 impl FileMetaData {
+    /// Find the leaf column whose full schema path equals `path`.
     pub fn leaf_by_path(&self, path: &[&str]) -> Option<&LeafColumn> {
         self.leaves.iter().find(|leaf| {
             leaf.path.len() == path.len() && leaf.path.iter().zip(path).all(|(a, b)| a == b)
@@ -565,8 +677,16 @@ impl FileMetaData {
 /// Outcome of inspecting a suffix tail of a Parquet file.
 #[derive(Debug)]
 pub enum FooterParse {
+    /// The tail contained the whole footer, which parsed successfully.
     Complete(FileMetaData),
-    NeedBytes { offset: u64, length: u64 },
+    /// The footer starts before the tail; fetch exactly `length` bytes at `offset` and pass
+    /// them to [`parse_file_metadata`].
+    NeedBytes {
+        /// Absolute file offset where the Thrift footer begins.
+        offset: u64,
+        /// Thrift footer length in bytes.
+        length: u64,
+    },
 }
 
 /// Shared footer-size limit applied by every metadata entry point.
@@ -1186,44 +1306,71 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
     Ok(leaves)
 }
 
+/// Parquet page type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageType {
+    /// Data page (v1).
     DataPage = 0,
+    /// Index page (skipped).
     IndexPage = 1,
+    /// Dictionary page.
     DictionaryPage = 2,
+    /// Data page (v2).
     DataPageV2 = 3,
 }
 
+/// Type-specific page header fields.
 #[derive(Debug, Clone)]
 pub enum PageHeaderKind {
+    /// `DataPageHeader` (v1).
     Data {
+        /// Definition-level encoding.
         def_encoding: Encoding,
+        /// Repetition-level encoding.
         rep_encoding: Encoding,
+        /// Number of level entries (values including nulls).
         num_values: usize,
+        /// Value encoding.
         encoding: Encoding,
     },
+    /// `DictionaryPageHeader`.
     Dictionary {
+        /// Number of dictionary entries.
         num_values: usize,
+        /// Dictionary value encoding.
         encoding: Encoding,
     },
+    /// `DataPageHeaderV2`.
     DataV2 {
+        /// Number of level entries (values including nulls).
         num_values: usize,
+        /// Value encoding.
         encoding: Encoding,
+        /// Byte length of the uncompressed definition levels.
         def_levels_byte_len: usize,
+        /// Byte length of the uncompressed repetition levels.
         rep_levels_byte_len: usize,
+        /// Whether the values section is compressed.
         is_compressed: bool,
     },
+    /// Index page or other page without a decoded body header.
     Other,
 }
 
+/// Parsed Thrift `PageHeader`.
 #[derive(Debug, Clone)]
 pub struct PageHeader {
+    /// Page type.
     pub page_type: PageType,
+    /// Uncompressed page body size in bytes.
     pub uncompressed_page_size: usize,
+    /// Compressed page body size in bytes.
     pub compressed_page_size: usize,
+    /// Type-specific header fields.
     pub kind: PageHeaderKind,
 }
 
+/// Parse a Thrift `PageHeader` from the start of `bytes`, returning it and the number of header bytes consumed.
 pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetError> {
     let mut r = CompactReader::new(bytes);
     let mut page_type = None;

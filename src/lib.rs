@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![warn(missing_debug_implementations)]
+#![warn(missing_docs, missing_debug_implementations)]
 #![warn(unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 //! Minimal, pure-Rust, IO-free Apache Parquet reader and writer.
@@ -105,21 +105,31 @@ pub enum ErrorKind {
     Corrupt,
 }
 
+/// Errors returned by Parquet parsing, decoding and writing.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParquetError {
+    /// Cancellation or a working-memory budget limit from [`work`].
     #[error(transparent)]
     Work(#[from] work::WorkError),
+    /// Structurally invalid, truncated or inconsistent Parquet data.
     #[error("invalid Parquet format: {0}")]
     Format(String),
+    /// Malformed Thrift `CompactProtocol` encoding in footer or page headers.
     #[error("Thrift CompactProtocol decode error: {0}")]
     Thrift(String),
+    /// Page compression or decompression failure.
     #[error("Parquet page codec error: {0}")]
     Codec(String),
+    /// A valid Parquet feature (codec, encoding, type) this crate does not implement.
     #[error("unsupported Parquet feature: {0}")]
     Unsupported(String),
+    /// A requested column path does not match any schema leaf.
     #[error("unknown Parquet column: {}", path.join("."))]
-    UnknownColumn { path: Vec<String> },
+    UnknownColumn {
+        /// The requested column path components.
+        path: Vec<String>,
+    },
 }
 
 impl ParquetError {
@@ -138,8 +148,11 @@ impl ParquetError {
 /// Planned byte range for a single column chunk within a row group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedColumnChunk {
+    /// Index of the leaf column in [`FileMetaData::leaves`].
     pub leaf_index: usize,
+    /// Absolute byte offset of the column chunk in the file.
     pub offset: u64,
+    /// Column chunk length in bytes.
     pub length: u64,
 }
 

@@ -6,22 +6,36 @@ use crate::ParquetError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum CompactType {
+    /// End of struct (field stop marker).
     Stop = 0,
+    /// Boolean `true` (value encoded in the field header).
     BoolTrue = 1,
+    /// Boolean `false` (value encoded in the field header).
     BoolFalse = 2,
+    /// Signed 8-bit integer.
     Byte = 3,
+    /// Zigzag varint 16-bit integer.
     I16 = 4,
+    /// Zigzag varint 32-bit integer.
     I32 = 5,
+    /// Zigzag varint 64-bit integer.
     I64 = 6,
+    /// Little-endian IEEE 754 64-bit float.
     Double = 7,
+    /// Varint length-prefixed bytes (also used for strings).
     Binary = 8,
+    /// List container.
     List = 9,
+    /// Set container.
     Set = 10,
+    /// Map container.
     Map = 11,
+    /// Nested struct.
     Struct = 12,
 }
 
 impl CompactType {
+    /// Decode the wire type from the low 4 bits of `n`; errors on values above 12.
     pub fn from_nibble(n: u8) -> Result<Self, ParquetError> {
         match n & 0x0f {
             0 => Ok(Self::Stop),
@@ -52,21 +66,25 @@ pub struct CompactReader<'a> {
 }
 
 impl<'a> CompactReader<'a> {
+    /// Create a reader positioned at the start of `buf`.
     pub fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
     #[inline]
+    /// Current byte offset into the buffer.
     pub fn pos(&self) -> usize {
         self.pos
     }
 
     #[inline]
+    /// Number of unread bytes.
     pub fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
 
     #[inline]
+    /// Read one raw byte.
     pub fn read_u8(&mut self) -> Result<u8, ParquetError> {
         let b = *self
             .buf
@@ -77,6 +95,7 @@ impl<'a> CompactReader<'a> {
     }
 
     #[inline]
+    /// Borrow the next `len` bytes, erroring on EOF.
     pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], ParquetError> {
         let end = self
             .pos
@@ -93,6 +112,7 @@ impl<'a> CompactReader<'a> {
         Ok(slice)
     }
 
+    /// Read an unsigned LEB128 varint as `u64`.
     pub fn read_varint_u64(&mut self) -> Result<u64, ParquetError> {
         crate::varint::decode_varint_u64(self.buf, &mut self.pos).map_err(|e| match e {
             crate::varint::VarintError::UnexpectedEof => ParquetError::Thrift(format!(
@@ -106,30 +126,35 @@ impl<'a> CompactReader<'a> {
     }
 
     #[inline]
+    /// Read an unsigned LEB128 varint, erroring if it exceeds `u32`.
     pub fn read_varint_u32(&mut self) -> Result<u32, ParquetError> {
         let v = self.read_varint_u64()?;
         u32::try_from(v).map_err(|_| ParquetError::Thrift("varint overflows u32".into()))
     }
 
     #[inline]
+    /// Read a zigzag-encoded `i16`.
     pub fn read_i16(&mut self) -> Result<i16, ParquetError> {
         let v = self.read_i32()?;
         i16::try_from(v).map_err(|_| ParquetError::Thrift("zigzag i16 overflow".into()))
     }
 
     #[inline]
+    /// Read a zigzag-encoded `i32`.
     pub fn read_i32(&mut self) -> Result<i32, ParquetError> {
         let u = self.read_varint_u32()?;
         Ok(((u >> 1) as i32) ^ (-((u & 1) as i32)))
     }
 
     #[inline]
+    /// Read a zigzag-encoded `i64`.
     pub fn read_i64(&mut self) -> Result<i64, ParquetError> {
         let u = self.read_varint_u64()?;
         Ok(((u >> 1) as i64) ^ (-((u & 1) as i64)))
     }
 
     #[inline]
+    /// Read a little-endian `f64`.
     pub fn read_f64(&mut self) -> Result<f64, ParquetError> {
         let raw = self.read_bytes(8)?;
         let arr: [u8; 8] = raw
@@ -138,11 +163,13 @@ impl<'a> CompactReader<'a> {
         Ok(f64::from_le_bytes(arr))
     }
 
+    /// Borrow a varint length-prefixed byte string.
     pub fn read_binary(&mut self) -> Result<&'a [u8], ParquetError> {
         let len = self.read_varint_u32()? as usize;
         self.read_bytes(len)
     }
 
+    /// Read a length-prefixed UTF-8 string into an owned `String`.
     pub fn read_string(&mut self) -> Result<String, ParquetError> {
         let raw = self.read_binary()?;
         std::str::from_utf8(raw)

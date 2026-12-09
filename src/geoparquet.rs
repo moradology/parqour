@@ -21,18 +21,26 @@ pub fn is_geoparquet_path(uri: &str) -> bool {
 /// Leaf column indices of a GeoParquet 1.1 `covering.bbox` or conventional `bbox.{xmin,ymin,xmax,ymax}` struct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BboxCols {
+    /// Leaf index of the `xmin` column.
     pub xmin: usize,
+    /// Leaf index of the `ymin` column.
     pub ymin: usize,
+    /// Leaf index of the `xmax` column.
     pub xmax: usize,
+    /// Leaf index of the `ymax` column.
     pub ymax: usize,
 }
 
 /// Per-RowGroup spatial bounds extracted from `bbox` column chunk statistics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowGroupBboxStat {
+    /// Minimum of the `xmin` column.
     pub xmin: f64,
+    /// Minimum of the `ymin` column.
     pub ymin: f64,
+    /// Maximum of the `xmax` column.
     pub xmax: f64,
+    /// Maximum of the `ymax` column.
     pub ymax: f64,
 }
 
@@ -128,9 +136,13 @@ impl SpatialBoundEvidence {
 /// Column paths inside `columns.<col>.covering.bbox`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BboxCovering {
+    /// Schema path of the `xmin` leaf.
     pub xmin: Vec<String>,
+    /// Schema path of the `ymin` leaf.
     pub ymin: Vec<String>,
+    /// Schema path of the `xmax` leaf.
     pub xmax: Vec<String>,
+    /// Schema path of the `ymax` leaf.
     pub ymax: Vec<String>,
 }
 
@@ -185,11 +197,17 @@ impl GeoCrsState {
 /// Parsed GeoParquet `columns.<col>.crs` value (PROJJSON object or string identifier).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeoCrs {
+    /// Authority name (e.g. `EPSG`, `OGC`) from PROJJSON `id.authority` or the `AUTH:` prefix of a string CRS.
     pub authority: Option<String>,
+    /// Numeric authority code, when the code parses as an integer.
     pub code: Option<i64>,
+    /// Authority code as a string (e.g. `4326`, `CRS84`); for a string CRS without `:`, the whole string.
     pub code_str: Option<String>,
+    /// PROJJSON `name`, or the trimmed CRS string.
     pub name: Option<String>,
+    /// PROJJSON `type` (e.g. `GeographicCRS`, `ProjectedCRS`).
     pub crs_type: Option<String>,
+    /// The original JSON value.
     pub raw: Value,
 }
 
@@ -319,8 +337,11 @@ impl GeoCrs {
 /// Parsed per-column entry in GeoParquet `"geo"` `columns.<name>`.
 #[derive(Debug, Clone)]
 pub struct GeoColumnMeta {
+    /// Geometry encoding (e.g. `WKB`).
     pub encoding: String,
+    /// Declared geometry types (e.g. `Polygon`); empty means any.
     pub geometry_types: Vec<String>,
+    /// `true` when `edges` is `"spherical"`.
     pub spherical_edges: bool,
     /// Declared CRS when explicitly present and non-null.
     ///
@@ -329,7 +350,9 @@ pub struct GeoColumnMeta {
     pub crs: Option<GeoCrs>,
     /// Full GeoParquet 1.1 CRS state (`DefaultCrs84`, `Unknown`, or `Declared`).
     pub crs_state: GeoCrsState,
+    /// Column-level `[xmin, ymin, xmax, ymax]` bounds, if declared.
     pub bbox: Option<[f64; 4]>,
+    /// GeoParquet 1.1 `covering.bbox` column paths, if declared.
     pub covering_bbox: Option<BboxCovering>,
 }
 
@@ -343,12 +366,16 @@ impl GeoColumnMeta {
 /// Parsed GeoParquet `"geo"` file-level key-value metadata.
 #[derive(Debug, Clone)]
 pub struct GeoParquetMeta {
+    /// GeoParquet specification version string.
     pub version: Option<String>,
+    /// Name of the primary geometry column.
     pub primary_column: String,
+    /// Per-geometry-column metadata keyed by column name.
     pub columns: HashMap<String, GeoColumnMeta>,
 }
 
 impl GeoParquetMeta {
+    /// Metadata for [`Self::primary_column`], if present in [`Self::columns`].
     pub fn primary(&self) -> Option<&GeoColumnMeta> {
         self.columns.get(&self.primary_column)
     }
