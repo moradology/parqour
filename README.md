@@ -1,17 +1,16 @@
-# mini-parquet
+# `mini-parquet`
 
-Minimal, pure-Rust, sans-IO ranged Apache Parquet reader and writer.
+**A small, pure-Rust, sans-IO ranged Apache Parquet reader (and minimal writer) with no `arrow`, `parquet`, or `thrift` dependency tree.** Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-It exists for workloads like Kerchunk reference stores and STAC-GeoParquet catalogs, where pulling in the `arrow` / `parquet` / `thrift` dependency trees is too heavy. There is no I/O in the crate: you hand it byte slices (or a fetch closure) and it tells you which ranges to read.
+Not yet published to crates.io; API may change before a first release.
 
-- 1-RTT speculative footer parsing (`footer_tail_range`, `parse_footer_from_tail`, `parse_footer_with_fetch`)
-- Row-group statistics pruning and per-column byte-range planning
-- Nested `STRUCT` and `MAP` columns (leaf projection by path)
-- GeoParquet `"geo"` metadata parsing and row-group bbox pruning (covering `bbox` struct columns)
-- Page compression: `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI` (via pure-Rust `snap`, `flate2`/`zlib-rs`, `ruzstd`, `brotli`)
-- `#![forbid(unsafe_code)]`; optional cooperative memory budget and cancellation hooks (`work` module)
+## Why it exists
 
-## Quickstart
+In STAC-GeoParquet catalogs, Kerchunk reference stores, and browser/WASM viewers, you rarely want to materialize Arrow `RecordBatch`es—you want a 1-RTT tail read, row-group bbox pruning, and 3–4 small columns decoded straight into Rust values without pulling in 150+ crates or a multi-megabyte `.wasm` bundle.
+
+The crate does no I/O: you pass byte slices or a fetch closure and it tells you which byte ranges to read. `#![forbid(unsafe_code)]`, builds for `wasm32-unknown-unknown` with and without default features.
+
+## Example
 
 ```rust
 use mini_parquet::writer::{ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet};
@@ -24,43 +23,31 @@ let cols = [WriteColumn::required(
 let bytes = write_parquet(&cols, &ParquetWriterOptions::default())?;
 
 let file = ParquetFile::from_slice(&bytes)?;
-assert_eq!(file.metadata().num_rows, 2);
-
 let proj = file.project_row_group(0, &[&["id"]])?;
 let id_col = proj.column(&["id"]).expect("projected id column");
-let range = id_col.range(); // fetch exactly these bytes from any source
+let range = id_col.range();
 let decoded = id_col.decode(range.slice(&bytes).unwrap())?;
 assert!(matches!(decoded.values, TypedValues::Int64(ref v) if v == &[1, 2]));
 # Ok::<(), mini_parquet::ParquetError>(())
 ```
 
-## Supported scope (honest version)
+## What this is not
+
+**Not a replacement for `arrow-rs` / `parquet`.** If you need Arrow `RecordBatch`es, DataFusion/Polars/GeoArrow zero-copy interop, or guaranteed coverage of every Parquet file emitted by Spark/DuckDB/PyArrow, use the `parquet` crate.
 
 | Area | Supported | Not supported |
-|---|---|---|
+| :--- | :--- | :--- |
 | Page types | Data page v1, v2, dictionary page | Index pages, bloom filters, page indexes |
-| Encodings | `PLAIN`, `PLAIN_DICTIONARY` / `RLE_DICTIONARY`, `RLE` (levels, booleans), `DELTA_*` | `BYTE_STREAM_SPLIT`, other unlisted encodings |
+| Encodings | `PLAIN`, `PLAIN_DICTIONARY` / `RLE_DICTIONARY`, `RLE`, `DELTA_*` | `BYTE_STREAM_SPLIT`, other unlisted encodings |
 | Physical types | `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` | `INT96` |
+| Compression | `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI` (`brotli` feature, default) | `LZO`, `LZ4` |
 | Nesting | Optional/required leaves, `STRUCT`, `MAP`, repeated leaves | Full Dremel record assembly into row objects |
-| Encryption | – | Parquet modular encryption |
+| Encryption | — | Parquet modular encryption |
 
-Writer: minimal, aimed at fixtures and manifests (flat and nested columns, optional GeoParquet v1.1 `"geo"` metadata, per-page compression).
-
-Zstd compression caveat: the pure-Rust `ruzstd` encoder only implements `Uncompressed` and `Fastest` (~level 1), so any positive `zstd_level` writes with `Fastest`. Decompression handles all standard zstd frames.
-
-## Features
-
-- `brotli` (default): Brotli page compression/decompression. Without it, Brotli pages return `ParquetError::Unsupported`.
-- `test-util`: exposes `compress_snappy_for_test` for downstream tests.
-
-## WASM
-
-Builds for `wasm32-unknown-unknown` with and without default features (no C toolchain, no threads, no I/O). CI checks both.
-
-## MSRV
-
-Rust 1.88+, edition 2024.
+**Caveats:**
+- The writer is minimal (meant for manifests and test fixtures). Its pure-Rust `ruzstd` encoder only writes `Uncompressed` or `Fastest` (~level 1) regardless of `zstd_level`; decompression handles all standard zstd frames.
+- Cross-writer conformance testing against DuckDB, PyArrow, Polars, and GeoPandas is tracked in [#1](https://github.com/moradology/mini-parquet/issues/1).
 
 ## License
 
-MIT
+[MIT](LICENSE)
