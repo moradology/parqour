@@ -279,6 +279,13 @@ fn check_schema_amplification(name_len: usize, leaves: usize) {
     }
     let footer = amplification_footer(name_len, leaves);
     let (parsed, peak) = measure_peak_growth(|| parse_file_metadata(&footer));
+    // Peak growth must be bounded even when the footer is rejected: a regression that
+    // materializes all leaf paths before checking the cap would otherwise go unnoticed.
+    let linear = 512 * footer.len() + BUDGET_SLACK;
+    assert!(
+        peak <= MAX_SCHEMA_PATH_BYTES + linear,
+        "footer parse grew heap by {peak} bytes"
+    );
     let Ok(meta) = parsed else { return };
     assert_eq!(meta.leaves.len(), leaves);
     let path_bytes: usize = meta
@@ -290,13 +297,6 @@ fn check_schema_amplification(name_len: usize, leaves: usize) {
     assert!(
         path_bytes <= MAX_SCHEMA_PATH_BYTES,
         "{path_bytes} path bytes"
-    );
-    // Schema elements and leaf descriptors are linear in the footer; only paths could
-    // multiply, and those are bounded above.
-    let linear = 512 * footer.len() + BUDGET_SLACK;
-    assert!(
-        peak <= MAX_SCHEMA_PATH_BYTES + linear,
-        "footer parse grew heap by {peak} bytes"
     );
 }
 
