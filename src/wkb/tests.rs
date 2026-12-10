@@ -37,12 +37,15 @@ impl WkbVisitor for Counter {
 fn encoders_roundtrip_and_truncated_srid_on_unsupported_type_is_malformed() {
     let pt = encode_wkb_point(12.5, -34.25);
     let mut c = Counter::default();
-    assert_eq!(walk_wkb(&pt, true, &mut c), Ok(pt.len()));
+    assert_eq!(walk_wkb(&pt, WkbValidation::Strict, &mut c), Ok(pt.len()));
     assert_eq!(c.points, 1);
 
     let poly = encode_wkb_bbox_polygon([0.0, 1.0, 2.0, 3.0]);
     let mut c = Counter::default();
-    assert_eq!(walk_wkb(&poly, true, &mut c), Ok(poly.len()));
+    assert_eq!(
+        walk_wkb(&poly, WkbValidation::Strict, &mut c),
+        Ok(poly.len())
+    );
     assert_eq!((c.polygons, c.rings, c.coords), (1, 1, 5));
 
     let mp = encode_wkb_multipolygon(&[
@@ -50,7 +53,7 @@ fn encoders_roundtrip_and_truncated_srid_on_unsupported_type_is_malformed() {
         vec![vec![[2.0, 2.0], [3.0, 2.0], [2.0, 3.0], [2.0, 2.0]]],
     ]);
     let mut c = Counter::default();
-    assert_eq!(walk_wkb(&mp, true, &mut c), Ok(mp.len()));
+    assert_eq!(walk_wkb(&mp, WkbValidation::Strict, &mut c), Ok(mp.len()));
     assert_eq!((c.polygons, c.rings, c.coords), (2, 2, 8));
 
     // CircularString (type 8) with EWKB SRID flag: 0..=3 trailing SRID bytes must be
@@ -60,14 +63,14 @@ fn encoders_roundtrip_and_truncated_srid_on_unsupported_type_is_malformed() {
         let mut buf = hdr.to_vec();
         buf.extend(std::iter::repeat_n(0u8, extra));
         assert!(matches!(
-            walk_wkb(&buf, true, &mut Counter::default()),
+            walk_wkb(&buf, WkbValidation::Strict, &mut Counter::default()),
             Err(WkbDecodeError::Malformed(_))
         ));
     }
     let mut full = hdr.to_vec();
     full.extend_from_slice(&4326u32.to_le_bytes());
     assert!(matches!(
-        walk_wkb(&full, true, &mut Counter::default()),
+        walk_wkb(&full, WkbValidation::Strict, &mut Counter::default()),
         Err(WkbDecodeError::UnsupportedType(_))
     ));
 }
@@ -82,7 +85,14 @@ fn big_endian_ewkb_srid_and_depth_bounds() {
     be.extend_from_slice(&3.0f64.to_be_bytes());
     be.push(0xFF);
     let mut c = Counter::default();
-    assert_eq!(walk_wkb(&be, true, &mut c), Ok(be.len() - 1));
+    assert!(matches!(
+        walk_wkb(&be, WkbValidation::Strict, &mut Counter::default()),
+        Err(WkbDecodeError::Malformed(_))
+    ));
+    assert_eq!(
+        walk_wkb(&be, WkbValidation::AllowTrailingBytes, &mut c),
+        Ok(be.len() - 1)
+    );
     assert_eq!((c.srids, c.points), (vec![4326], 1));
 
     let make_nested = |levels: usize| {
@@ -95,9 +105,20 @@ fn big_endian_ewkb_srid_and_depth_bounds() {
         b.extend_from_slice(&encode_wkb_point(0.0, 0.0));
         b
     };
-    assert!(walk_wkb(&make_nested(8), true, &mut Counter::default()).is_ok());
+    assert!(
+        walk_wkb(
+            &make_nested(8),
+            WkbValidation::Strict,
+            &mut Counter::default()
+        )
+        .is_ok()
+    );
     assert!(matches!(
-        walk_wkb(&make_nested(9), true, &mut Counter::default()),
+        walk_wkb(
+            &make_nested(9),
+            WkbValidation::Strict,
+            &mut Counter::default()
+        ),
         Err(WkbDecodeError::Malformed(_))
     ));
 }
@@ -186,7 +207,10 @@ fn wire_matrix_and_checked_encoder_roundtrips() {
             for srid in [None, Some(4326)] {
                 let bytes = encode_wkb(input, dims, srid).unwrap();
                 let mut counter = Counter::default();
-                assert_eq!(walk_wkb(&bytes, true, &mut counter), Ok(bytes.len()));
+                assert_eq!(
+                    walk_wkb(&bytes, WkbValidation::Strict, &mut counter),
+                    Ok(bytes.len())
+                );
                 assert_eq!(counter.srids, srid.into_iter().collect::<Vec<_>>());
                 assert_eq!(wkb_summary(&bytes).unwrap(), expected);
             }
@@ -224,7 +248,7 @@ fn empty_points_and_invalid_ordinates() {
     for (band, dims) in LAYOUTS.into_iter().enumerate() {
         let empty = encode_wkb(&WkbGeometry::Point(None), dims, None).unwrap();
         let mut visitor = EmptyPoints::default();
-        walk_wkb(&empty, true, &mut visitor).unwrap();
+        walk_wkb(&empty, WkbValidation::Strict, &mut visitor).unwrap();
         assert_eq!(visitor.0, [dims]);
         let summary = wkb_summary(&empty).unwrap();
         assert!(summary.is_empty());
@@ -237,7 +261,7 @@ fn empty_points_and_invalid_ordinates() {
                     let mut bad = b.clone();
                     bad[at..at + 8].copy_from_slice(&v.to_le_bytes());
                     assert!(matches!(
-                        walk_wkb(&bad, true, &mut Counter::default()),
+                        walk_wkb(&bad, WkbValidation::Strict, &mut Counter::default()),
                         Err(WkbDecodeError::NonFinite(_))
                     ));
                 }
@@ -300,13 +324,20 @@ fn count_kind_order_and_trailing_errors() {
         let mut b = vec![1, multi, 0, 0, 0, 1, 0, 0, 0];
         b.extend(fixture(7, 0, false));
         assert!(matches!(wkb_summary(&b), Err(WkbDecodeError::Malformed(_))));
-        assert_eq!(walk_wkb(&b, false, &mut Counter::default()), Ok(b.len()));
+        assert_eq!(
+            walk_wkb(&b, WkbValidation::Lenient, &mut Counter::default()),
+            Ok(b.len())
+        );
     }
     let mut b = fixture(1, 0, true);
     b.push(0);
     assert!(matches!(wkb_summary(&b), Err(WkbDecodeError::Malformed(_))));
+    assert!(matches!(
+        walk_wkb(&b, WkbValidation::Strict, &mut Counter::default()),
+        Err(WkbDecodeError::Malformed(_))
+    ));
     b[0] = 2;
-    assert!(walk_wkb(&b, false, &mut Counter::default()).is_err());
+    assert!(walk_wkb(&b, WkbValidation::Lenient, &mut Counter::default()).is_err());
 }
 
 #[test]
@@ -372,7 +403,7 @@ fn visitor_sees_nested_codes_and_raw_vertex_layout() {
         }
     }
     let mut v = Inspect { codes: vec![] };
-    walk_wkb(&fixture(5, 2, true), true, &mut v).unwrap();
+    walk_wkb(&fixture(5, 2, true), WkbValidation::Strict, &mut v).unwrap();
     assert_eq!(v.codes, [2005, 2002]);
 }
 
@@ -462,7 +493,7 @@ fn nonfinite_in_any_lane_rejected_before_sequence_callback() {
                     });
                     let mut counter = Counter::default();
                     assert!(matches!(
-                        walk_wkb(&line, true, &mut counter),
+                        walk_wkb(&line, WkbValidation::Strict, &mut counter),
                         Err(WkbDecodeError::NonFinite(_))
                     ));
                     assert_eq!(counter.coords, 0);
@@ -497,4 +528,40 @@ fn polygon_writer_preserves_all_ordinate_bits_and_ring_counts() {
         }
     }
     assert_eq!(encode_wkb_polygon(&rings), wire);
+
+    // Slice-based and *_into encoders produce identical output without intermediate Vecs.
+    let ring_slice: &[[f64; 2]] = &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let mut buf = Vec::new();
+    encode_wkb_polygon_into(&[ring_slice], &mut buf);
+    assert_eq!(buf, encode_wkb_polygon(&[ring_slice]));
+    let mut mp_buf = Vec::new();
+    encode_wkb_multipolygon_into(&[&[ring_slice][..]], &mut mp_buf);
+    assert_eq!(mp_buf, encode_wkb_multipolygon(&[&[ring_slice][..]]));
+
+    let mut pt_buf = Vec::new();
+    encode_wkb_point_into(1.5, -2.5, &mut pt_buf);
+    assert_eq!(pt_buf, encode_wkb_point(1.5, -2.5));
+
+    let mut summary = WkbSummary::default();
+    let row = summary.observe_wkb(&buf).unwrap();
+    assert_eq!(row.iso_type_code, 3);
+    assert_eq!(summary.geospatial_types, vec![3]);
+    assert_eq!(
+        WkbCoord::xy(1., 2.),
+        WkbCoord {
+            x: 1.,
+            y: 2.,
+            z: None,
+            m: None
+        }
+    );
+    assert_eq!(
+        WkbCoord::xyz(1., 2., 3.),
+        WkbCoord {
+            x: 1.,
+            y: 2.,
+            z: Some(3.),
+            m: None
+        }
+    );
 }

@@ -43,16 +43,14 @@ fn geoparquet_v11_roundtrip_with_stats_and_wkb() {
             ColumnData::Binary(Values::Required(wkbs.clone())),
         ),
     ];
-    let geo = GeoParquetV11Spec {
-        primary_column: "geometry".into(),
-        geometry_types: vec!["Polygon".into()],
-        bbox: Some([-122.5, 37.7, -122.3, 37.8]),
-        bbox_column: Some("bbox".into()),
-        crs: GeoCrsState::DefaultCrs84,
-        ..Default::default()
-    };
+    let geo = GeoParquetSpec::new()
+        .with_primary_column("geometry")
+        .with_geometry_types(["Polygon"])
+        .with_bbox([-122.5, 37.7, -122.3, 37.8])
+        .with_bbox_column("bbox")
+        .with_crs(GeoCrsState::DefaultCrs84);
 
-    let bytes = write_geoparquet(&cols, &geo, WriterOptions::default()).unwrap();
+    let bytes = write_geoparquet(&cols, &geo, &WriterOptions::default()).unwrap();
     let file = ParquetFile::from_slice(&bytes).unwrap();
     let meta = file.metadata();
     assert_eq!(meta.num_rows(), 2);
@@ -128,7 +126,7 @@ fn every_codec_and_multi_row_group_roundtrip() {
     #[cfg(feature = "brotli")]
     codecs.push(CompressionCodec::Brotli);
     for codec in codecs {
-        let opts = opts(codec).with_row_group_size(NonZeroUsize::new(2).unwrap());
+        let opts = opts(codec).with_row_group_size(2);
         let bytes = write_parquet(&cols, &opts).unwrap();
         let file = ParquetFile::from_slice(&bytes).unwrap();
         assert_eq!(file.num_rows(), 5);
@@ -279,15 +277,12 @@ fn geoparquet_spec_json_variants_and_wkb_encoders() {
     use serde_json::Value;
 
     // Explicit crs: null, no bbox, no covering
-    let spec_null_crs = GeoParquetV11Spec {
-        primary_column: "geom".into(),
-        geometry_types: vec!["Point".into()],
-        bbox: None,
-        bbox_column: None,
-        crs: GeoCrsState::Unknown,
-        ..Default::default()
-    };
-    let parsed: Value = serde_json::from_str(&spec_null_crs.to_json_string()).unwrap();
+    let spec_null_crs = GeoParquetSpec::new()
+        .with_primary_column("geom")
+        .with_geometry_types(["Point"])
+        .without_bbox_column()
+        .with_crs(GeoCrsState::Unknown);
+    let parsed: Value = serde_json::from_str(&spec_null_crs.to_json_string().unwrap()).unwrap();
     assert_eq!(parsed["version"], "1.1.0");
     assert_eq!(parsed["primary_column"], "geom");
     let geom_obj = &parsed["columns"]["geom"];
@@ -295,16 +290,26 @@ fn geoparquet_spec_json_variants_and_wkb_encoders() {
     assert!(geom_obj.get("bbox").is_none());
     assert!(geom_obj.get("covering").is_none());
 
-    // Omitted (default CRS84) and declared CRSs
-    let parsed: Value =
-        serde_json::from_str(&GeoParquetV11Spec::default().to_json_string()).unwrap();
+    // Omitted (default CRS84), default empty geometry_types, declared CRS, and Native2_0 None
+    let default_spec = GeoParquetSpec::default();
+    assert!(default_spec.geometry_types.is_empty());
+    let parsed: Value = serde_json::from_str(&default_spec.to_json_string().unwrap()).unwrap();
     assert!(parsed["columns"]["geometry"].get("crs").is_none());
-    let declared = GeoParquetV11Spec {
-        crs: GeoCrsState::Declared(GeoCrs::from_json(&Value::from("EPSG:32610")).unwrap()),
-        ..GeoParquetV11Spec::default()
-    };
-    let parsed: Value = serde_json::from_str(&declared.to_json_string()).unwrap();
+    assert_eq!(
+        parsed["columns"]["geometry"]["geometry_types"],
+        serde_json::json!([])
+    );
+    let declared = GeoParquetSpec::default().with_crs(GeoCrsState::Declared(
+        GeoCrs::from_json(&Value::from("EPSG:32610")).unwrap(),
+    ));
+    let parsed: Value = serde_json::from_str(&declared.to_json_string().unwrap()).unwrap();
     assert_eq!(parsed["columns"]["geometry"]["crs"], "EPSG:32610");
+    assert_eq!(
+        GeoParquetSpec::default()
+            .with_mode(GeoParquetWriteMode::Native2_0)
+            .to_json_string(),
+        None
+    );
 
     // WKB Point: 1 byte order (1) + 4 byte type (1) + 2 * 8 byte f64 = 21 bytes
     let pt = encode_wkb_point(12.5, -34.25);
@@ -390,17 +395,27 @@ fn column_chunk_file_offset_is_zero_and_pages_are_checked() {
 
     // A page above the reader's value cap is rejected rather than written unreadably.
     let err = wrap_data_page_v1(8, &[0; 8], MAX_PAGE_VALUES + 1, Encoding::Plain).unwrap_err();
-    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
     let err = wrap_data_page_v1(usize::MAX, &[], 1, Encoding::Plain).unwrap_err();
-    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
     assert!(wrap_data_page_v1(8, &[0; 8], 2, Encoding::Plain).is_ok());
 
     let big = vec![0i32; MAX_PAGE_VALUES + 1];
     let err = write_parquet(
-        &[Column::new("x", ColumnData::Int32(Values::Required(big)))],
+        &[Column::int32("x", big)],
         &WriterOptions::default()
             .with_compression(CompressionCodec::Uncompressed)
-            .with_row_group_size(NonZeroUsize::new(MAX_PAGE_VALUES + 1).unwrap()),
+            .with_row_group_size(MAX_PAGE_VALUES + 1),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
+
+    // Zero row_group_size fails cleanly with InvalidInput.
+    let err = write_parquet(
+        &[Column::int32("x", vec![1])],
+        &WriterOptions::default()
+            .with_compression(CompressionCodec::Uncompressed)
+            .with_row_group_size(0),
     )
     .unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
@@ -410,48 +425,33 @@ fn column_chunk_file_offset_is_zero_and_pages_are_checked() {
 #[test]
 fn write_geoparquet_rejects_bad_column_references() {
     let wkb = encode_wkb_point(1.0, 2.0);
-    let geom = || {
-        Column::new(
-            "geometry",
-            ColumnData::Binary(Values::Required(vec![wkb.clone()])),
-        )
+    let geom = || Column::binary("geometry", vec![wkb.clone()]);
+    let write = |cols: &[Column], geo: &GeoParquetSpec| {
+        write_geoparquet(cols, geo, &WriterOptions::default()).map(|_| ())
     };
-    let write = |cols: &[Column], geo: &GeoParquetV11Spec| {
-        write_geoparquet(cols, geo, WriterOptions::default()).map(|_| ())
-    };
-    let spec = GeoParquetV11Spec::default();
+    let spec = GeoParquetSpec::default();
     let invalid = crate::ErrorKind::InvalidInput;
 
     // Missing primary column.
-    let missing = GeoParquetV11Spec {
-        primary_column: "nope".into(),
-        ..spec.clone()
-    };
+    let missing = spec.clone().with_primary_column("nope");
     assert_eq!(write(&[geom()], &missing).unwrap_err().kind(), invalid);
     // Primary column of the wrong type.
-    let not_binary = [Column::new(
-        "geometry",
-        ColumnData::Int32(Values::Required(vec![1])),
-    )];
+    let not_binary = [Column::int32("geometry", vec![1])];
     assert_eq!(write(&not_binary, &spec).unwrap_err().kind(), invalid);
     // Optional (nullable) primary geometry is binary, so it is accepted, but a covering
     // column that is not a Bbox struct is not.
-    let bad_cover = [
-        geom(),
-        Column::new("bbox", ColumnData::Int32(Values::Required(vec![1]))),
-    ];
+    let bad_cover = [geom(), Column::int32("bbox", vec![1])];
     assert_eq!(write(&bad_cover, &spec).unwrap_err().kind(), invalid);
     // Covering column named like the primary column.
-    let same = GeoParquetV11Spec {
-        bbox_column: Some("geometry".into()),
-        ..spec.clone()
-    };
+    let same = spec.clone().with_bbox_column("geometry");
     assert_eq!(write(&[geom()], &same).unwrap_err().kind(), invalid);
-    // Absent covering is generated; disabled covering is allowed.
-    write(&[geom()], &spec).unwrap();
-    let none = GeoParquetV11Spec {
-        bbox_column: None,
-        ..spec
-    };
+    // Absent covering is generated; disabled covering is allowed; default infers Point (not Polygon).
+    let written = write_geoparquet(&[geom()], &spec, &WriterOptions::default()).unwrap();
+    let parsed = ParquetFile::from_slice(&written).unwrap();
+    let geo_meta = crate::geoparquet::parse_geo_metadata(parsed.metadata())
+        .unwrap()
+        .unwrap();
+    assert_eq!(geo_meta.primary().unwrap().geometry_types(), ["Point"]);
+    let none = spec.without_bbox_column();
     write(&[geom()], &none).unwrap();
 }

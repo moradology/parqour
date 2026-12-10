@@ -1,4 +1,4 @@
-//! External acceptance tests for GeoParquet 1.1 CRS states (issue #1232).
+//! External acceptance tests for GeoParquet 1.1 CRS states.
 #![cfg(all(feature = "geoparquet", feature = "writer"))]
 
 #[test]
@@ -129,26 +129,17 @@ const DECLARED_UTM10N: &str = r#"{
 /// that deliberately invalid CRS values can be written too.
 fn parquet_fixture(crs_json: Option<&str>) -> Vec<u8> {
     use mini_parquet::writer::{
-        Column, ColumnData, GeoParquetV11Spec, Values, WriterOptions, encode_wkb_point,
-        write_parquet,
+        Column, GeoParquetSpec, WriterOptions, encode_wkb_point, write_parquet,
     };
 
     let cols = [
-        Column::new(
-            "elevation",
-            ColumnData::Int32(Values::Optional(vec![Some(12), None, Some(19)])),
-        ),
-        Column::new(
-            "geometry",
-            ColumnData::Binary(Values::Required(vec![encode_wkb_point(1., 2.); 3])),
-        ),
+        Column::int32("elevation", vec![Some(12), None, Some(19)]),
+        Column::binary("geometry", vec![encode_wkb_point(1., 2.); 3]),
     ];
-    let spec = GeoParquetV11Spec {
-        geometry_types: vec!["Point".into()],
-        bbox_column: None,
-        ..GeoParquetV11Spec::default()
-    };
-    let mut geo: serde_json::Value = serde_json::from_str(&spec.to_json_string()).unwrap();
+    let spec = GeoParquetSpec::new()
+        .with_geometry_types(["Point"])
+        .without_bbox_column();
+    let mut geo: serde_json::Value = serde_json::from_str(&spec.to_json_string().unwrap()).unwrap();
     if let Some(crs) = crs_json {
         geo["columns"]["geometry"]["crs"] = serde_json::from_str(crs).unwrap();
     }

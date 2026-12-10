@@ -118,7 +118,7 @@ fn dump(bytes: &[u8], projection: Option<&Projection>) -> Result<Value, Box<dyn 
     };
     let leaves: Vec<_> = selected.iter().map(|l| json!({
         "leaf_index": l.leaf_index(), "path": l.path(), "physical_type": l.physical_type().to_string(),
-        "decimal_params": l.decimal_params(), "type_length": l.type_length(), "logical_type": l.logical_type().map(|t| format!("{t:?}")),
+        "decimal_params": l.decimal_params().map(|d| (d.precision, d.scale)), "type_length": l.type_length(), "logical_type": l.logical_type().map(|t| format!("{t:?}")),
         "converted_type": l.converted_type(), "max_def_level": l.max_def_level(), "max_rep_level": l.max_rep_level(),
     })).collect();
     let row_groups: Vec<_> = meta.row_groups().iter().enumerate().map(|(i, rg)| json!({

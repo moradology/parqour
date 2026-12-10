@@ -1,6 +1,8 @@
 //! Parquet page decompression and value decoders (`PLAIN`, `RLE_DICTIONARY`, `RLE`,
 //! `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`).
 
+use std::iter::FusedIterator;
+
 use crate::compact::CompactReader;
 use crate::memory::{MemoryError, Reservation};
 use crate::metadata::{
@@ -128,6 +130,7 @@ impl Default for ByteArrayBuffer {
 
 impl ByteArrayBuffer {
     /// Creates an empty buffer.
+    #[inline]
     pub fn new() -> Self {
         Self::with_capacity(0, 0)
     }
@@ -141,18 +144,22 @@ impl ByteArrayBuffer {
         }
     }
     /// Number of values, including empty slices.
+    #[inline]
     pub fn len(&self) -> usize {
         self.offsets.len() - 1
     }
     /// Whether there are no values.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
     /// Concatenated payload.
+    #[inline]
     pub fn data(&self) -> &[u8] {
         &self.data
     }
     /// Boundaries of each value within the payload.
+    #[inline]
     pub fn offsets(&self) -> &[u32] {
         &self.offsets
     }
@@ -195,6 +202,21 @@ impl ByteArrayBuffer {
             _ => None,
         }
     }
+    /// Moves all values from `other` into `self`, returning an error if the combined payload
+    /// exceeds the `u32` offset range.
+    pub fn append(&mut self, other: &mut Self) -> Result<(), ParquetError> {
+        if other.is_empty() {
+            return Ok(());
+        }
+        let base = self.data.len() as u32;
+        self.end_after(other.data.len())?;
+        self.data.extend_from_slice(&other.data);
+        self.offsets
+            .extend(other.offsets[1..].iter().map(|&o| base + o));
+        other.data.clear();
+        other.offsets.truncate(1);
+        Ok(())
+    }
     /// Borrows one value by index.
     #[inline]
     pub fn get(&self, index: usize) -> Option<&[u8]> {
@@ -202,6 +224,7 @@ impl ByteArrayBuffer {
         Some(&self.data[bounds[0] as usize..bounds[1] as usize])
     }
     /// Iterates over borrowed values.
+    #[inline]
     pub fn iter(&self) -> ByteArrayIter<'_> {
         ByteArrayIter {
             data: &self.data,
@@ -224,8 +247,19 @@ impl ByteArrayBuffer {
     }
 }
 
+impl<'a> IntoIterator for &'a ByteArrayBuffer {
+    type Item = &'a [u8];
+    type IntoIter = ByteArrayIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl std::ops::Index<usize> for ByteArrayBuffer {
     type Output = [u8];
+    #[inline]
     fn index(&self, index: usize) -> &[u8] {
         let bounds = &self.offsets[index..][..2];
         &self.data[bounds[0] as usize..bounds[1] as usize]
@@ -240,16 +274,19 @@ pub struct ByteArrayIter<'a> {
 }
 impl<'a> Iterator for ByteArrayIter<'a> {
     type Item = &'a [u8];
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         self.bounds
             .next()
             .map(|b| &self.data[b[0] as usize..b[1] as usize])
     }
+    #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.bounds.size_hint()
     }
 }
 impl DoubleEndedIterator for ByteArrayIter<'_> {
+    #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
         self.bounds
             .next_back()
@@ -257,6 +294,7 @@ impl DoubleEndedIterator for ByteArrayIter<'_> {
     }
 }
 impl ExactSizeIterator for ByteArrayIter<'_> {}
+impl FusedIterator for ByteArrayIter<'_> {}
 
 /// Decoded typed value sequence across all non-null entries of a column chunk.
 #[derive(Debug, Clone, PartialEq)]
@@ -632,6 +670,7 @@ pub fn int96_to_unix_nanos(raw: [u8; 12]) -> Option<i64> {
 
 impl TypedValues {
     /// Number of values.
+    #[inline]
     pub fn len(&self) -> usize {
         match self {
             Self::Boolean(v) => v.len(),
@@ -645,15 +684,32 @@ impl TypedValues {
     }
 
     /// Whether there are no values.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    #[inline]
+    fn type_name(&self) -> &'static str {
+        match self {
+            Self::Boolean(_) => "BOOLEAN",
+            Self::Int32(_) => "INT32",
+            Self::Int64(_) => "INT64",
+            Self::Int96(_) => "INT96",
+            Self::Float(_) => "FLOAT",
+            Self::Double(_) => "DOUBLE",
+            Self::ByteArray(_) => "BYTE_ARRAY",
+        }
     }
 
     /// Consume the dense, non-null values of an INT96 column.
     pub fn into_int96(self) -> Result<Vec<[u8; 12]>, ParquetError> {
         match self {
             Self::Int96(values) => Ok(values),
-            _ => Err(bad_input("expected INT96 column".into())),
+            other => Err(bad_input(format!(
+                "expected INT96 column, got {}",
+                other.type_name()
+            ))),
         }
     }
 
@@ -694,6 +750,37 @@ impl TypedValues {
             _ => self.len().saturating_mul(self.fixed_width().unwrap_or(0)),
         }
     }
+
+    #[cfg(test)]
+    fn append(
+        &mut self,
+        other: TypedValues,
+        decoded_bytes: &mut usize,
+        max_column_bytes: usize,
+    ) -> Result<(), ParquetError> {
+        let added = match &other {
+            Self::ByteArray(v) => v.data.len().saturating_add(v.len().saturating_mul(4)),
+            _ => other.payload_bytes(),
+        };
+        charge_decoded_bytes(decoded_bytes, added, max_column_bytes)?;
+        match (self, other) {
+            (Self::Boolean(a), Self::Boolean(mut b)) => a.append(&mut b),
+            (Self::Int32(a), Self::Int32(mut b)) => a.append(&mut b),
+            (Self::Int64(a), Self::Int64(mut b)) => a.append(&mut b),
+            (Self::Int96(a), Self::Int96(mut b)) => a.append(&mut b),
+            (Self::Float(a), Self::Float(mut b)) => a.append(&mut b),
+            (Self::Double(a), Self::Double(mut b)) => a.append(&mut b),
+            (Self::ByteArray(a), Self::ByteArray(mut b)) => a.append(&mut b)?,
+            (dst, src) => {
+                return Err(ParquetError::encoding(format!(
+                    "column page type mismatch: expected {}, got {}",
+                    dst.type_name(),
+                    src.type_name()
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn dict_oob(idx: u32, len: usize) -> ParquetError {
@@ -732,6 +819,7 @@ pub enum Levels {
 
 impl Levels {
     /// Schema maximum definition level (`0` for [`Levels::Required`]).
+    #[inline]
     pub fn max_def_level(&self) -> u16 {
         match self {
             Self::Required => 0,
@@ -740,6 +828,7 @@ impl Levels {
     }
 
     /// Schema maximum repetition level (`0` unless [`Levels::Repeated`]).
+    #[inline]
     pub fn max_rep_level(&self) -> u16 {
         match self {
             Self::Repeated { max_rep, .. } => *max_rep,
@@ -748,6 +837,7 @@ impl Levels {
     }
 
     /// Definition level per slot, or `None` for [`Levels::Required`].
+    #[inline]
     pub fn def_levels(&self) -> Option<&[u16]> {
         match self {
             Self::Required => None,
@@ -756,6 +846,7 @@ impl Levels {
     }
 
     /// Repetition level per slot, or `None` unless [`Levels::Repeated`].
+    #[inline]
     pub fn rep_levels(&self) -> Option<&[u16]> {
         match self {
             Self::Repeated { rep, .. } => Some(rep),
@@ -795,6 +886,99 @@ pub struct DecodedColumn {
 fn bad_input(msg: String) -> ParquetError {
     ParquetError::InvalidInput(msg)
 }
+
+struct FlatIter<'a, I> {
+    def: Option<std::slice::Iter<'a, u16>>,
+    max_def: u16,
+    values: I,
+}
+
+impl<I: ExactSizeIterator> Iterator for FlatIter<'_, I> {
+    type Item = Option<I::Item>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.def {
+            None => self.values.next().map(Some),
+            Some(def) => {
+                let &d = def.next()?;
+                Some(if d == self.max_def {
+                    self.values.next()
+                } else {
+                    None
+                })
+            }
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = match &self.def {
+            Some(def) => def.len(),
+            None => self.values.len(),
+        };
+        (n, Some(n))
+    }
+}
+
+impl<I: ExactSizeIterator> ExactSizeIterator for FlatIter<'_, I> {}
+impl<I: ExactSizeIterator> FusedIterator for FlatIter<'_, I> {}
+
+enum IntIter<'a> {
+    I64(std::slice::Iter<'a, i64>),
+    I32(std::slice::Iter<'a, i32>),
+}
+
+impl Iterator for IntIter<'_> {
+    type Item = i64;
+
+    #[inline]
+    fn next(&mut self) -> Option<i64> {
+        match self {
+            Self::I64(it) => it.next().copied(),
+            Self::I32(it) => it.next().map(|&v| i64::from(v)),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::I64(it) => it.size_hint(),
+            Self::I32(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for IntIter<'_> {}
+impl FusedIterator for IntIter<'_> {}
+
+enum FloatIter<'a> {
+    F64(std::slice::Iter<'a, f64>),
+    F32(std::slice::Iter<'a, f32>),
+}
+
+impl Iterator for FloatIter<'_> {
+    type Item = f64;
+
+    #[inline]
+    fn next(&mut self) -> Option<f64> {
+        match self {
+            Self::F64(it) => it.next().copied(),
+            Self::F32(it) => it.next().map(|&v| f64::from(v)),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::F64(it) => it.size_hint(),
+            Self::F32(it) => it.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for FloatIter<'_> {}
+impl FusedIterator for FloatIter<'_> {}
 
 impl DecodedColumn {
     /// Assemble a column from values and levels, validating that they agree.
@@ -861,21 +1045,25 @@ impl DecodedColumn {
     }
 
     /// Non-null values in slot order.
+    #[inline]
     pub fn values(&self) -> &TypedValues {
         &self.values
     }
 
     /// Definition and repetition levels.
+    #[inline]
     pub fn levels(&self) -> &Levels {
         &self.levels
     }
 
     /// Split into values and levels.
+    #[inline]
     pub fn into_parts(self) -> (TypedValues, Levels) {
         (self.values, self.levels)
     }
 
     /// Number of level slots (rows for non-repeated columns).
+    #[inline]
     pub fn num_slots(&self) -> usize {
         self.levels
             .def_levels()
@@ -896,6 +1084,15 @@ impl DecodedColumn {
             )));
         }
         Ok(())
+    }
+
+    #[inline]
+    fn flat_iter<I>(&self, values: I) -> FlatIter<'_, I> {
+        FlatIter {
+            def: self.levels.def_levels().map(<[u16]>::iter),
+            max_def: self.levels.max_def_level(),
+            values,
+        }
     }
 
     #[inline]
@@ -921,37 +1118,67 @@ impl DecodedColumn {
         Ok(out)
     }
 
+    /// Borrows scalar UTF-8 strings in row order without allocating per row, preserving nulls.
+    ///
+    /// Yields `Err` (including the failing row index) if a non-null entry is not valid UTF-8.
+    pub fn iter_flat_str(
+        &self,
+    ) -> Result<
+        impl ExactSizeIterator<Item = Result<Option<&str>, ParquetError>> + FusedIterator + '_,
+        ParquetError,
+    > {
+        self.ensure_scalar("iter_flat_str")?;
+        let TypedValues::ByteArray(raw) = &self.values else {
+            return Err(bad_input(format!(
+                "expected BYTE_ARRAY column for strings, got {}",
+                self.values.type_name()
+            )));
+        };
+        Ok(self.flat_iter(raw.iter()).enumerate().map(|(row, opt)| {
+            opt.map(|b| {
+                std::str::from_utf8(b).map_err(|e| {
+                    ParquetError::encoding(format!("invalid UTF-8 value at row {row}: {e}"))
+                })
+            })
+            .transpose()
+        }))
+    }
+
     /// Consume a scalar UTF-8 `BYTE_ARRAY` column into a row-aligned `Vec<Option<String>>`.
     pub fn into_flat_strings(self) -> Result<Vec<Option<String>>, ParquetError> {
         self.ensure_scalar("into_flat_strings")?;
-        let TypedValues::ByteArray(raw) = self.values else {
-            return Err(bad_input("expected BYTE_ARRAY column for strings".into()));
+        let TypedValues::ByteArray(raw) = &self.values else {
+            return Err(bad_input(format!(
+                "expected BYTE_ARRAY column for strings, got {}",
+                self.values.type_name()
+            )));
         };
-        Self::scatter_flat(&self.levels, raw.iter(), |b| {
-            std::str::from_utf8(b)
-                .map(str::to_owned)
-                .map_err(|e| ParquetError::encoding(format!("invalid UTF-8 value: {e}")))
-        })
+        self.flat_iter(raw.iter())
+            .enumerate()
+            .map(|(row, opt)| {
+                opt.map(|b| {
+                    std::str::from_utf8(b).map(str::to_owned).map_err(|e| {
+                        ParquetError::encoding(format!("invalid UTF-8 value at row {row}: {e}"))
+                    })
+                })
+                .transpose()
+            })
+            .collect()
     }
 
     /// Borrows scalar binary values in row order, preserving nulls.
     pub fn iter_flat_bytes(
         &self,
-    ) -> Result<impl ExactSizeIterator<Item = Option<&[u8]>> + '_, ParquetError> {
+    ) -> Result<impl ExactSizeIterator<Item = Option<&[u8]>> + FusedIterator + '_, ParquetError>
+    {
         self.ensure_scalar("iter_flat_bytes")?;
         let TypedValues::ByteArray(raw) = &self.values else {
-            return Err(bad_input("expected BYTE_ARRAY column".into()));
+            return Err(bad_input(format!(
+                "expected BYTE_ARRAY column, got {}",
+                self.values.type_name()
+            )));
         };
-        let def = self.levels.def_levels();
-        let max = self.levels.max_def_level();
-        let mut values = raw.iter();
-        Ok((0..def.map_or(raw.len(), <[_]>::len)).map(move |i| {
-            if def.is_none_or(|d| d[i] == max) {
-                values.next()
-            } else {
-                None
-            }
-        }))
+        Ok(self.flat_iter(raw.iter()))
     }
 
     /// Copies scalar binary values into owned, row-aligned buffers.
@@ -962,11 +1189,29 @@ impl DecodedColumn {
             .collect())
     }
 
+    /// Iterates scalar `BOOLEAN` values in row order without allocating, preserving nulls.
+    pub fn iter_flat_bool(
+        &self,
+    ) -> Result<impl ExactSizeIterator<Item = Option<bool>> + FusedIterator + '_, ParquetError>
+    {
+        self.ensure_scalar("iter_flat_bool")?;
+        let TypedValues::Boolean(vals) = &self.values else {
+            return Err(bad_input(format!(
+                "expected BOOLEAN column, got {}",
+                self.values.type_name()
+            )));
+        };
+        Ok(self.flat_iter(vals.iter().copied()))
+    }
+
     /// Consume a `BOOLEAN` column chunk into a flat row-aligned `Vec<Option<bool>>`.
     pub fn into_flat_bool(self) -> Result<Vec<Option<bool>>, ParquetError> {
         self.ensure_scalar("into_flat_bool")?;
         let TypedValues::Boolean(vals) = self.values else {
-            return Err(bad_input("expected BOOLEAN column".into()));
+            return Err(bad_input(format!(
+                "expected BOOLEAN column, got {}",
+                self.values.type_name()
+            )));
         };
         Self::scatter_flat(&self.levels, vals, Ok)
     }
@@ -977,6 +1222,24 @@ impl DecodedColumn {
         Self::scatter_flat(&self.levels, self.values.into_int96()?, Ok)
     }
 
+    /// Iterates scalar `INT64` or `INT32` values widened to `i64` in row order without allocating.
+    pub fn iter_flat_i64(
+        &self,
+    ) -> Result<impl ExactSizeIterator<Item = Option<i64>> + FusedIterator + '_, ParquetError> {
+        self.ensure_scalar("iter_flat_i64")?;
+        let iter = match &self.values {
+            TypedValues::Int64(vals) => IntIter::I64(vals.iter()),
+            TypedValues::Int32(vals) => IntIter::I32(vals.iter()),
+            other => {
+                return Err(bad_input(format!(
+                    "expected INT32 or INT64 column, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        Ok(self.flat_iter(iter))
+    }
+
     /// Consume a scalar `INT64` or `INT32` column into a row-aligned `Vec<Option<i64>>`.
     pub fn into_flat_i64(self) -> Result<Vec<Option<i64>>, ParquetError> {
         self.ensure_scalar("into_flat_i64")?;
@@ -985,8 +1248,71 @@ impl DecodedColumn {
             TypedValues::Int32(vals) => {
                 Self::scatter_flat(&self.levels, vals, |v| Ok(i64::from(v)))
             }
-            _ => Err(bad_input("expected integer column".into())),
+            other => Err(bad_input(format!(
+                "expected INT32 or INT64 column, got {}",
+                other.type_name()
+            ))),
         }
+    }
+
+    /// Consume a scalar `INT32` column into a row-aligned `Vec<Option<i32>>`.
+    pub fn into_flat_i32(self) -> Result<Vec<Option<i32>>, ParquetError> {
+        self.ensure_scalar("into_flat_i32")?;
+        let TypedValues::Int32(vals) = self.values else {
+            return Err(bad_input(format!(
+                "expected INT32 column, got {}",
+                self.values.type_name()
+            )));
+        };
+        Self::scatter_flat(&self.levels, vals, Ok)
+    }
+
+    /// Consume a scalar `INT32` column into a row-aligned `Vec<Option<u32>>`, reinterpreting
+    /// each 32-bit value's bit pattern as unsigned (Parquet's `UINT_32` physical layout).
+    pub fn into_flat_u32(self) -> Result<Vec<Option<u32>>, ParquetError> {
+        self.ensure_scalar("into_flat_u32")?;
+        let TypedValues::Int32(vals) = self.values else {
+            return Err(bad_input(format!(
+                "expected INT32 column for u32, got {}",
+                self.values.type_name()
+            )));
+        };
+        Self::scatter_flat(&self.levels, vals, |v| Ok(v as u32))
+    }
+
+    /// Consume a scalar `INT64` or `INT32` column into a row-aligned `Vec<Option<u64>>`,
+    /// reinterpreting each value's bit pattern as unsigned (Parquet's `UINT_64` / `UINT_32`
+    /// physical layout).
+    pub fn into_flat_u64(self) -> Result<Vec<Option<u64>>, ParquetError> {
+        self.ensure_scalar("into_flat_u64")?;
+        match self.values {
+            TypedValues::Int64(vals) => Self::scatter_flat(&self.levels, vals, |v| Ok(v as u64)),
+            TypedValues::Int32(vals) => {
+                Self::scatter_flat(&self.levels, vals, |v| Ok(u64::from(v as u32)))
+            }
+            other => Err(bad_input(format!(
+                "expected INT32 or INT64 column for u64, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    /// Iterates scalar `DOUBLE` or `FLOAT` values widened to `f64` in row order without allocating.
+    pub fn iter_flat_f64(
+        &self,
+    ) -> Result<impl ExactSizeIterator<Item = Option<f64>> + FusedIterator + '_, ParquetError> {
+        self.ensure_scalar("iter_flat_f64")?;
+        let iter = match &self.values {
+            TypedValues::Double(vals) => FloatIter::F64(vals.iter()),
+            TypedValues::Float(vals) => FloatIter::F32(vals.iter()),
+            other => {
+                return Err(bad_input(format!(
+                    "expected FLOAT or DOUBLE column, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        Ok(self.flat_iter(iter))
     }
 
     /// Consume a scalar `DOUBLE` or `FLOAT` column into a row-aligned `Vec<Option<f64>>`.
@@ -997,8 +1323,23 @@ impl DecodedColumn {
             TypedValues::Float(vals) => {
                 Self::scatter_flat(&self.levels, vals, |v| Ok(f64::from(v)))
             }
-            _ => Err(bad_input("expected float/double column".into())),
+            other => Err(bad_input(format!(
+                "expected FLOAT or DOUBLE column, got {}",
+                other.type_name()
+            ))),
         }
+    }
+
+    /// Consume a scalar `FLOAT` column into a row-aligned `Vec<Option<f32>>`.
+    pub fn into_flat_f32(self) -> Result<Vec<Option<f32>>, ParquetError> {
+        self.ensure_scalar("into_flat_f32")?;
+        let TypedValues::Float(vals) = self.values else {
+            return Err(bad_input(format!(
+                "expected FLOAT column, got {}",
+                self.values.type_name()
+            )));
+        };
+        Self::scatter_flat(&self.levels, vals, Ok)
     }
 
     /// Group a repeated leaf column (`max_rep_level == 1`, e.g. `MAP` key or value leaf) into
@@ -1055,7 +1396,10 @@ impl DecodedColumn {
             )));
         }
         let TypedValues::ByteArray(raw) = self.values else {
-            return Err(bad_input("expected BYTE_ARRAY column".into()));
+            return Err(bad_input(format!(
+                "expected BYTE_ARRAY column, got {}",
+                self.values.type_name()
+            )));
         };
         // Validate the caller's row count against the rows the levels actually encode
         // before allocating, so an untrusted `num_rows` can neither over-allocate nor
@@ -1074,8 +1418,10 @@ impl DecodedColumn {
             }
             if d == max_def {
                 let b = raw.get(vi).ok_or_else(cursor_oob)?;
-                let s = std::str::from_utf8(b)
-                    .map_err(|e| ParquetError::encoding(format!("invalid UTF-8 value: {e}")))?;
+                let row_idx = rows.len().saturating_sub(1);
+                let s = std::str::from_utf8(b).map_err(|e| {
+                    ParquetError::encoding(format!("invalid UTF-8 value at row {row_idx}: {e}"))
+                })?;
                 if let Some(cur) = rows.last_mut() {
                     cur.push(Some(s.to_string()));
                 }
@@ -1203,6 +1549,8 @@ pub(crate) fn decode_column_chunk(
         &mut values,
         admission.reserved.min(max_column_bytes as u64),
     );
+    let mut delta_scratch = Vec::new();
+    let mut delta_len_scratch = Vec::new();
 
     let mut out = PageOut {
         def_levels: &mut def_levels,
@@ -1215,6 +1563,8 @@ pub(crate) fn decode_column_chunk(
         admission: &mut admission,
         legacy_delta: legacy_delta_writer(created_by),
         carry_delta: false,
+        delta_scratch: &mut delta_scratch,
+        delta_len_scratch: &mut delta_len_scratch,
     };
 
     while pos < chunk_bytes.len()
@@ -1667,29 +2017,19 @@ fn decode_page_values(
         }
         Encoding::DeltaBinaryPacked => match leaf.physical_type {
             PhysicalType::Int32 => {
-                let (vals, _) = decode_delta_binary_packed(src, non_null)?;
-                charge_decoded_bytes(
-                    decoded_bytes,
-                    vals.len().saturating_mul(4),
-                    max_column_bytes,
-                )?;
+                charge_decoded_bytes(decoded_bytes, non_null.saturating_mul(4), max_column_bytes)?;
                 let TypedValues::Int32(dst) = out else {
                     unreachable!();
                 };
-                dst.extend(vals.into_iter().map(|v| v as i32));
+                decode_delta_binary_packed_into(src, non_null, dst, |v| v as i32)?;
                 Ok(())
             }
             PhysicalType::Int64 => {
-                let (vals, _) = decode_delta_binary_packed(src, non_null)?;
-                charge_decoded_bytes(
-                    decoded_bytes,
-                    vals.len().saturating_mul(8),
-                    max_column_bytes,
-                )?;
+                charge_decoded_bytes(decoded_bytes, non_null.saturating_mul(8), max_column_bytes)?;
                 let TypedValues::Int64(dst) = out else {
                     unreachable!();
                 };
-                dst.extend(vals);
+                decode_delta_binary_packed_into(src, non_null, dst, |v| v)?;
                 Ok(())
             }
             other => Err(ParquetError::from(Unsupported::Encoding(format!(
@@ -1700,12 +2040,13 @@ fn decode_page_values(
             let TypedValues::ByteArray(dst) = out else {
                 unreachable!()
             };
-            let (lengths, data) = delta_lengths(src, non_null)?;
+            let lengths = &mut *page.delta_len_scratch;
+            let data = delta_lengths_into(src, non_null, lengths)?;
             charge_decoded_bytes(decoded_bytes, data.len() + 4 * non_null, max_column_bytes)?;
             dst.end_after(data.len())?;
             let mut end = dst.data.len() as u32;
             dst.data.extend_from_slice(data);
-            dst.offsets.extend(lengths.into_iter().map(|len| {
+            dst.offsets.extend(lengths.iter().map(|&len| {
                 end += len as u32;
                 end
             }));
@@ -1724,7 +2065,7 @@ fn decode_page_values(
             let TypedValues::ByteArray(dst) = out else {
                 unreachable!()
             };
-            let bytes = decode_delta_byte_array(
+            let bytes = decode_delta_byte_array_with_scratch(
                 src,
                 non_null,
                 width,
@@ -1732,6 +2073,8 @@ fn decode_page_values(
                 page.carry_delta,
                 max_column_bytes - *decoded_bytes,
                 page.admission,
+                page.delta_scratch,
+                page.delta_len_scratch,
             )?;
             *decoded_bytes += bytes;
             Ok(())
@@ -1835,6 +2178,8 @@ struct PageOut<'a, 'r> {
     values: &'a mut TypedValues,
     decoded_bytes: &'a mut usize,
     max_column_bytes: usize,
+    delta_scratch: &'a mut Vec<i64>,
+    delta_len_scratch: &'a mut Vec<i64>,
 }
 
 fn slice_v1_level_bytes(src: &[u8]) -> Result<(&[u8], &[u8]), ParquetError> {
@@ -2172,10 +2517,12 @@ fn decode_byte_stream_split(
     Ok(())
 }
 
-fn decode_delta_binary_packed(
+fn decode_delta_binary_packed_into<T>(
     src: &[u8],
     expected_count: usize,
-) -> Result<(Vec<i64>, usize), ParquetError> {
+    out: &mut Vec<T>,
+    mut convert: impl FnMut(i64) -> T,
+) -> Result<usize, ParquetError> {
     let mut r = CompactReader::new(src);
     let block_size = r.read_varint_u32()? as usize;
     let miniblocks_per_block = r.read_varint_u32()? as usize;
@@ -2197,19 +2544,20 @@ fn decode_delta_binary_packed(
         )));
     }
     if total_count == 0 {
-        return Ok((Vec::new(), r.pos()));
+        return Ok(r.pos());
     }
     let vals_per_mini = block_size / miniblocks_per_block;
 
-    let mut out = Vec::with_capacity(total_count.min(65536));
-    out.push(first_value);
+    out.reserve(total_count.min(65536));
+    out.push(convert(first_value));
+    let mut emitted = 1usize;
     let mut prev = first_value;
 
-    while out.len() < total_count {
+    while emitted < total_count {
         let min_delta = r.read_i64()?;
         let bws = r.read_bytes(miniblocks_per_block)?;
         for &bw in bws {
-            if out.len() >= total_count {
+            if emitted >= total_count {
                 break;
             }
             if bw > 64 {
@@ -2223,7 +2571,7 @@ fn decode_delta_binary_packed(
             let byte_len = total_bits.div_ceil(8);
             let packed = r.read_bytes(byte_len)?;
             let mask = if bw == 64 { u64::MAX } else { (1u64 << bw) - 1 };
-            let take = vals_per_mini.min(total_count - out.len());
+            let take = vals_per_mini.min(total_count - emitted);
             let mut bit_pos = 0usize;
             for _ in 0..take {
                 let mut delta = 0u64;
@@ -2241,19 +2589,35 @@ fn decode_delta_binary_packed(
                 }
                 bit_pos += bw as usize;
                 prev = prev.wrapping_add(min_delta).wrapping_add(delta as i64);
-                out.push(prev);
+                out.push(convert(prev));
             }
+            emitted += take;
         }
     }
-    Ok((out, r.pos()))
+    Ok(r.pos())
+}
+
+#[cfg(test)]
+fn decode_delta_binary_packed(
+    src: &[u8],
+    expected_count: usize,
+) -> Result<(Vec<i64>, usize), ParquetError> {
+    let mut out = Vec::new();
+    let used = decode_delta_binary_packed_into(src, expected_count, &mut out, |v| v)?;
+    Ok((out, used))
 }
 
 // Validate all lengths before using them as slice boundaries or allocating payload storage.
-fn delta_lengths(src: &[u8], count: usize) -> Result<(Vec<i64>, &[u8]), ParquetError> {
-    let (lengths, used) = decode_delta_binary_packed(src, count)?;
+fn delta_lengths_into<'a>(
+    src: &'a [u8],
+    count: usize,
+    lengths: &mut Vec<i64>,
+) -> Result<&'a [u8], ParquetError> {
+    lengths.clear();
+    let used = decode_delta_binary_packed_into(src, count, lengths, |v| v)?;
     let data = &src[used..];
     let mut total = 0usize;
-    for &len in &lengths {
+    for &len in lengths.iter() {
         let len = usize::try_from(len)
             .map_err(|_| ParquetError::encoding("invalid DELTA_LENGTH_BYTE_ARRAY len".into()))?;
         total = total
@@ -2263,10 +2627,11 @@ fn delta_lengths(src: &[u8], count: usize) -> Result<(Vec<i64>, &[u8]), ParquetE
                 ParquetError::encoding("truncated DELTA_LENGTH_BYTE_ARRAY payload".into())
             })?;
     }
-    Ok((lengths, &data[..total]))
+    Ok(&data[..total])
 }
 
-fn decode_delta_byte_array(
+#[allow(clippy::too_many_arguments)]
+fn decode_delta_byte_array_with_scratch(
     src: &[u8],
     count: usize,
     width: Option<usize>,
@@ -2274,16 +2639,19 @@ fn decode_delta_byte_array(
     carry: bool,
     remaining_column_bytes: usize,
     admission: &mut Admission<'_>,
+    prefixes: &mut Vec<i64>,
+    lengths: &mut Vec<i64>,
 ) -> Result<usize, ParquetError> {
-    let (prefixes, used) = decode_delta_binary_packed(src, count)?;
-    let (lengths, mut suffixes) = delta_lengths(&src[used..], count)?;
+    prefixes.clear();
+    let used = decode_delta_binary_packed_into(src, count, prefixes, |v| v)?;
+    let mut suffixes = delta_lengths_into(&src[used..], count, lengths)?;
     let mut prev = if carry {
         out.iter().next_back().map_or(0, <[_]>::len)
     } else {
         0
     };
     let mut bytes = 0usize;
-    for (&p, &len) in prefixes.iter().zip(&lengths) {
+    for (&p, &len) in prefixes.iter().zip(lengths.iter()) {
         let prefix = usize::try_from(p)
             .ok()
             .filter(|&n| n <= prev)
@@ -2307,7 +2675,7 @@ fn decode_delta_byte_array(
     admission.charge_expansion(bytes, src.len())?;
     out.data.reserve(bytes);
     out.offsets.reserve(count);
-    for (prefix, len) in prefixes.into_iter().zip(lengths) {
+    for (&prefix, &len) in prefixes.iter().zip(lengths.iter()) {
         if prefix != 0 {
             let start = out.offsets[out.len() - 1] as usize;
             out.data.extend_from_within(start..start + prefix as usize);
@@ -2318,6 +2686,31 @@ fn decode_delta_byte_array(
         suffixes = rest;
     }
     Ok(cost)
+}
+
+#[cfg(test)]
+fn decode_delta_byte_array(
+    src: &[u8],
+    count: usize,
+    width: Option<usize>,
+    out: &mut ByteArrayBuffer,
+    carry: bool,
+    remaining_column_bytes: usize,
+    admission: &mut Admission<'_>,
+) -> Result<usize, ParquetError> {
+    let mut prefixes = Vec::new();
+    let mut lengths = Vec::new();
+    decode_delta_byte_array_with_scratch(
+        src,
+        count,
+        width,
+        out,
+        carry,
+        remaining_column_bytes,
+        admission,
+        &mut prefixes,
+        &mut lengths,
+    )
 }
 
 #[cfg(test)]

@@ -129,6 +129,7 @@ pub enum ErrorKind {
 
 impl ParquetError {
     /// Classify this error into a high-level [`ErrorKind`].
+    #[inline]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::Corrupt { .. } => ErrorKind::Corrupt,
@@ -142,6 +143,7 @@ impl ParquetError {
     }
 
     /// The stage that detected corruption, for [`ParquetError::Corrupt`].
+    #[inline]
     pub fn stage(&self) -> Option<Stage> {
         match self {
             Self::Corrupt { stage, .. } => Some(*stage),
@@ -195,8 +197,8 @@ impl From<Unsupported> for ParquetError {
     }
 }
 
-/// Error from [`crate::ParquetFile::open_with`]: either the caller's fetch failed or the fetched
-/// bytes were not a valid Parquet footer.
+/// Error from [`crate::ParquetFile::open_with`] or [`crate::AdmittedRowGroup::decode_with`]:
+/// either the caller's fetch failed or Parquet parsing/decoding failed.
 #[derive(Debug)]
 pub enum ReadError<E> {
     /// The fetch callback failed.

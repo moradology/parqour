@@ -84,7 +84,15 @@ fn georust_to_mini_parquet() {
             let mut bytes = Vec::new();
             write_geometry(&mut bytes, &geom, &WriteOptions { endianness }).unwrap();
             let mut vertices = Vertices::default();
-            assert_eq!(walk_wkb(&bytes, true, &mut vertices).unwrap(), bytes.len());
+            assert_eq!(
+                walk_wkb(
+                    &bytes,
+                    mini_parquet::wkb::WkbValidation::Strict,
+                    &mut vertices
+                )
+                .unwrap(),
+                bytes.len()
+            );
             assert_eq!(
                 vertices.xy,
                 coords

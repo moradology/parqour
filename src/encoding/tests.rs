@@ -268,7 +268,7 @@ fn v1_bit_packed_levels_and_short_delta_count() {
 
 #[test]
 fn rejects_tiny_parquet_with_huge_page_num_values_and_rle_repeat_run() {
-    // Issue #1180: ~252-byte Parquet file with OPTIONAL BYTE_ARRAY column, huge page
+    // Crafted ~252-byte Parquet file with OPTIONAL BYTE_ARRAY column, huge page
     // num_values, and a single RLE repeat run of 1s (all non-null) with 0 value bytes.
     for &(rg_rows, col_vals, page_vals) in &[
         (1i64, 1i64, 1i32 << 27),             // page > column chunk remaining
@@ -426,7 +426,7 @@ fn rejects_delta_binary_packed_huge_total_count_and_invalid_headers() {
 
 #[test]
 fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
-    // Issue #1180 comment: `plen` from DELTA_BINARY_PACKED must be validated against
+    // `plen` from DELTA_BINARY_PACKED must be validated against
     // `prev.len()` BEFORE `Vec::with_capacity(plen + suf.len())`.
     let mut buf = Vec::new();
     // prefixes: [0, 1_000_000_000_000_000] (min_delta = 10^15, bw = 0)
@@ -461,7 +461,7 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
 
 #[test]
 fn rejects_plain_byte_array_and_fixed_len_oversized_counts() {
-    // Issue #1180 comment: dictionary / plain BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY
+    // Dictionary / plain BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY
     // must validate count against payload bytes (and reject flen == 0) before allocating.
     let err =
         decode_plain_values(PhysicalType::ByteArray, None, &[0u8; 16], 1_000_000).unwrap_err();
@@ -1034,8 +1034,8 @@ mod lz4_compat {
         assert_eq!(i32::from(CompressionCodec::Lz4), 5);
         assert_eq!(i32::from(CompressionCodec::Lz4Raw), 7);
         assert_ne!(CompressionCodec::Lz4, CompressionCodec::Lz4Raw);
-        assert_eq!(CompressionCodec::Lz4.as_str(), "lz4");
-        assert_eq!(CompressionCodec::Lz4Raw.as_str(), "lz4_raw");
+        assert_eq!(CompressionCodec::Lz4.as_str(), "LZ4");
+        assert_eq!(CompressionCodec::Lz4Raw.as_str(), "LZ4_RAW");
         let raw = sample(2000);
         let framed = hadoop_frame(&[&raw]);
         let block = lz4_flex::block::compress(&raw);
@@ -1520,5 +1520,142 @@ fn decode_size_limits_are_inclusive() {
             .unwrap_err()
             .kind(),
         LimitExceeded
+    );
+}
+
+#[test]
+fn typed_values_append_handles_byte_array_and_uncompressed_page_borrows() {
+    let mut a = TypedValues::ByteArray(ByteArrayBuffer::from_slices([b"hi".as_slice()]).unwrap());
+    let b = TypedValues::ByteArray(ByteArrayBuffer::from_slices([b"there".as_slice()]).unwrap());
+    let mut bytes = 0usize;
+    a.append(b, &mut bytes, 1024).unwrap();
+    let TypedValues::ByteArray(buf) = a else {
+        unreachable!();
+    };
+    let collected: Vec<&[u8]> = (&buf).into_iter().collect();
+    assert_eq!(collected, vec![b"hi".as_slice(), b"there".as_slice()]);
+    let mut iter = buf.iter();
+    assert!(iter.next().is_some());
+    assert!(iter.next().is_some());
+    assert!(iter.next().is_none());
+    assert!(iter.next().is_none()); // FusedIterator
+
+    let src = [1u8, 2, 3, 4];
+    let mut pages = PageDecompressor::default();
+    let out = pages
+        .decompress(CompressionCodec::Uncompressed, &src, 4)
+        .unwrap();
+    assert!(std::ptr::eq(out.as_ptr(), src.as_ptr()));
+    assert_eq!(out, &src);
+}
+
+#[test]
+fn borrowing_flat_iterators_narrow_extractors_and_error_context() {
+    let str_col = DecodedColumn::new(
+        TypedValues::ByteArray(
+            ByteArrayBuffer::from_slices([b"alpha".as_slice(), b"gamma".as_slice()]).unwrap(),
+        ),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 1],
+        },
+    )
+    .unwrap();
+    let borrowed: Vec<Option<&str>> = str_col
+        .iter_flat_str()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(borrowed, vec![Some("alpha"), None, Some("gamma")]);
+    assert!(
+        str_col
+            .iter_flat_i64()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("got BYTE_ARRAY")
+    );
+
+    // Invalid UTF-8 reports failing row index.
+    let bad_utf8 = DecodedColumn::new(
+        TypedValues::ByteArray(
+            ByteArrayBuffer::from_slices([b"ok".as_slice(), &[0xff, 0xfe][..]]).unwrap(),
+        ),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 1],
+        },
+    )
+    .unwrap();
+    let err = bad_utf8
+        .iter_flat_str()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_err();
+    assert!(err.to_string().contains("row 2"), "{err}");
+
+    let i32_col = DecodedColumn::new(
+        TypedValues::Int32(vec![-1, 42]),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 1],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        i32_col.iter_flat_i64().unwrap().collect::<Vec<_>>(),
+        vec![Some(-1), None, Some(42)]
+    );
+    assert_eq!(
+        i32_col.clone().into_flat_i32().unwrap(),
+        vec![Some(-1), None, Some(42)]
+    );
+    assert_eq!(
+        i32_col.clone().into_flat_u32().unwrap(),
+        vec![Some(u32::MAX), None, Some(42)]
+    );
+    assert_eq!(
+        i32_col.into_flat_u64().unwrap(),
+        vec![Some(u64::from(u32::MAX)), None, Some(42)]
+    );
+
+    let i64_col = DecodedColumn::new(TypedValues::Int64(vec![-1, 7]), Levels::Required).unwrap();
+    assert_eq!(
+        i64_col.iter_flat_i64().unwrap().collect::<Vec<_>>(),
+        vec![Some(-1), Some(7)]
+    );
+    assert_eq!(
+        i64_col.into_flat_u64().unwrap(),
+        vec![Some(u64::MAX), Some(7)]
+    );
+
+    let f32_col = DecodedColumn::new(
+        TypedValues::Float(vec![1.5, -2.5]),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![0, 1, 1],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        f32_col.iter_flat_f64().unwrap().collect::<Vec<_>>(),
+        vec![None, Some(1.5), Some(-2.5)]
+    );
+    assert_eq!(
+        f32_col.into_flat_f32().unwrap(),
+        vec![None, Some(1.5), Some(-2.5)]
+    );
+
+    let bool_col = DecodedColumn::new(
+        TypedValues::Boolean(vec![true, false]),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 1],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bool_col.iter_flat_bool().unwrap().collect::<Vec<_>>(),
+        vec![Some(true), None, Some(false)]
     );
 }

@@ -188,7 +188,7 @@ fn rejects_field_header_with_stop_wire_type() {
 
 #[test]
 fn end_to_end_20_byte_parquet_footer_dos_fails_immediately() {
-    // Exact 20-byte Parquet file from issue #1182:
+    // Crafted 20-byte Parquet file:
     // 4B "PAR1" + 8B Thrift footer (unknown field 9 LIST of Stop, count = u32::MAX, Stop)
     // + 4B footer_len (8) + 4B "PAR1".
     let meta = [0x99, 0xf0, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00];

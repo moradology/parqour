@@ -1,4 +1,25 @@
 //! Pure-Rust, zero-`unsafe`, bounds-checked ISO WKB / EWKB streaming decoder and LE encoders.
+//!
+//! ```
+//! use mini_parquet::wkb::{WkbDecodeError, WkbValidation, WkbVisitor, encode_wkb_point, walk_wkb, wkb_row_summary};
+//!
+//! let bytes = encode_wkb_point(12.5, -34.25);
+//! let summary = wkb_row_summary(&bytes)?;
+//! assert_eq!(summary.iso_type_code, 1);
+//! assert_eq!(summary.bounds.unwrap().to_xy_array(), [12.5, -34.25, 12.5, -34.25]);
+//!
+//! struct PointCounter(usize);
+//! impl WkbVisitor for PointCounter {
+//!     fn on_point(&mut self, _xy: [f64; 2]) -> Result<(), WkbDecodeError> {
+//!         self.0 += 1;
+//!         Ok(())
+//!     }
+//! }
+//! let mut counter = PointCounter(0);
+//! assert_eq!(walk_wkb(&bytes, WkbValidation::Strict, &mut counter)?, bytes.len());
+//! assert_eq!(counter.0, 1);
+//! # Ok::<(), WkbDecodeError>(())
+//! ```
 
 use std::fmt;
 mod encode;
@@ -30,7 +51,8 @@ pub enum WkbKind {
 
 impl WkbKind {
     /// Canonical ISO code including the dimensional band.
-    pub fn iso_type_code(self, dims: WkbDims) -> u32 {
+    #[inline]
+    pub const fn iso_type_code(self, dims: WkbDims) -> u32 {
         self as u32 + 1000 * dims as u32
     }
 
@@ -59,6 +81,7 @@ impl WkbKind {
 
 /// Structured error returned when decoding an ISO WKB / EWKB geometry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WkbDecodeError {
     /// Valid ISO WKB geometry type outside the supported simple-feature subset (`kind > 7`).
     UnsupportedType(String),
@@ -119,6 +142,51 @@ pub struct WkbCoord {
 }
 
 impl WkbCoord {
+    /// Construct a 2D XY coordinate.
+    #[inline]
+    pub const fn xy(x: f64, y: f64) -> Self {
+        Self {
+            x,
+            y,
+            z: None,
+            m: None,
+        }
+    }
+
+    /// Construct a 3D XYZ coordinate.
+    #[inline]
+    pub const fn xyz(x: f64, y: f64, z: f64) -> Self {
+        Self {
+            x,
+            y,
+            z: Some(z),
+            m: None,
+        }
+    }
+
+    /// Construct an XYM coordinate with measure.
+    #[inline]
+    pub const fn xym(x: f64, y: f64, m: f64) -> Self {
+        Self {
+            x,
+            y,
+            z: None,
+            m: Some(m),
+        }
+    }
+
+    /// Construct a 4D XYZM coordinate with elevation and measure.
+    #[inline]
+    pub const fn xyzm(x: f64, y: f64, z: f64, m: f64) -> Self {
+        Self {
+            x,
+            y,
+            z: Some(z),
+            m: Some(m),
+        }
+    }
+
+    #[inline]
     fn finite(self) -> bool {
         self.x.is_finite()
             && self.y.is_finite()
@@ -137,14 +205,17 @@ pub struct WkbCoordIter<'a> {
 
 impl<'a> WkbCoordIter<'a> {
     /// Layout of each vertex.
+    #[inline]
     pub fn dims(&self) -> WkbDims {
         self.dims
     }
     /// Whether ordinates are little endian.
+    #[inline]
     pub fn is_little_endian(&self) -> bool {
         self.little
     }
     /// Unconsumed tightly packed coordinate bytes.
+    #[inline]
     pub fn as_bytes(&self) -> &'a [u8] {
         self.bytes
     }
@@ -283,14 +354,11 @@ pub trait WkbVisitor {
     }
 }
 
-/// Walk one ISO WKB / EWKB geometry from `wkb`, invoking `visitor` for each element.
-///
-/// When `enforce_child_kind` is `true`, children of `MultiPoint`, `MultiLineString`, and
-/// `MultiPolygon` must carry the matching WKB type tag. Returns the number of bytes consumed.
 #[inline]
-pub fn walk_wkb(
+pub(crate) fn walk_wkb_inner(
     wkb: &[u8],
     enforce_child_kind: bool,
+    validate_coords: bool,
     visitor: &mut impl WkbVisitor,
 ) -> Result<usize, WkbDecodeError> {
     if wkb.is_empty() {
@@ -323,9 +391,46 @@ pub fn walk_wkb(
         bytes: wkb,
         at: 0,
         enforce_child_kind,
+        validate_coords,
     };
     cursor.walk_geometry(visitor, None, 0)?;
     Ok(cursor.at)
+}
+
+/// Validation strictness for [`walk_wkb`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WkbValidation {
+    /// Enforce matching child geometry type tags inside `MultiPoint` / `MultiLineString` /
+    /// `MultiPolygon` AND reject trailing bytes after the geometry (matches [`wkb_summary`]).
+    #[default]
+    Strict,
+    /// Enforce matching child geometry type tags, but allow trailing bytes after the geometry
+    /// (returning the exact number of bytes consumed).
+    AllowTrailingBytes,
+    /// Relax child geometry type tags in `Multi*` collections and allow trailing bytes
+    /// (returning the exact number of bytes consumed).
+    Lenient,
+}
+
+/// Walk one ISO WKB / EWKB geometry from `wkb`, invoking `visitor` for each element.
+///
+/// Under [`WkbValidation::Strict`], children of `MultiPoint`, `MultiLineString`, and
+/// `MultiPolygon` must carry the matching WKB type tag and trailing bytes after the geometry
+/// are rejected with [`WkbDecodeError::Malformed`]. Returns the number of bytes consumed.
+#[inline]
+pub fn walk_wkb(
+    wkb: &[u8],
+    validation: WkbValidation,
+    visitor: &mut impl WkbVisitor,
+) -> Result<usize, WkbDecodeError> {
+    let enforce_child_kind = !matches!(validation, WkbValidation::Lenient);
+    let consumed = walk_wkb_inner(wkb, enforce_child_kind, true, visitor)?;
+    if matches!(validation, WkbValidation::Strict) && consumed != wkb.len() {
+        return Err(WkbDecodeError::Malformed(
+            "trailing bytes after WKB geometry".into(),
+        ));
+    }
+    Ok(consumed)
 }
 
 #[inline]
@@ -351,6 +456,7 @@ struct WkbCursor<'a> {
     bytes: &'a [u8],
     at: usize,
     enforce_child_kind: bool,
+    validate_coords: bool,
 }
 
 impl<'a> WkbCursor<'a> {
@@ -499,7 +605,9 @@ impl<'a> WkbCursor<'a> {
                     "WKB LineString vertex count overflow",
                     "truncated WKB LineString: vertex count exceeds payload",
                 )?;
-                coords.validate()?;
+                if self.validate_coords {
+                    coords.validate()?;
+                }
                 visitor.on_linestring(coords)
             }
             WkbKind::Polygon => {
@@ -522,7 +630,9 @@ impl<'a> WkbCursor<'a> {
                         "WKB Polygon ring vertex count overflow",
                         "truncated WKB Polygon ring: vertex count exceeds payload",
                     )?;
-                    coords.validate()?;
+                    if self.validate_coords {
+                        coords.validate()?;
+                    }
                     visitor.on_ring(coords)?;
                 }
                 visitor.end_polygon()

@@ -131,17 +131,17 @@ wire_enum! {
 }
 
 impl CompressionCodec {
-    /// Lowercase codec name (`"uncompressed"`, `"snappy"`, ...).
+    /// Parquet codec name (`"UNCOMPRESSED"`, `"SNAPPY"`, ...), or `"unknown"` for an unrecognized ID.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Uncompressed => "uncompressed",
-            Self::Snappy => "snappy",
-            Self::Gzip => "gzip",
-            Self::Brotli => "brotli",
-            Self::Lz4 => "lz4",
-            Self::Zstd => "zstd",
-            Self::Lz4Raw => "lz4_raw",
-            Self::Lzo => "lzo",
+            Self::Uncompressed => "UNCOMPRESSED",
+            Self::Snappy => "SNAPPY",
+            Self::Gzip => "GZIP",
+            Self::Brotli => "BROTLI",
+            Self::Lz4 => "LZ4",
+            Self::Zstd => "ZSTD",
+            Self::Lz4Raw => "LZ4_RAW",
+            Self::Lzo => "LZO",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -254,8 +254,94 @@ pub enum TimeUnit {
     Nanos,
 }
 
+/// Precision and scale of a Parquet `DECIMAL` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DecimalParams {
+    /// Total significant digits.
+    pub precision: i32,
+    /// Digits after the decimal point.
+    pub scale: i32,
+}
+
+/// Unit and UTC-normalization flag of a Parquet `TIME` or `TIMESTAMP` column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TemporalUnit {
+    /// Value resolution.
+    pub unit: TimeUnit,
+    /// Whether the value is normalized to UTC.
+    pub is_adjusted_to_utc: bool,
+}
+
+/// Axis-aligned 2D bounding box with named fields (`xmin`, `ymin`, `xmax`, `ymax`).
+///
+/// Disambiguates Thrift [`GeoBoundingBox`] field order `(xmin, xmax, ymin, ymax)` from
+/// GeoParquet / GeoJSON array order `[xmin, ymin, xmax, ymax]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bbox2D {
+    /// Minimum X (west) ordinate.
+    pub xmin: f64,
+    /// Minimum Y (south) ordinate.
+    pub ymin: f64,
+    /// Maximum X (east) ordinate.
+    pub xmax: f64,
+    /// Maximum Y (north) ordinate.
+    pub ymax: f64,
+}
+
+impl Bbox2D {
+    /// Construct from `(xmin, ymin, xmax, ymax)`.
+    #[inline]
+    pub const fn new(xmin: f64, ymin: f64, xmax: f64, ymax: f64) -> Self {
+        Self {
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+        }
+    }
+
+    /// Construct from `[xmin, ymin, xmax, ymax]`.
+    #[inline]
+    pub const fn from_xy_array([xmin, ymin, xmax, ymax]: [f64; 4]) -> Self {
+        Self {
+            xmin,
+            ymin,
+            xmax,
+            ymax,
+        }
+    }
+
+    /// Return `[xmin, ymin, xmax, ymax]`.
+    #[inline]
+    pub const fn to_xy_array(self) -> [f64; 4] {
+        [self.xmin, self.ymin, self.xmax, self.ymax]
+    }
+}
+
+impl From<[f64; 4]> for Bbox2D {
+    #[inline]
+    fn from(xy: [f64; 4]) -> Self {
+        Self::from_xy_array(xy)
+    }
+}
+
+impl From<Bbox2D> for [f64; 4] {
+    #[inline]
+    fn from(b: Bbox2D) -> Self {
+        b.to_xy_array()
+    }
+}
+
+impl From<GeoBoundingBox> for Bbox2D {
+    #[inline]
+    fn from(b: GeoBoundingBox) -> Self {
+        b.to_bbox2d()
+    }
+}
+
 /// Edge interpolation for a Parquet GEOGRAPHY column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum EdgeInterpolationAlgorithm {
     /// Spherical interpolation.
     Spherical,
@@ -390,49 +476,60 @@ pub struct SchemaElement {
 
 impl SchemaElement {
     /// Field name (the first element is the root message).
+    #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Physical type; `None` for group elements.
+    #[inline]
     pub fn physical_type(&self) -> Option<PhysicalType> {
         self.physical_type
     }
 
     /// Byte width for `FIXED_LEN_BYTE_ARRAY`.
+    #[inline]
     pub fn type_length(&self) -> Option<i32> {
         self.type_length
     }
 
     /// Repetition; `None` for the root (treated as required).
+    #[inline]
     pub fn repetition(&self) -> Option<Repetition> {
         self.repetition
     }
 
     /// Number of child elements for groups.
+    #[inline]
     pub fn num_children(&self) -> Option<i32> {
         self.num_children
     }
 
     /// Raw legacy `ConvertedType` value, if any.
+    #[inline]
     pub fn converted_type(&self) -> Option<i32> {
         self.converted_type
     }
 
     /// Decimal precision and scale, preferring the modern annotation when present.
-    pub fn decimal_params(&self) -> Option<(i32, i32)> {
+    #[inline]
+    pub fn decimal_params(&self) -> Option<DecimalParams> {
         match self.logical_type {
-            Some(LogicalType::Decimal { precision, scale }) => Some((precision, scale)),
-            None if self.converted_type == Some(5) => {
-                Some((self.precision?, self.scale.unwrap_or(0)))
+            Some(LogicalType::Decimal { precision, scale }) => {
+                Some(DecimalParams { precision, scale })
             }
+            None if self.converted_type == Some(5) => Some(DecimalParams {
+                precision: self.precision?,
+                scale: self.scale.unwrap_or(0),
+            }),
             _ => None,
         }
     }
 
     /// Logical type annotation, if any.
-    pub fn logical_type(&self) -> Option<LogicalType> {
-        self.logical_type.clone()
+    #[inline]
+    pub fn logical_type(&self) -> Option<&LogicalType> {
+        self.logical_type.as_ref()
     }
 }
 
@@ -448,59 +545,69 @@ pub struct LeafColumn {
     pub(crate) max_rep_level: u16,
     pub(crate) repeated_def_level: Option<u16>,
     pub(crate) converted_type: Option<i32>,
-    pub(crate) decimal_params: Option<(i32, i32)>,
+    pub(crate) decimal_params: Option<DecimalParams>,
     pub(crate) logical_type: Option<LogicalType>,
 }
 
 impl LeafColumn {
     /// Zero-based index among leaf columns; matches the column chunk index in each row group.
+    #[inline]
     pub fn leaf_index(&self) -> usize {
         self.leaf_index
     }
 
     /// Full schema path from below the root to this leaf.
+    #[inline]
     pub fn path(&self) -> &[String] {
         &self.path
     }
 
     /// Physical storage type.
+    #[inline]
     pub fn physical_type(&self) -> PhysicalType {
         self.physical_type
     }
 
     /// Byte width for `FIXED_LEN_BYTE_ARRAY`.
+    #[inline]
     pub fn type_length(&self) -> Option<i32> {
         self.type_length
     }
 
     /// Maximum definition level (number of optional/repeated ancestors, inclusive).
+    #[inline]
     pub fn max_def_level(&self) -> u16 {
         self.max_def_level
     }
 
     /// Maximum repetition level (number of repeated ancestors, inclusive).
+    #[inline]
     pub fn max_rep_level(&self) -> u16 {
         self.max_rep_level
     }
 
     /// Definition level at which the innermost repeated entry exists.
+    #[inline]
     pub fn repeated_def_level(&self) -> Option<u16> {
         self.repeated_def_level
     }
 
     /// Returns `true` when this leaf has a repeated ancestor or is itself repeated.
+    #[inline]
     pub fn is_repeated(&self) -> bool {
         self.max_rep_level > 0
     }
 
     /// Raw legacy `ConvertedType` value, if any.
+    #[inline]
     pub fn converted_type(&self) -> Option<i32> {
         self.converted_type
     }
 
     /// Logical type annotation, if any.
-    pub fn logical_type(&self) -> Option<LogicalType> {
-        self.logical_type.clone()
+    #[inline]
+    pub fn logical_type(&self) -> Option<&LogicalType> {
+        self.logical_type.as_ref()
     }
 
     pub(crate) fn path_matches(&self, path: &[&str]) -> bool {
@@ -508,12 +615,14 @@ impl LeafColumn {
     }
 
     /// Decimal precision and scale from the modern or converted annotation.
-    pub fn decimal_params(&self) -> Option<(i32, i32)> {
+    #[inline]
+    pub fn decimal_params(&self) -> Option<DecimalParams> {
         self.decimal_params
     }
 
-    /// Returns `(unit, is_adjusted_to_utc)` for a modern or converted Parquet TIME.
-    pub fn time_unit(&self) -> Option<(TimeUnit, bool)> {
+    /// Resolution and UTC flag for a modern or converted Parquet `TIME`.
+    #[inline]
+    pub fn time_unit(&self) -> Option<TemporalUnit> {
         match (&self.logical_type, self.converted_type) {
             (
                 Some(LogicalType::Time {
@@ -521,15 +630,25 @@ impl LeafColumn {
                     is_adjusted_to_utc,
                 }),
                 _,
-            ) => Some((*unit, *is_adjusted_to_utc)),
-            (None, Some(7)) => Some((TimeUnit::Millis, true)),
-            (None, Some(8)) => Some((TimeUnit::Micros, true)),
+            ) => Some(TemporalUnit {
+                unit: *unit,
+                is_adjusted_to_utc: *is_adjusted_to_utc,
+            }),
+            (None, Some(7)) => Some(TemporalUnit {
+                unit: TimeUnit::Millis,
+                is_adjusted_to_utc: true,
+            }),
+            (None, Some(8)) => Some(TemporalUnit {
+                unit: TimeUnit::Micros,
+                is_adjusted_to_utc: true,
+            }),
             _ => None,
         }
     }
 
-    /// Returns `(unit, is_adjusted_to_utc)` for a modern or converted Parquet TIMESTAMP.
-    pub fn timestamp_unit(&self) -> Option<(TimeUnit, bool)> {
+    /// Resolution and UTC flag for a modern or converted Parquet `TIMESTAMP`.
+    #[inline]
+    pub fn timestamp_unit(&self) -> Option<TemporalUnit> {
         match (&self.logical_type, self.converted_type) {
             (
                 Some(LogicalType::Timestamp {
@@ -537,14 +656,24 @@ impl LeafColumn {
                     is_adjusted_to_utc,
                 }),
                 _,
-            ) => Some((*unit, *is_adjusted_to_utc)),
-            (None, Some(9)) => Some((TimeUnit::Millis, true)),
-            (None, Some(10)) => Some((TimeUnit::Micros, true)),
+            ) => Some(TemporalUnit {
+                unit: *unit,
+                is_adjusted_to_utc: *is_adjusted_to_utc,
+            }),
+            (None, Some(9)) => Some(TemporalUnit {
+                unit: TimeUnit::Millis,
+                is_adjusted_to_utc: true,
+            }),
+            (None, Some(10)) => Some(TemporalUnit {
+                unit: TimeUnit::Micros,
+                is_adjusted_to_utc: true,
+            }),
             _ => None,
         }
     }
 
     /// Returns `true` for a modern or converted DATE (days since 1970-01-01).
+    #[inline]
     pub fn is_date(&self) -> bool {
         matches!(
             (&self.logical_type, self.converted_type),
@@ -553,6 +682,7 @@ impl LeafColumn {
     }
 
     /// Returns `true` when this column represents UTF-8 text (`STRING` / `UTF8` / `ENUM` / `JSON`).
+    #[inline]
     pub fn is_string(&self) -> bool {
         matches!(
             (&self.logical_type, self.converted_type),
@@ -564,6 +694,7 @@ impl LeafColumn {
     }
 
     /// Returns `true` when this column has an explicit unsigned integer logical/converted type.
+    #[inline]
     pub fn is_unsigned_int(&self) -> bool {
         matches!(
             self.logical_type,
@@ -575,6 +706,7 @@ impl LeafColumn {
     }
 
     /// Returns `true` when this column is a Parquet `DECIMAL` logical/converted type.
+    #[inline]
     pub fn is_decimal(&self) -> bool {
         matches!(self.logical_type, Some(LogicalType::Decimal { .. }))
             || self.converted_type == Some(5)
@@ -631,6 +763,7 @@ pub struct ColumnStats {
 
 impl ColumnStats {
     /// Min/max bounds and the Thrift fields they came from.
+    #[inline]
     pub fn bounds(&self) -> Bounds<'_> {
         match &self.bounds {
             StoredBounds::Missing => Bounds::Missing,
@@ -646,22 +779,26 @@ impl ColumnStats {
     }
 
     /// Writer-reported exactness of the modern lower bound, when specified.
+    #[inline]
     pub fn is_min_value_exact(&self) -> Option<bool> {
         self.is_min_value_exact
     }
 
     /// Writer-reported exactness of the modern upper bound, when specified.
+    #[inline]
     pub fn is_max_value_exact(&self) -> Option<bool> {
         self.is_max_value_exact
     }
 
     /// Number of null values, when recorded (negative counts are treated as unrecorded).
+    #[inline]
     pub fn null_count(&self) -> Option<u64> {
         self.null_count
     }
 
     /// Count of NaN values (Thrift `Statistics.nan_count`). Per PARQUET-2249, `None` means NaNs
     /// may be present.
+    #[inline]
     pub fn nan_count(&self) -> Option<u64> {
         self.nan_count
     }
@@ -769,6 +906,25 @@ pub struct GeoBoundingBox {
     pub mmax: Option<f64>,
 }
 
+impl GeoBoundingBox {
+    /// Return `[xmin, ymin, xmax, ymax]` in GeoParquet / GeoJSON order.
+    #[inline]
+    pub const fn to_xy_array(self) -> [f64; 4] {
+        [self.xmin, self.ymin, self.xmax, self.ymax]
+    }
+
+    /// Convert the XY extent to a typed [`Bbox2D`].
+    #[inline]
+    pub const fn to_bbox2d(self) -> Bbox2D {
+        Bbox2D {
+            xmin: self.xmin,
+            ymin: self.ymin,
+            xmax: self.xmax,
+            ymax: self.ymax,
+        }
+    }
+}
+
 /// Native spatial statistics for a column chunk.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GeospatialStatistics {
@@ -798,56 +954,67 @@ pub struct ColumnMetaData {
 
 impl ColumnMetaData {
     /// Parquet 2.11 native spatial statistics, if supplied.
+    #[inline]
     pub fn geospatial_statistics(&self) -> Option<&GeospatialStatistics> {
         self.geospatial_statistics.as_deref()
     }
 
     /// Physical type of the column.
+    #[inline]
     pub fn physical_type(&self) -> PhysicalType {
         self.physical_type
     }
 
     /// Encodings used across this chunk's pages.
+    #[inline]
     pub fn encodings(&self) -> &[Encoding] {
         &self.encodings
     }
 
     /// Schema path of the column.
+    #[inline]
     pub fn path_in_schema(&self) -> &[String] {
         &self.path_in_schema
     }
 
     /// Page compression codec.
+    #[inline]
     pub fn codec(&self) -> CompressionCodec {
         self.codec
     }
 
     /// Number of level entries (values including nulls) in the chunk.
+    #[inline]
     pub fn num_values(&self) -> u64 {
         self.num_values
     }
 
     /// Total uncompressed bytes of all pages, including headers.
+    #[inline]
     pub fn total_uncompressed_size(&self) -> u64 {
         self.total_uncompressed_size
     }
 
     /// Total compressed bytes of all pages, including headers.
+    #[inline]
     pub fn total_compressed_size(&self) -> u64 {
         self.total_compressed_size
     }
 
     /// File offset of the first data page.
+    #[inline]
     pub fn data_page_offset(&self) -> u64 {
         self.data_page_offset
     }
 
     /// File offset of the dictionary page, if any.
+    #[inline]
     pub fn dictionary_page_offset(&self) -> Option<u64> {
         self.dictionary_page_offset
     }
 
     /// Chunk statistics, if any.
+    #[inline]
     pub fn statistics(&self) -> Option<&ColumnStats> {
         self.statistics.as_ref()
     }
@@ -920,11 +1087,13 @@ impl ColumnChunkMetaData {
     }
 
     /// External file holding the chunk; `None` means this file.
+    #[inline]
     pub fn file_path(&self) -> Option<&str> {
         self.file_path.as_deref()
     }
 
     /// Inline column metadata, when present.
+    #[inline]
     pub fn meta_data(&self) -> Option<&ColumnMetaData> {
         self.meta_data.as_ref()
     }
@@ -940,21 +1109,25 @@ pub struct RowGroupMetaData {
 
 impl RowGroupMetaData {
     /// Column chunks, one per leaf column in schema order.
+    #[inline]
     pub fn columns(&self) -> &[ColumnChunkMetaData] {
         &self.columns
     }
 
     /// Inline [`ColumnMetaData`] for leaf `leaf_index`, if present.
+    #[inline]
     pub fn column(&self, leaf_index: usize) -> Option<&ColumnMetaData> {
         self.columns.get(leaf_index)?.meta_data.as_ref()
     }
 
     /// Total uncompressed byte size of all column data.
+    #[inline]
     pub fn total_byte_size(&self) -> u64 {
         self.total_byte_size
     }
 
     /// Number of rows in this row group.
+    #[inline]
     pub fn num_rows(&self) -> u64 {
         self.num_rows
     }
@@ -976,73 +1149,79 @@ pub struct FileMetaData {
 
 impl FileMetaData {
     /// Writer identification string from the footer.
+    #[inline]
     pub fn created_by(&self) -> Option<&str> {
         self.created_by.as_deref()
     }
 
     /// Format version written by the producer.
+    #[inline]
     pub fn version(&self) -> i32 {
         self.version
     }
 
     /// Flattened depth-first schema, root first.
+    #[inline]
     pub fn schema(&self) -> &[SchemaElement] {
         &self.schema
     }
 
     /// Leaf columns derived from the schema, in column-chunk order.
+    #[inline]
     pub fn leaves(&self) -> &[LeafColumn] {
         &self.leaves
     }
 
     /// Total number of rows in the file.
+    #[inline]
     pub fn num_rows(&self) -> u64 {
         self.num_rows
     }
 
     /// Row groups in file order.
+    #[inline]
     pub fn row_groups(&self) -> &[RowGroupMetaData] {
         &self.row_groups
     }
 
     /// Footer entries with a UTF-8 key and a present UTF-8 value.
+    #[inline]
     pub fn key_value_metadata(&self) -> &HashMap<String, String> {
         &self.key_value_metadata
     }
 
     /// All footer key/value entries in wire order, including omitted values and non-UTF-8 bytes.
+    #[inline]
     pub fn key_value_metadata_bytes(&self) -> &[(Vec<u8>, Option<Vec<u8>>)] {
         &self.key_value_metadata_raw
     }
 
     /// Last recorded value for a byte key, skipping entries with an omitted value.
+    #[inline]
     pub fn key_value_bytes(&self, key: &[u8]) -> Option<&[u8]> {
         self.key_value_metadata_raw
             .iter()
             .rev()
             .filter(|(k, _)| k == key)
             .find_map(|(_, v)| v.as_deref())
-            .or_else(|| {
-                std::str::from_utf8(key)
-                    .ok()
-                    .and_then(|k| self.key_value_metadata.get(k))
-                    .map(String::as_bytes)
-            })
     }
 
     /// Per-leaf statistics sort orders as written; empty when the writer omitted them.
     /// Prefer [`Self::column_order`].
+    #[inline]
     pub fn column_orders(&self) -> &[ColumnOrder] {
         &self.column_orders
     }
 
     /// Find the leaf column whose full schema path equals `path`.
+    #[inline]
     pub fn leaf_by_path(&self, path: &[&str]) -> Option<&LeafColumn> {
         self.leaves.iter().find(|leaf| leaf.path_matches(path))
     }
 
     /// Resolve effective [`ColumnOrder`] for `leaf_index`, honoring the footer `column_orders`
     /// when present. Without a declared order, modern statistics have undefined ordering.
+    #[inline]
     pub fn column_order(&self, leaf_index: usize) -> ColumnOrder {
         let Some(leaf) = self.leaves.get(leaf_index) else {
             return ColumnOrder::Undefined;
@@ -1087,7 +1266,7 @@ fn check_footer_len(meta_len: usize) -> Result<(), ParquetError> {
 /// Validate that a fetched footer buffer is exactly the `expected` length requested.
 pub(crate) fn check_fetched_footer_len(actual: usize, expected: u64) -> Result<(), ParquetError> {
     if actual as u64 != expected {
-        return Err(ParquetError::footer(format!(
+        return Err(ParquetError::invalid(format!(
             "fetched Parquet footer is {actual} bytes, expected exactly {expected}"
         )));
     }

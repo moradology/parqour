@@ -253,7 +253,10 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
     );
     assert_eq!(
         meta.leaves[0].timestamp_unit(),
-        Some((TimeUnit::Nanos, true))
+        Some(TemporalUnit {
+            unit: TimeUnit::Nanos,
+            is_adjusted_to_utc: true,
+        })
     );
     assert_eq!(meta.leaves[1].logical_type, Some(LogicalType::Date));
     assert!(meta.leaves[1].is_date());
@@ -485,7 +488,17 @@ fn decimal_params_survive_on_schema_and_leaf_for_all_carriers() {
                     w.write_stop();
                 }
             });
-            let expected = Some(if modern { (8, 3) } else { (9, 2) });
+            let expected = Some(if modern {
+                DecimalParams {
+                    precision: 8,
+                    scale: 3,
+                }
+            } else {
+                DecimalParams {
+                    precision: 9,
+                    scale: 2,
+                }
+            });
             assert_eq!(meta.schema()[1].decimal_params(), expected);
             assert_eq!(meta.leaves()[0].decimal_params(), expected);
         }
@@ -500,7 +513,10 @@ fn converted_decimal_defaults_omitted_scale_and_requires_precision() {
                 w.write_i32_field(l, 8, p);
             }
         });
-        let expected = precision.map(|p| (p, 0));
+        let expected = precision.map(|precision| DecimalParams {
+            precision,
+            scale: 0,
+        });
         assert_eq!(meta.schema()[1].decimal_params(), expected);
         assert_eq!(meta.leaves()[0].decimal_params(), expected);
     }
@@ -520,8 +536,20 @@ fn converted_temporal_annotations_preserve_kind_unit_and_utc_semantics() {
         let meta = annotated_leaf(pt, converted, |_, _| {});
         let leaf = &meta.leaves()[0];
         assert_eq!(leaf.is_date(), converted == 6);
-        assert_eq!(leaf.time_unit(), time.map(|u| (u, true)));
-        assert_eq!(leaf.timestamp_unit(), timestamp.map(|u| (u, true)));
+        assert_eq!(
+            leaf.time_unit(),
+            time.map(|unit| TemporalUnit {
+                unit,
+                is_adjusted_to_utc: true,
+            })
+        );
+        assert_eq!(
+            leaf.timestamp_unit(),
+            timestamp.map(|unit| TemporalUnit {
+                unit,
+                is_adjusted_to_utc: true,
+            })
+        );
     }
 }
 
@@ -546,9 +574,15 @@ fn modern_temporal_unit_takes_precedence_over_converted_millis() {
             } else {
                 leaf.timestamp_unit()
             };
-            assert_eq!(resolved, (unit == 2).then_some((TimeUnit::Micros, false)));
+            assert_eq!(
+                resolved,
+                (unit == 2).then_some(TemporalUnit {
+                    unit: TimeUnit::Micros,
+                    is_adjusted_to_utc: false,
+                })
+            );
             if unit == 42 {
-                assert_eq!(leaf.logical_type(), Some(LogicalType::Other));
+                assert_eq!(leaf.logical_type(), Some(&LogicalType::Other));
             }
         }
     }

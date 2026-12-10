@@ -1,27 +1,44 @@
 use super::{MAX_WKB_DEPTH, WkbCoord, WkbDims, WkbKind};
 
-/// Encode an ISO little-endian WKB `Point` (`wkbType = 1`).
-pub fn encode_wkb_point(x: f64, y: f64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(21);
+/// Append an ISO little-endian WKB `Point` (`wkbType = 1`) into `out`.
+pub fn encode_wkb_point_into(x: f64, y: f64, out: &mut Vec<u8>) {
+    out.reserve(21);
     out.push(1u8);
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&x.to_le_bytes());
     out.extend_from_slice(&y.to_le_bytes());
+}
+
+/// Encode an ISO little-endian WKB `Point` (`wkbType = 1`).
+pub fn encode_wkb_point(x: f64, y: f64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(21);
+    encode_wkb_point_into(x, y, &mut out);
     out
+}
+
+/// Append an ISO little-endian WKB `Polygon` (`wkbType = 3`) from `[exterior, hole1, ...]` into `out`.
+///
+/// Rings with at least 2 points are automatically closed if `first != last`.
+pub fn encode_wkb_polygon_into<R: AsRef<[[f64; 2]]>>(rings: &[R], out: &mut Vec<u8>) {
+    out.reserve(polygon_size(rings));
+    write_polygon(out, rings);
 }
 
 /// Encode an ISO little-endian WKB `Polygon` (`wkbType = 3`) from `[exterior, hole1, ...]`.
 /// Rings with at least 2 points are automatically closed if `first != last`.
-pub fn encode_wkb_polygon(rings: &[Vec<[f64; 2]>]) -> Vec<u8> {
+pub fn encode_wkb_polygon<R: AsRef<[[f64; 2]]>>(rings: &[R]) -> Vec<u8> {
     let mut out = Vec::with_capacity(polygon_size(rings));
     write_polygon(&mut out, rings);
     out
 }
 
-fn polygon_size(rings: &[Vec<[f64; 2]>]) -> usize {
+fn polygon_size<R: AsRef<[[f64; 2]]>>(rings: &[R]) -> usize {
     9 + rings
         .iter()
-        .map(|r| 4 + 16 * (r.len() + usize::from(needs_close(r))))
+        .map(|r| {
+            let ring = r.as_ref();
+            4 + 16 * (ring.len() + usize::from(needs_close(ring)))
+        })
         .sum::<usize>()
 }
 
@@ -29,11 +46,12 @@ fn needs_close<T: PartialEq>(ring: &[T]) -> bool {
     ring.len() >= 2 && ring.first() != ring.last()
 }
 
-fn write_polygon(out: &mut Vec<u8>, rings: &[Vec<[f64; 2]>]) {
+fn write_polygon<R: AsRef<[[f64; 2]]>>(out: &mut Vec<u8>, rings: &[R]) {
     out.push(1u8);
     out.extend_from_slice(&3u32.to_le_bytes());
     out.extend_from_slice(&(rings.len() as u32).to_le_bytes());
     for ring in rings {
+        let ring = ring.as_ref();
         let needs_close = needs_close(ring);
         let n_pts = ring.len() + usize::from(needs_close);
         out.extend_from_slice(&(n_pts as u32).to_le_bytes());
@@ -55,32 +73,64 @@ fn write_polygon(out: &mut Vec<u8>, rings: &[Vec<[f64; 2]>]) {
     }
 }
 
-/// Encode an ISO little-endian WKB `MultiPolygon` (`wkbType = 6`).
-pub fn encode_wkb_multipolygon(polygons: &[Vec<Vec<[f64; 2]>>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(9 + polygons.iter().map(|p| polygon_size(p)).sum::<usize>());
+/// Append an ISO little-endian WKB `MultiPolygon` (`wkbType = 6`) into `out`.
+pub fn encode_wkb_multipolygon_into<P, R>(polygons: &[P], out: &mut Vec<u8>)
+where
+    P: AsRef<[R]>,
+    R: AsRef<[[f64; 2]]>,
+{
+    out.reserve(
+        9 + polygons
+            .iter()
+            .map(|p| polygon_size(p.as_ref()))
+            .sum::<usize>(),
+    );
     out.push(1u8);
     out.extend_from_slice(&6u32.to_le_bytes());
     out.extend_from_slice(&(polygons.len() as u32).to_le_bytes());
     for poly in polygons {
-        write_polygon(&mut out, poly);
+        write_polygon(out, poly.as_ref());
     }
+}
+
+/// Encode an ISO little-endian WKB `MultiPolygon` (`wkbType = 6`).
+pub fn encode_wkb_multipolygon<P, R>(polygons: &[P]) -> Vec<u8>
+where
+    P: AsRef<[R]>,
+    R: AsRef<[[f64; 2]]>,
+{
+    let mut out = Vec::new();
+    encode_wkb_multipolygon_into(polygons, &mut out);
     out
 }
 
-/// Encode an axis-aligned `[xmin, ymin, xmax, ymax]` bounding box as a CCW WKB `Polygon`.
-pub fn encode_wkb_bbox_polygon(bbox: [f64; 4]) -> Vec<u8> {
-    let [xmin, ymin, xmax, ymax] = bbox;
-    encode_wkb_polygon(&[vec![
+/// Append an axis-aligned bounding box as a CCW WKB `Polygon` into `out`.
+///
+/// Accepts either a typed [`crate::Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
+pub fn encode_wkb_bbox_polygon_into(bbox: impl Into<crate::Bbox2D>, out: &mut Vec<u8>) {
+    let [xmin, ymin, xmax, ymax] = bbox.into().to_xy_array();
+    let ring = [
         [xmin, ymin],
         [xmax, ymin],
         [xmax, ymax],
         [xmin, ymax],
         [xmin, ymin],
-    ]])
+    ];
+    encode_wkb_polygon_into(&[ring], out);
+}
+
+/// Encode an axis-aligned bounding box as a CCW WKB `Polygon`.
+///
+/// Accepts either a typed [`crate::Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
+pub fn encode_wkb_bbox_polygon(bbox: impl Into<crate::Bbox2D>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + 4 + 5 * 16);
+    encode_wkb_bbox_polygon_into(bbox, &mut out);
+    out
 }
 
 /// Failure to represent a geometry in the requested layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum WkbEncodeError {
     /// A count or the total encoded byte length exceeds its representation.
     #[error("WKB count or size overflow")]
@@ -115,6 +165,29 @@ pub enum WkbGeometry {
     GeometryCollection(Vec<WkbGeometry>),
 }
 
+/// Append any simple feature with one coordinate layout throughout into `out`.
+///
+/// Rings with at least two vertices are closed automatically. An SRID selects EWKB flags
+/// throughout and writes the SRID on the outer geometry only. On error, `out` is left unchanged.
+pub fn encode_wkb_into(
+    geometry: &WkbGeometry,
+    dims: WkbDims,
+    srid: Option<u32>,
+    out: &mut Vec<u8>,
+) -> Result<(), WkbEncodeError> {
+    let mut encoder = Encoder {
+        dims,
+        ewkb: srid.is_some(),
+        size: 0,
+        output: None,
+    };
+    encoder.geometry(geometry, srid, 0)?;
+    out.try_reserve(encoder.size)
+        .map_err(|_| WkbEncodeError::Overflow)?;
+    encoder.output = Some(out);
+    encoder.geometry(geometry, srid, 0)
+}
+
 /// Encode any simple feature with one coordinate layout throughout. Rings with
 /// at least two vertices are closed automatically. An SRID selects EWKB flags
 /// throughout and writes the SRID on the outer geometry only.
@@ -123,18 +196,8 @@ pub fn encode_wkb(
     dims: WkbDims,
     srid: Option<u32>,
 ) -> Result<Vec<u8>, WkbEncodeError> {
-    let mut encoder = Encoder {
-        dims,
-        ewkb: srid.is_some(),
-        size: 0,
-        output: None,
-    };
-    encoder.geometry(geometry, srid, 0)?;
     let mut out = Vec::new();
-    out.try_reserve_exact(encoder.size)
-        .map_err(|_| WkbEncodeError::Overflow)?;
-    encoder.output = Some(&mut out);
-    encoder.geometry(geometry, srid, 0)?;
+    encode_wkb_into(geometry, dims, srid, &mut out)?;
     Ok(out)
 }
 

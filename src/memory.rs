@@ -1,4 +1,16 @@
 //! Working-memory admission: a two-method pool trait hosts implement to share one budget.
+//!
+//! ```
+//! use std::sync::Arc;
+//! use mini_parquet::{BoundedPool, MemoryPool};
+//!
+//! let pool = Arc::new(BoundedPool::new(1024));
+//! let guard = pool.try_reserve(256)?;
+//! assert_eq!(pool.live_bytes(), 256);
+//! drop(guard);
+//! assert_eq!(pool.live_bytes(), 0);
+//! # Ok::<(), mini_parquet::MemoryError>(())
+//! ```
 
 use std::fmt;
 use std::sync::Arc;
@@ -11,6 +23,8 @@ pub struct MemoryError {
     pub needed: u64,
     /// Configured limit in bytes.
     pub limit: u64,
+    /// Headroom currently available in the pool, when known.
+    pub available: Option<u64>,
     /// `true` when the request fits `limit` in isolation and only failed because other
     /// reservations hold memory right now (retry later); `false` when it can never fit.
     pub transient: bool,
@@ -18,38 +32,58 @@ pub struct MemoryError {
 
 impl MemoryError {
     /// A request that can never fit `limit`.
+    #[inline]
     pub const fn too_large(needed: u64, limit: u64) -> Self {
         Self {
             needed,
             limit,
+            available: None,
             transient: false,
         }
     }
 
     /// A request that fits `limit` but not the headroom available right now.
+    #[inline]
     pub const fn busy(needed: u64, limit: u64) -> Self {
         Self {
             needed,
             limit,
+            available: None,
             transient: true,
         }
+    }
+
+    /// Attach the pool's currently available headroom in bytes.
+    #[inline]
+    pub const fn with_available(mut self, available: u64) -> Self {
+        self.available = Some(available);
+        self
     }
 }
 
 impl fmt::Display for MemoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { needed, limit, .. } = self;
-        if self.transient {
+        let Self {
+            needed,
+            limit,
+            available,
+            transient,
+        } = *self;
+        if transient {
             write!(
                 f,
                 "working memory busy: {needed} bytes requested, limit {limit} bytes"
-            )
+            )?;
         } else {
             write!(
                 f,
                 "working memory exceeded: {needed} bytes requested, limit {limit} bytes"
-            )
+            )?;
         }
+        if let Some(avail) = available {
+            write!(f, " ({avail} bytes available)")?;
+        }
+        Ok(())
     }
 }
 
@@ -62,6 +96,27 @@ impl std::error::Error for MemoryError {}
 pub trait MemoryPool: Send + Sync {
     /// Fail-fast reservation of `bytes`. Dropping the returned reservation releases them.
     fn try_reserve(&self, bytes: u64) -> Result<Box<dyn MemoryReservation>, MemoryError>;
+}
+
+impl<T: MemoryPool + ?Sized> MemoryPool for &T {
+    #[inline]
+    fn try_reserve(&self, bytes: u64) -> Result<Box<dyn MemoryReservation>, MemoryError> {
+        (**self).try_reserve(bytes)
+    }
+}
+
+impl<T: MemoryPool + ?Sized> MemoryPool for Box<T> {
+    #[inline]
+    fn try_reserve(&self, bytes: u64) -> Result<Box<dyn MemoryReservation>, MemoryError> {
+        (**self).try_reserve(bytes)
+    }
+}
+
+impl<T: MemoryPool + ?Sized> MemoryPool for Arc<T> {
+    #[inline]
+    fn try_reserve(&self, bytes: u64) -> Result<Box<dyn MemoryReservation>, MemoryError> {
+        (**self).try_reserve(bytes)
+    }
 }
 
 /// An RAII reservation handed out by a [`MemoryPool`]. Dropping it releases the bytes.
@@ -111,7 +166,10 @@ impl Counter {
             let next = cur
                 .checked_add(delta)
                 .filter(|&n| n <= self.limit)
-                .ok_or(MemoryError::busy(total, self.limit))?;
+                .ok_or_else(|| {
+                    MemoryError::busy(total, self.limit)
+                        .with_available(self.limit.saturating_sub(cur))
+                })?;
             match self
                 .live
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
@@ -137,16 +195,19 @@ impl BoundedPool {
     }
 
     /// Configured ceiling in bytes.
+    #[inline]
     pub fn limit(&self) -> u64 {
         self.0.limit
     }
 
     /// Bytes currently reserved.
+    #[inline]
     pub fn live_bytes(&self) -> u64 {
         self.0.live.load(Ordering::Acquire)
     }
 
     /// High-water mark of reserved bytes.
+    #[inline]
     pub fn peak_bytes(&self) -> u64 {
         self.0.peak.load(Ordering::Relaxed)
     }
@@ -197,6 +258,7 @@ impl Reservation {
     }
 
     /// Bytes currently held.
+    #[inline]
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -233,7 +295,7 @@ mod tests {
         assert_eq!((r.bytes(), pool.live_bytes()), (90, 90));
         assert_eq!(
             Reservation::reserve(&pool, 11).unwrap_err(),
-            MemoryError::busy(11, 100)
+            MemoryError::busy(11, 100).with_available(10)
         );
         assert_eq!(
             r.try_grow(11).unwrap_err(),
@@ -315,5 +377,23 @@ mod tests {
         assert_eq!(r.bytes(), 90);
         drop(r);
         assert_eq!(*live.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn blanket_memory_pool_impls_forward_to_inner() {
+        let pool = BoundedPool::new(128);
+        let pool_ref: &BoundedPool = &pool;
+        let boxed: Box<dyn MemoryPool> = Box::new(pool.clone());
+        let shared: Arc<dyn MemoryPool> = Arc::new(pool.clone());
+
+        let r1 = Reservation::reserve(&pool_ref, 32).unwrap();
+        let r2 = Reservation::reserve(&boxed, 32).unwrap();
+        let r3 = Reservation::reserve(&shared, 32).unwrap();
+        assert_eq!(pool.live_bytes(), 96);
+        let err = Reservation::reserve(&shared, 64).unwrap_err();
+        assert_eq!(err.available, Some(32));
+        assert!(err.to_string().contains("32 bytes available"));
+        drop((r1, r2, r3));
+        assert_eq!(pool.live_bytes(), 0);
     }
 }

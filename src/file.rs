@@ -1,10 +1,24 @@
 //! Opened Parquet file and the `plan -> admit -> decode` row-group chain.
+//!
+//! ```
+//! # #[cfg(feature = "writer")] {
+//! use mini_parquet::writer::{Column, WriterOptions, write_parquet};
+//! use mini_parquet::{DecodeOptions, ParquetFile};
+//!
+//! let bytes = write_parquet(&[Column::int64("id", vec![10, 20])], &WriterOptions::default())?;
+//! let file = ParquetFile::from_slice(&bytes)?;
+//! let id = file.leaf_index(&["id"])?;
+//! let mut rg = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
+//! assert_eq!(rg.take_required(id)?.into_flat_i64()?, [Some(10), Some(20)]);
+//! # }
+//! # Ok::<(), mini_parquet::ParquetError>(())
+//! ```
 
 use std::fmt;
 use std::future::Future;
 
 use crate::encoding::{self, DecodedColumn, check_cancel};
-use crate::memory::{MemoryPool, Reservation};
+use crate::memory::{MemoryPool, Reservation, Unbounded};
 use crate::metadata::{
     ColumnMetaData, FileMetaData, FooterParse, LeafColumn, RowGroupMetaData,
     check_fetched_footer_len, parse_file_metadata, parse_footer_from_tail,
@@ -39,6 +53,7 @@ pub struct FooterRequest {
 
 impl FooterRequest {
     /// Exact byte range of the Thrift footer to fetch. Always within the file.
+    #[inline]
     pub fn range(&self) -> ByteRange {
         self.range
     }
@@ -86,22 +101,26 @@ impl ParquetFile {
 
     /// [`Self::open`], calling `fetch` once for the footer range when `tail` is too short.
     ///
-    /// The fetched buffer must be exactly the requested length.
-    pub async fn open_with<B, E, F, Fut>(
+    /// Parses `tail` eagerly before returning the future so `tail` does not remain borrowed
+    /// across `.await`. The fetched buffer must be exactly the requested length.
+    pub fn open_with<B, E, F, Fut>(
         tail: &[u8],
         file_len: u64,
         fetch: F,
-    ) -> Result<Self, ReadError<E>>
+    ) -> impl Future<Output = Result<Self, ReadError<E>>> + use<B, E, F, Fut>
     where
         B: AsRef<[u8]>,
         F: FnOnce(ByteRange) -> Fut,
         Fut: Future<Output = Result<B, E>>,
     {
-        match Self::open(tail, file_len)? {
-            Open::Ready(file) => Ok(file),
-            Open::NeedFooter(req) => {
-                let bytes = fetch(req.range()).await.map_err(ReadError::Fetch)?;
-                Ok(req.finish(bytes.as_ref())?)
+        let opened = Self::open(tail, file_len);
+        async move {
+            match opened? {
+                Open::Ready(file) => Ok(file),
+                Open::NeedFooter(req) => {
+                    let bytes = fetch(req.range()).await.map_err(ReadError::Fetch)?;
+                    Ok(req.finish(bytes.as_ref())?)
+                }
             }
         }
     }
@@ -148,8 +167,14 @@ impl ParquetFile {
             })
     }
 
-    /// Plan reading `leaves` of `row_group`: sort and dedup the leaf indices, check each column
-    /// chunk's value count against the row count, and compute byte ranges within the file.
+    /// Plan reading `leaves` of `row_group`: check each column chunk's value count against the
+    /// row count and compute byte ranges within the file.
+    ///
+    /// **Ordering note:** `leaves` are sorted in ascending leaf-index order and deduplicated,
+    /// so [`RowGroupPlan::leaves`], [`RowGroupPlan::ranges`], and [`DecodedRowGroup::into_parts`]
+    /// are always in ascending leaf-index order rather than the caller's input order. Prefer
+    /// [`DecodedRowGroup::take`], [`DecodedRowGroup::take_required`], or
+    /// [`DecodedRowGroup::column`] by leaf index instead of indexing positionally.
     pub fn plan(
         &self,
         row_group: usize,
@@ -174,6 +199,23 @@ impl ParquetFile {
             rg,
             chunks,
         })
+    }
+
+    /// One-call sync decode of `leaves` in `row_group` from the complete file bytes (under
+    /// [`Unbounded`] admission).
+    ///
+    /// Equivalent to `self.plan(row_group, leaves)?.admit(&Unbounded)?.decode_file_bytes(file, opts)`.
+    /// Use [`Self::plan`] + [`RowGroupPlan::admit`] directly when enforcing a bounded [`MemoryPool`].
+    pub fn decode_slice(
+        &self,
+        row_group: usize,
+        leaves: &[usize],
+        file: &[u8],
+        opts: &DecodeOptions<'_>,
+    ) -> Result<DecodedRowGroup, ParquetError> {
+        self.plan(row_group, leaves)?
+            .admit(&Unbounded)?
+            .decode_file_bytes(file, opts)
     }
 
     fn plan_chunk(&self, rg: &RowGroupMetaData, li: usize) -> Result<PlannedChunk, ParquetError> {
@@ -252,11 +294,13 @@ pub struct RowGroupPlan<'f> {
 
 impl<'f> RowGroupPlan<'f> {
     /// Zero-based row group index.
+    #[inline]
     pub fn row_group(&self) -> usize {
         self.row_group
     }
 
     /// Number of rows in the row group.
+    #[inline]
     pub fn num_rows(&self) -> u64 {
         self.rg.num_rows
     }
@@ -334,6 +378,7 @@ impl AdmittedRowGroup<'_> {
     }
 
     /// Bytes currently reserved.
+    #[inline]
     pub fn reserved_bytes(&self) -> u64 {
         self.reservation.bytes()
     }
@@ -409,6 +454,30 @@ impl AdmittedRowGroup<'_> {
             .collect::<Vec<_>>();
         self.decode(&chunks, opts)
     }
+
+    /// Fetch each planned column-chunk range via `fetch` and decode them in one async step,
+    /// matching [`ParquetFile::open_with`].
+    ///
+    /// Each fetched buffer must be exactly the requested [`ByteRange::len`].
+    pub async fn decode_with<B, E, F, Fut>(
+        self,
+        mut fetch: F,
+        opts: &DecodeOptions<'_>,
+    ) -> Result<DecodedRowGroup, ReadError<E>>
+    where
+        B: AsRef<[u8]>,
+        F: FnMut(ByteRange) -> Fut,
+        Fut: Future<Output = Result<B, E>>,
+    {
+        check_cancel(opts.cancel)?;
+        let mut chunks = Vec::with_capacity(self.plan.chunks.len());
+        for range in self.ranges() {
+            check_cancel(opts.cancel)?;
+            let bytes = fetch(range).await.map_err(ReadError::Fetch)?;
+            chunks.push(bytes);
+        }
+        Ok(self.decode(&chunks, opts)?)
+    }
 }
 
 /// Decoded columns of one row group, holding the memory reservation until dropped.
@@ -422,37 +491,73 @@ pub struct DecodedRowGroup {
 
 impl DecodedRowGroup {
     /// Zero-based row group index.
+    #[inline]
     pub fn row_group(&self) -> usize {
         self.row_group
     }
 
     /// Number of rows in the row group.
+    #[inline]
     pub fn num_rows(&self) -> u64 {
         self.num_rows
     }
 
     /// Bytes reserved on behalf of these columns.
+    #[inline]
     pub fn reserved_bytes(&self) -> u64 {
         self.reservation.bytes()
     }
 
+    /// Number of decoded columns still present (not yet taken).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.columns.iter().filter(|(_, c)| c.is_some()).count()
+    }
+
+    /// Whether no decoded columns remain.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.columns.iter().all(|(_, c)| c.is_none())
+    }
+
+    #[inline]
     fn slot(&self, leaf: usize) -> Option<usize> {
         self.columns.binary_search_by_key(&leaf, |(l, _)| *l).ok()
     }
 
     /// The decoded column for `leaf`, unless it was not planned or was taken.
+    #[inline]
     pub fn column(&self, leaf: usize) -> Option<&DecodedColumn> {
         self.columns[self.slot(leaf)?].1.as_ref()
     }
 
     /// Move the decoded column for `leaf` out.
+    #[inline]
     pub fn take(&mut self, leaf: usize) -> Option<DecodedColumn> {
         let i = self.slot(leaf)?;
         self.columns[i].1.take()
     }
 
-    /// The remaining `(leaf, column)` pairs in plan order, and the reservation that accounts
-    /// for them.
+    /// Move the decoded column for `leaf` out, returning [`ParquetError::InvalidInput`] if
+    /// `leaf` was not planned or was already taken.
+    pub fn take_required(&mut self, leaf: usize) -> Result<DecodedColumn, ParquetError> {
+        self.take(leaf).ok_or_else(|| {
+            ParquetError::invalid(format!(
+                "decoded column for leaf {leaf} is missing (not planned or already taken)"
+            ))
+        })
+    }
+
+    /// Borrow remaining `(leaf_index, &DecodedColumn)` pairs in ascending leaf-index order.
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &DecodedColumn)> + '_ {
+        self.columns
+            .iter()
+            .filter_map(|(l, c)| Some((*l, c.as_ref()?)))
+    }
+
+    /// The remaining `(leaf, column)` pairs in ascending leaf-index order, and the reservation
+    /// that accounts for them.
     pub fn into_parts(self) -> (Vec<(usize, DecodedColumn)>, Reservation) {
         let cols = self
             .columns
@@ -460,6 +565,69 @@ impl DecodedRowGroup {
             .filter_map(|(l, c)| Some((l, c?)))
             .collect();
         (cols, self.reservation)
+    }
+}
+
+/// Owning iterator over remaining `(leaf_index, DecodedColumn)` pairs from a [`DecodedRowGroup`],
+/// keeping the memory [`Reservation`] alive until dropped.
+#[derive(Debug)]
+pub struct DecodedRowGroupIter {
+    inner: std::vec::IntoIter<(usize, DecodedColumn)>,
+    _reservation: Reservation,
+}
+
+impl Iterator for DecodedRowGroupIter {
+    type Item = (usize, DecodedColumn);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for DecodedRowGroupIter {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.inner.next_back()
+    }
+}
+
+impl ExactSizeIterator for DecodedRowGroupIter {}
+impl std::iter::FusedIterator for DecodedRowGroupIter {}
+
+impl IntoIterator for DecodedRowGroup {
+    type Item = (usize, DecodedColumn);
+    type IntoIter = DecodedRowGroupIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let (cols, reservation) = self.into_parts();
+        DecodedRowGroupIter {
+            inner: cols.into_iter(),
+            _reservation: reservation,
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a DecodedRowGroup {
+    type Item = (usize, &'a DecodedColumn);
+    type IntoIter = std::iter::FilterMap<
+        std::slice::Iter<'a, (usize, Option<DecodedColumn>)>,
+        fn(&'a (usize, Option<DecodedColumn>)) -> Option<(usize, &'a DecodedColumn)>,
+    >;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        fn unwrap_present(
+            (leaf, col): &(usize, Option<DecodedColumn>),
+        ) -> Option<(usize, &DecodedColumn)> {
+            Some((*leaf, col.as_ref()?))
+        }
+        self.columns.iter().filter_map(unwrap_present)
     }
 }
 

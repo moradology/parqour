@@ -112,7 +112,11 @@ fn measure(name: &str, corpus: Vec<Vec<u8>>) -> Result<()> {
     timed(name, "walk", corpus.len(), size, || {
         let mut counts = Counts::default();
         for b in &corpus {
-            black_box(walk_wkb(black_box(b), true, &mut counts)?);
+            black_box(walk_wkb(
+                black_box(b),
+                mini_parquet::wkb::WkbValidation::Strict,
+                &mut counts,
+            )?);
         }
         black_box(counts);
         Ok(())
@@ -122,7 +126,7 @@ fn measure(name: &str, corpus: Vec<Vec<u8>>) -> Result<()> {
     for b in &corpus {
         let s = wkb_summary(b)?;
         let mut c = Counts::default();
-        let used = walk_wkb(b, true, &mut c)?;
+        let used = walk_wkb(b, mini_parquet::wkb::WkbValidation::Strict, &mut c)?;
         assert_eq!(used, b.len());
         for n in [
             used as u64,
