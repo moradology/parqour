@@ -6,7 +6,7 @@ use std::future::Future;
 use crate::encoding::{self, DEFAULT_MAX_COLUMN_BYTES, DecodedColumn, check_cancel};
 use crate::memory::{MemoryPool, Reservation};
 use crate::metadata::{
-    ColumnMetaData, FileMetaData, FooterParse, LeafColumn, PARQUET_MAGIC, RowGroupMetaData,
+    ColumnMetaData, FileMetaData, FooterParse, LeafColumn, RowGroupMetaData,
     check_fetched_footer_len, parse_file_metadata, parse_footer_from_tail,
 };
 use crate::{ByteRange, ParquetError, ReadError, Unsupported};
@@ -66,16 +66,6 @@ impl ParquetFile {
     /// Open a Parquet file from its complete bytes, checking both `PAR1` magic markers.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, ParquetError> {
         let file_len = bytes.len() as u64;
-        if file_len < 12 {
-            return Err(ParquetError::footer(format!(
-                "Parquet file too small ({file_len} bytes)"
-            )));
-        }
-        if bytes.get(..4) != Some(PARQUET_MAGIC.as_slice()) {
-            return Err(ParquetError::footer(
-                "missing leading PAR1 magic bytes".into(),
-            ));
-        }
         match parse_footer_from_tail(bytes, file_len)? {
             FooterParse::Complete(meta) => Ok(Self { meta, file_len }),
             FooterParse::NeedBytes(_) => Err(ParquetError::footer(
@@ -201,13 +191,7 @@ impl ParquetFile {
             .columns
             .get(li)
             .ok_or_else(|| ParquetError::plan(format!("missing column chunk for '{}'", label())))?;
-        if chunk.file_path.is_some() {
-            return Err(Unsupported::Type(format!(
-                "column chunk '{}' stored in an external file",
-                label()
-            ))
-            .into());
-        }
+        chunk.check_inline()?;
         let cm = chunk.meta_data.as_ref().ok_or_else(|| {
             ParquetError::plan(format!("missing ColumnMetaData for '{}'", label()))
         })?;

@@ -172,6 +172,7 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
         max_def_level: 1,
         max_rep_level: 0,
         converted_type: None,
+        decimal_params: None,
         logical_type: None,
     };
     let leaves = vec![
@@ -205,10 +206,11 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
                     bounds: if is_legacy {
                         StoredBounds::Legacy(lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())
                     } else {
-                        StoredBounds::Exact(lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())
+                        StoredBounds::Modern(lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())
                     },
                     null_count,
                     nan_count: Some(0),
+                    ..Default::default()
                 }),
             }),
         };

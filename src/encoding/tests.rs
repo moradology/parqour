@@ -484,6 +484,7 @@ fn cumulative_dict_byte_array_cap_and_uncompressed_len_check_1688() {
         physical_type: PhysicalType::Int32,
         type_length: None,
         converted_type: None,
+        decimal_params: None,
         logical_type: None,
         max_def_level: 0,
         max_rep_level: 0,

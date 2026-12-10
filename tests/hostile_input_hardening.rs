@@ -221,3 +221,126 @@ fn footer_accepts_row_group_count_at_limit() {
     let file = ParquetFile::from_slice(&file_with_empty_row_groups(MAX_ROW_GROUPS)).unwrap();
     assert_eq!(file.num_row_groups(), MAX_ROW_GROUPS);
 }
+
+/// Write a footer with independently controlled schema, column counts and row totals.
+fn cardinality_file(
+    root_children: i32,
+    leaf_count: usize,
+    file_rows: i64,
+    groups: &[(usize, i64)],
+    external: bool,
+) -> Vec<u8> {
+    use common::thrift::{CompactType, CompactWriter};
+    let mut w = CompactWriter::new();
+    let mut file = 0;
+    w.write_i32_field(&mut file, 1, 1);
+    w.write_field_hdr(&mut file, 2, CompactType::List);
+    w.write_list_header(CompactType::Struct, leaf_count + 1);
+    let mut root = 0;
+    w.write_str_field(&mut root, 4, "schema");
+    w.write_i32_field(&mut root, 5, root_children);
+    w.write_stop();
+    for i in 0..leaf_count {
+        let mut leaf = 0;
+        w.write_i32_field(&mut leaf, 1, PhysicalType::Int32.into());
+        w.write_i32_field(&mut leaf, 3, Repetition::Required as i32);
+        w.write_str_field(&mut leaf, 4, &format!("leaf{i}"));
+        w.write_stop();
+    }
+    w.write_i64_field(&mut file, 3, file_rows);
+    w.write_field_hdr(&mut file, 4, CompactType::List);
+    w.write_list_header(CompactType::Struct, groups.len());
+    for &(columns, rows) in groups {
+        let mut rg = 0;
+        w.write_field_hdr(&mut rg, 1, CompactType::List);
+        w.write_list_header(CompactType::Struct, columns);
+        for _ in 0..columns {
+            if external {
+                w.write_str_field(&mut 0, 1, "part-0.parquet");
+            }
+            w.write_stop();
+        }
+        w.write_i64_field(&mut rg, 2, 0);
+        w.write_i64_field(&mut rg, 3, rows);
+        w.write_stop();
+    }
+    w.write_str_field(&mut file, 42, "unknown extension");
+    w.write_stop();
+    wrap_footer(&w.buf)
+}
+
+fn ranged_open(bytes: &[u8]) -> Result<ParquetFile, ParquetError> {
+    match ParquetFile::open(&bytes[bytes.len() - 8..], bytes.len() as u64)? {
+        mini_parquet::Open::NeedFooter(req) => req.finish(req.range().slice(bytes).unwrap()),
+        mini_parquet::Open::Ready(file) => Ok(file),
+    }
+}
+
+#[test]
+fn footer_rejects_disconnected_schema_and_inconsistent_row_groups() {
+    for (bytes, message) in [
+        (cardinality_file(0, 1, 0, &[], false), "schema tree"),
+        (cardinality_file(1, 2, 0, &[], false), "schema tree"),
+        (cardinality_file(1, 1, 0, &[(0, 0)], false), "column chunks"),
+        (cardinality_file(1, 1, 0, &[(2, 0)], false), "column chunks"),
+        (
+            cardinality_file(0, 0, 4, &[(0, 1), (0, 2)], false),
+            "row group sum",
+        ),
+        (
+            cardinality_file(0, 0, 0, &[(0, i64::MAX), (0, 1)], false),
+            "overflows i64",
+        ),
+    ] {
+        let err = ParquetFile::from_slice(&bytes).unwrap_err();
+        assert_eq!(err.stage(), Some(Stage::Footer));
+        assert!(err.to_string().contains(message), "{err}");
+        assert_eq!(ranged_open(&bytes).unwrap_err(), err);
+    }
+}
+
+#[test]
+fn footer_accepts_empty_row_groups_and_skips_extensions() {
+    let bytes = cardinality_file(0, 0, 0, &[(0, 0), (0, 0)], false);
+    for file in [
+        ParquetFile::from_slice(&bytes).unwrap(),
+        ranged_open(&bytes).unwrap(),
+    ] {
+        assert_eq!((file.num_rows(), file.num_row_groups()), (0, 2));
+        assert_eq!(file.plan(1, &[]).unwrap().ranges().len(), 0);
+    }
+}
+
+#[test]
+fn external_summary_chunks_report_the_same_unsupported_layout_on_open() {
+    let bytes = cardinality_file(1, 1, 0, &[(1, 0)], true);
+    let err = ParquetFile::from_slice(&bytes).unwrap_err();
+    assert!(matches!(err, ParquetError::Unsupported(_)));
+    assert!(
+        err.to_string().contains("external file 'part-0.parquet'"),
+        "{err}"
+    );
+    assert_eq!(
+        ParquetFile::open(&bytes, bytes.len() as u64).unwrap_err(),
+        err
+    );
+    assert_eq!(ranged_open(&bytes).unwrap_err(), err);
+}
+
+#[test]
+fn encrypted_magic_at_either_end_reports_unsupported() {
+    for pos in [0, REPEATED.len() - 4] {
+        let mut bytes = REPEATED.to_vec();
+        bytes[pos..pos + 4].copy_from_slice(b"PARE");
+        let err = ParquetFile::from_slice(&bytes).unwrap_err();
+        assert!(matches!(err, ParquetError::Unsupported(_)));
+        assert!(err.to_string().contains("encrypted"), "{err}");
+        assert_eq!(
+            ParquetFile::open(&bytes, bytes.len() as u64).unwrap_err(),
+            err
+        );
+        if pos != 0 {
+            assert_eq!(ranged_open(&bytes).unwrap_err(), err);
+        }
+    }
+}
