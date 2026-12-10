@@ -39,9 +39,12 @@ thiserror = "2"
 # Integration tests build pages compressed with every codec independently of the writer.
 brotli = { version = "8", default-features = false, features = ["std"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+geo-traits = "0.3.0"
+geo-types = "0.7.21"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 serde_json = "1"
 snap = "1"
+wkb = "0.9.3"
 
 [lints.clippy]
 needless_range_loop = "allow"
@@ -49,3 +52,7 @@ needless_range_loop = "allow"
 [[example]]
 name = "wkb_bench"
 required-features = ["writer"]
+
+[[example]]
+name = "wkb_oracle_cli"
+required-features = ["geoparquet"]
