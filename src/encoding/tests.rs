@@ -417,7 +417,8 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(b"ab");
 
-    let err = decode_delta_byte_array(&buf, 2, usize::MAX, &mut admission(&mut unbounded())).unwrap_err();
+    let err =
+        decode_delta_byte_array(&buf, 2, usize::MAX, &mut admission(&mut unbounded())).unwrap_err();
     assert!(matches!(err, ParquetError::Corrupt { .. }));
     assert!(err.to_string().contains("prefix overflow"));
 }
@@ -757,4 +758,42 @@ fn delta_byte_array_enforces_column_budget_before_growing_reservation() {
 
     let ok = decode_delta_byte_array(&buf, 2, 5, &mut admission(&mut reservation)).unwrap();
     assert_eq!(ok, vec![b"a".to_vec(), b"abcd".to_vec()]);
+}
+
+#[test]
+fn dictionary_entry_storage_is_admitted_from_the_dictionary_page_count() {
+    // One data row referencing a dictionary of many one-byte entries: the data-value count
+    // (1) says nothing about the dictionary's per-entry `Vec<u8>` descriptors and allocations.
+    let entries = vec![vec![7u8]; 2000];
+    let file = dict_file(&[dict_page(&entries), dict_index_page(1)], 1, None);
+    let parquet = ParquetFile::from_slice(&file).unwrap();
+    let estimate = parquet
+        .plan(0, &[0])
+        .unwrap()
+        .admit(&Unbounded)
+        .unwrap()
+        .reserved_bytes();
+
+    // A pool sized to the estimate cannot also hold the dictionary's retained entries.
+    let pool = BoundedPool::new(estimate);
+    let err = parquet
+        .plan(0, &[0])
+        .unwrap()
+        .admit(&pool)
+        .unwrap()
+        .decode_file_bytes(&file, &DecodeOptions::default())
+        .unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
+    assert_eq!(pool.live_bytes(), 0);
+
+    // With headroom for the dictionary storage it decodes, and the reservation grew for it.
+    let pool = BoundedPool::new(estimate + 2000 * 48);
+    let rg = parquet
+        .plan(0, &[0])
+        .unwrap()
+        .admit(&pool)
+        .unwrap()
+        .decode_file_bytes(&file, &DecodeOptions::default())
+        .unwrap();
+    assert!(rg.reserved_bytes() > estimate);
 }

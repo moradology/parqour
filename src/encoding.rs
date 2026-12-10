@@ -46,6 +46,12 @@ impl Admission<'_> {
     // whole admitted row group (and its reservation) is dropped, which releases everything.
     fn charge_expansion(&mut self, decoded: usize, encoded: usize) -> Result<(), ParquetError> {
         let extra = (decoded.saturating_sub(encoded) as u64).saturating_mul(2);
+        self.charge_extra(extra)
+    }
+
+    /// Admit `extra` bytes of retained storage beyond the up-front estimate, with the same
+    /// per-column idempotent growth as [`Self::charge_expansion`].
+    fn charge_extra(&mut self, extra: u64) -> Result<(), ParquetError> {
         self.observed = self.observed.saturating_add(extra);
         let needed = self.observed.saturating_sub(self.reserved);
         if needed > self.grown {
@@ -55,6 +61,10 @@ impl Admission<'_> {
         Ok(())
     }
 }
+
+/// Retained bytes per dictionary entry beyond its payload: the `Vec<u8>` descriptor plus a
+/// conservative allocator-overhead allowance for the entry's separate heap block.
+const DICT_ENTRY_OVERHEAD_BYTES: u64 = 24 + 24;
 
 /// Count the top-level rows implied by a repeated column's repetition levels.
 ///
@@ -699,6 +709,17 @@ pub(crate) fn decode_column_chunk(
                     return Err(ParquetError::encoding(format!(
                         "Parquet dictionary page num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
                     )));
+                }
+                // The estimate sizes descriptors from the data-value count, but the dictionary
+                // page carries its own entry count and each byte-array entry is a separate
+                // allocation. Admit that storage before materializing the entries.
+                if matches!(
+                    leaf.physical_type,
+                    PhysicalType::ByteArray | PhysicalType::FixedLenByteArray
+                ) {
+                    out.admission.charge_extra(
+                        (num_values as u64).saturating_mul(DICT_ENTRY_OVERHEAD_BYTES),
+                    )?;
                 }
                 let raw =
                     decompress_page(col_meta.codec, compressed_slice, hdr.uncompressed_page_size)?;
