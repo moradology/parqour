@@ -661,21 +661,41 @@ fn write_columns(
 
 /// Encode a Parquet `DataPage` v1 header + already-compressed payload.
 ///
-/// Returns `(page_bytes, uncompressed_payload_len, total_page_len)`.
+/// Returns `(page_bytes, uncompressed_payload_len, total_page_len)`. Sizes and value counts
+/// that exceed the reader's page caps or do not fit Thrift `i32` fail with an error.
 pub(crate) fn wrap_data_page_v1(
     uncompressed_len: usize,
     compressed_payload: &[u8],
     num_values: usize,
     encoding: Encoding,
-) -> (Vec<u8>, usize, usize) {
+) -> Result<(Vec<u8>, usize, usize), ParquetError> {
+    use crate::encoding::{MAX_PAGE_VALUES, MAX_UNCOMPRESSED_PAGE_BYTES};
+    if num_values > MAX_PAGE_VALUES {
+        return Err(ParquetError::invalid(format!(
+            "page holds {num_values} values, above the {MAX_PAGE_VALUES} cap; \
+             lower WriterOptions::row_group_size"
+        )));
+    }
+    if uncompressed_len > MAX_UNCOMPRESSED_PAGE_BYTES {
+        return Err(ParquetError::invalid(format!(
+            "page uncompressed size {uncompressed_len} exceeds the \
+             {MAX_UNCOMPRESSED_PAGE_BYTES} byte cap; lower WriterOptions::row_group_size"
+        )));
+    }
+    let to_i32 = |what: &str, n: usize| {
+        i32::try_from(n).map_err(|_| ParquetError::invalid(format!("page {what} {n} exceeds i32")))
+    };
+    let uncompressed_i32 = to_i32("uncompressed size", uncompressed_len)?;
+    let compressed_i32 = to_i32("compressed size", compressed_payload.len())?;
+    let num_values_i32 = to_i32("value count", num_values)?;
     let mut hdr = CompactWriter::new();
     let mut last = 0i16;
     hdr.write_i32_field(&mut last, 1, 0); // PageType::DATA_PAGE
-    hdr.write_i32_field(&mut last, 2, uncompressed_len as i32);
-    hdr.write_i32_field(&mut last, 3, compressed_payload.len() as i32);
+    hdr.write_i32_field(&mut last, 2, uncompressed_i32);
+    hdr.write_i32_field(&mut last, 3, compressed_i32);
     hdr.write_field_hdr(&mut last, 5, CompactType::Struct); // data_page_header
     let mut dh = 0i16;
-    hdr.write_i32_field(&mut dh, 1, num_values as i32);
+    hdr.write_i32_field(&mut dh, 1, num_values_i32);
     hdr.write_i32_field(&mut dh, 2, i32::from(encoding));
     hdr.write_i32_field(&mut dh, 3, i32::from(Encoding::Rle));
     hdr.write_i32_field(&mut dh, 4, i32::from(Encoding::Rle));
@@ -685,7 +705,7 @@ pub(crate) fn wrap_data_page_v1(
     let mut out = hdr.buf;
     out.extend_from_slice(compressed_payload);
     let total_len = out.len();
-    (out, uncompressed_len, total_len)
+    Ok((out, uncompressed_len, total_len))
 }
 
 /// Write RLE/bit-packed hybrid definition levels (`bit_width = 1`) prefixed by `u32_le` byte length.
@@ -729,9 +749,10 @@ impl<T: Copy> PageBounds<T> {
         self.observe(v, Ord::min, Ord::max);
     }
 
-    fn encode(self, bytes: impl Fn(T) -> Vec<u8>) -> Option<(Vec<u8>, Vec<u8>)> {
+    /// Serialize `(min, max)`; the closure's flag is `true` for the maximum.
+    fn encode(self, bytes: impl Fn(T, bool) -> Vec<u8>) -> Option<(Vec<u8>, Vec<u8>)> {
         match self {
-            Self::Bounds(lo, hi) => Some((bytes(lo), bytes(hi))),
+            Self::Bounds(lo, hi) => Some((bytes(lo, false), bytes(hi, true))),
             _ => None,
         }
     }
@@ -755,7 +776,7 @@ fn emit_data_page(
     let codec = options.compression;
     let comp = crate::codec::compress(raw_page, codec)?;
     let (page, _, total_comp) =
-        wrap_data_page_v1(raw_page.len(), &comp, num_values, Encoding::Plain);
+        wrap_data_page_v1(raw_page.len(), &comp, num_values, Encoding::Plain)?;
     let hdr_len = total_comp - comp.len();
     file.extend_from_slice(&page);
 
@@ -792,7 +813,7 @@ impl ChunkSink<'_> {
         mut state: S,
         mut on_value: impl FnMut(&'a T, &mut S, &mut Vec<u8>, &mut PageBounds<B>),
         finish: impl FnOnce(S, &mut Vec<u8>) -> Option<i64>,
-        encode_bound: impl Fn(B) -> Vec<u8>,
+        encode_bound: impl Fn(B, bool) -> Vec<u8>,
     ) -> Result<WrittenChunk, ParquetError> {
         let mut raw = Vec::new();
         let mut null_count = 0i64;
@@ -826,7 +847,9 @@ impl ChunkSink<'_> {
 
 trait FloatChunk: Copy {
     fn push_le(self, out: &mut Vec<u8>);
-    fn to_le_vec(self) -> Vec<u8>;
+    /// Little-endian bytes of a statistics bound, canonicalizing zero per `parquet.thrift`:
+    /// a zero minimum is written as `-0.0` and a zero maximum as `+0.0`.
+    fn bound_le_vec(self, is_max: bool) -> Vec<u8>;
     fn is_finite(self) -> bool;
     fn is_nan(self) -> bool;
     fn min(self, other: Self) -> Self;
@@ -837,8 +860,13 @@ impl FloatChunk for f32 {
     fn push_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
     }
-    fn to_le_vec(self) -> Vec<u8> {
-        self.to_le_bytes().to_vec()
+    fn bound_le_vec(self, is_max: bool) -> Vec<u8> {
+        let v = if self == 0.0 {
+            if is_max { 0.0 } else { -0.0 }
+        } else {
+            self
+        };
+        v.to_le_bytes().to_vec()
     }
     fn is_finite(self) -> bool {
         f32::is_finite(self)
@@ -858,8 +886,13 @@ impl FloatChunk for f64 {
     fn push_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
     }
-    fn to_le_vec(self) -> Vec<u8> {
-        self.to_le_bytes().to_vec()
+    fn bound_le_vec(self, is_max: bool) -> Vec<u8> {
+        let v = if self == 0.0 {
+            if is_max { 0.0 } else { -0.0 }
+        } else {
+            self
+        };
+        v.to_le_bytes().to_vec()
     }
     fn is_finite(self) -> bool {
         f64::is_finite(self)
@@ -888,7 +921,7 @@ fn write_int_chunk<T: Copy + Ord, const N: usize>(
             bounds.observe_ord(v);
         },
         |(), _| None,
-        |v| to_le(v).to_vec(),
+        |v, _| to_le(v).to_vec(),
     )
 }
 
@@ -911,7 +944,7 @@ fn write_float_chunk<T: FloatChunk>(
             }
         },
         |nan_count, _| Some(nan_count),
-        T::to_le_vec,
+        T::bound_le_vec,
     )
 }
 
@@ -929,7 +962,7 @@ fn write_bytes_chunk<T: AsRef<[u8]>>(
             bounds.observe_ord(b);
         },
         |(), _| None,
-        |b: &[u8]| b.to_vec(),
+        |b: &[u8], _| b.to_vec(),
     )
 }
 
@@ -969,7 +1002,7 @@ fn write_scalar_chunk(
                 }
                 None
             },
-            |b| vec![u8::from(b)],
+            |b, _| vec![u8::from(b)],
         ),
         ColumnData::Int32(vals) => write_int_chunk(&mut sink, &vals.view(range), i32::to_le_bytes),
         ColumnData::Int64(vals) => write_int_chunk(&mut sink, &vals.view(range), i64::to_le_bytes),
@@ -1049,7 +1082,8 @@ fn encode_file_metadata(
         for ch in &rg.chunks {
             let leaf = &leaves[ch.leaf];
             let mut cc = 0i16;
-            fmd.write_i64_field(&mut cc, 2, ch.data_page_offset);
+            // `file_offset` is only meaningful for external `file_path` chunks; metadata is inline.
+            fmd.write_i64_field(&mut cc, 2, 0);
             fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
             let mut cm = 0i16;
             fmd.write_i32_field(&mut cm, 1, i32::from(leaf.physical_type));
