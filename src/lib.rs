@@ -104,8 +104,7 @@ pub mod limits {
 #[cfg(test)]
 extern crate self as mini_parquet;
 #[cfg(test)]
-#[path = "../tests/common/mod.rs"]
-mod test_common;
+mod test_support;
 #[cfg(test)]
 mod tests;
 

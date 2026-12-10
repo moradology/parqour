@@ -2,7 +2,7 @@ use super::*;
 use crate::compact::{CompactType, CompactWriter};
 use crate::metadata::{StoredBounds, parse_file_metadata};
 #[cfg(all(feature = "snappy", feature = "zstd"))]
-use crate::test_common::{codecs::compress, pages::wrap_data_page_v1};
+use crate::test_support::{codecs::compress, pages::wrap_data_page_v1};
 
 #[cfg(all(feature = "snappy", feature = "zstd"))]
 fn write_plain_bytes_page(strings: &[&[u8]], codec: CompressionCodec) -> (Vec<u8>, usize, usize) {
@@ -83,7 +83,7 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     file.extend_from_slice(&dp_comp);
     let col1_total_comp = file.len() as i64 - dict_off;
 
-    use crate::test_common::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+    use crate::test_support::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
     let mut builder = ParquetFixtureBuilder::from_prefix(file);
     builder.set_schema(vec![
         FixtureSchema::group("schema", Repetition::Required, 2),
@@ -135,7 +135,7 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     );
 
     assert_eq!(
-        crate::test_common::decode_path(&file, 0, &["path"])
+        crate::test_support::decode_path(&file, 0, &["path"])
             .unwrap()
             .into_flat_strings()
             .unwrap(),
@@ -145,7 +145,7 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
         ]
     );
     assert_eq!(
-        crate::test_common::decode_path(&file, 0, &["offset"])
+        crate::test_support::decode_path(&file, 0, &["offset"])
             .unwrap()
             .into_flat_i64()
             .unwrap(),
@@ -365,7 +365,7 @@ fn leaf_index_and_plan_ranges_are_checked_and_sorted() {
     assert!(ranges[1].end() <= file.file_len());
     assert_eq!(plan.num_rows(), 3);
 
-    let decoded = crate::test_common::decode_leaves(&bytes, 0, &[id]).unwrap();
+    let decoded = crate::test_support::decode_leaves(&bytes, 0, &[id]).unwrap();
     assert!(
         matches!(decoded.column(id).unwrap().values(), TypedValues::Int64(v) if v == &[10, 20, 30])
     );

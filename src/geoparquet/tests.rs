@@ -3,7 +3,7 @@ use crate::metadata::{
     ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, LeafColumn,
     LogicalType, Repetition, StoredBounds, parse_file_metadata,
 };
-use crate::test_common::fixture::{FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder};
+use crate::test_support::fixture::{FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder};
 
 #[test]
 fn parses_geoparquet_meta_crs_and_3d_bbox() {

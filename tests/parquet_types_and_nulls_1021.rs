@@ -11,6 +11,7 @@
 //! - Exact schema metadata, definition/repetition levels, and `into_flat_*` / `into_flat_bytes`
 //!   validity and type-checking semantics.
 
+#[path = "../src/test_support/mod.rs"]
 mod common;
 
 use common::decode_path;

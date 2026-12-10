@@ -4,7 +4,7 @@ use super::*;
 use crate::compact::{CompactType, CompactWriter};
 use crate::memory::{BoundedPool, Unbounded};
 use crate::metadata::PARQUET_MAGIC;
-use crate::test_common::decode_leaves;
+use crate::test_support::decode_leaves;
 use crate::{DecodeOptions, FileMetaData, ParquetFile, Repetition};
 
 fn unbounded() -> Reservation {

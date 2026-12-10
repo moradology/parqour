@@ -1,5 +1,6 @@
 //! Regression tests for hostile-input hardening (issue #2, findings 2 and 3).
 
+#[path = "../src/test_support/mod.rs"]
 mod common;
 
 use common::block_on;

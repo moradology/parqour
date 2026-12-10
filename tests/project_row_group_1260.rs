@@ -1,5 +1,6 @@
 //! External acceptance tests for row-group planning and decoding (issue #1260).
 
+#[path = "../src/test_support/mod.rs"]
 mod common;
 
 #[cfg(feature = "writer")]

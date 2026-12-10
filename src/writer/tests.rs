@@ -1,6 +1,6 @@
 use super::*;
 use crate::ParquetFile;
-use crate::test_common::{decode_leaves, decode_path};
+use crate::test_support::{decode_leaves, decode_path};
 
 fn opts(codec: CompressionCodec) -> WriterOptions {
     WriterOptions::default().with_compression(codec)

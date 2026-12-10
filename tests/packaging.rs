@@ -1,14 +1,17 @@
-//! The packaged crate must contain every file `src/lib.rs` loads by path under `cfg(test)`.
+//! The packaged crate must not ship `tests/`; unit-test helpers live in `src/test_support`.
 
 #[test]
-fn package_includes_shared_test_helpers() {
+fn package_ships_no_test_files_and_helpers_live_in_src() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read Cargo.toml");
     let lib = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
         .expect("read src/lib.rs");
-    assert!(lib.contains("../tests/common/mod.rs"));
     assert!(
-        manifest.contains("\"/tests/common/**/*.rs\""),
-        "Cargo.toml `include` must ship tests/common for `cargo test --lib` from the package"
+        !manifest.contains("/tests/"),
+        "Cargo.toml `include` must not list tests/"
+    );
+    assert!(
+        !lib.contains("../tests/"),
+        "src/lib.rs must not load files from tests/"
     );
 }

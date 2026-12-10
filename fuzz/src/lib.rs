@@ -9,11 +9,11 @@ use std::task::{Context, Poll, Waker};
 use mini_parquet::{DecodedColumn, LeafColumn};
 
 // Hand-built Parquet fixtures shared with the crate's own tests.
-#[path = "../../tests/common/fixture.rs"]
+#[path = "../../src/test_support/fixture.rs"]
 pub mod fixture;
-#[path = "../../tests/common/pages.rs"]
+#[path = "../../src/test_support/pages.rs"]
 pub mod pages;
-#[path = "../../tests/common/thrift.rs"]
+#[path = "../../src/test_support/thrift.rs"]
 pub mod thrift;
 
 /// Poll a future that must complete without yielding (all mock fetches are `ready`).
