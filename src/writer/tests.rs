@@ -49,6 +49,7 @@ fn geoparquet_v11_roundtrip_with_stats_and_wkb() {
         bbox: Some([-122.5, 37.7, -122.3, 37.8]),
         bbox_column: Some("bbox".into()),
         crs: GeoCrsState::DefaultCrs84,
+        ..Default::default()
     };
 
     let bytes = write_geoparquet(&cols, &geo, WriterOptions::default()).unwrap();
@@ -284,6 +285,7 @@ fn geoparquet_spec_json_variants_and_wkb_encoders() {
         bbox: None,
         bbox_column: None,
         crs: GeoCrsState::Unknown,
+        ..Default::default()
     };
     let parsed: Value = serde_json::from_str(&spec_null_crs.to_json_string()).unwrap();
     assert_eq!(parsed["version"], "1.1.0");

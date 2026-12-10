@@ -190,6 +190,7 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
                 total_compressed_size: 16,
                 data_page_offset: 0,
                 dictionary_page_offset: None,
+                geospatial_statistics: None,
                 statistics: Some(ColumnStats {
                     bounds: if is_legacy {
                         StoredBounds::Legacy(lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())
@@ -350,4 +351,131 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
     assert!(SpatialBoundEvidence::Empty.can_prune_for_query([0.0, 0.0, 1.0, 1.0]));
     assert!(known_a.can_prune_for_query([10.0, 10.0, 11.0, 11.0]));
     assert!(!known_a.can_prune_for_query([5.0, 5.0, 6.0, 6.0]));
+}
+
+#[test]
+fn native_discovery_and_dual_crs_precedence() {
+    let mut builder = ParquetFixtureBuilder::new();
+    builder.set_schema(vec![
+        FixtureSchema::group("schema", Repetition::Required, 3),
+        FixtureSchema::leaf("shape", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::leaf("geometry", PhysicalType::ByteArray, Repetition::Required),
+        FixtureSchema::group("nested", Repetition::Required, 1),
+        FixtureSchema::leaf("location", PhysicalType::ByteArray, Repetition::Required),
+    ]);
+    let (bytes, _) = builder.finish();
+    let mut meta = parse_file_metadata(&bytes[4..bytes.len() - 8]).unwrap();
+    meta.leaves[0].logical_type = Some(LogicalType::Geography {
+        crs: None,
+        algorithm: None,
+    });
+    meta.leaves[2].logical_type = Some(LogicalType::Geometry { crs: None });
+    let native = parse_geo_metadata(&meta).unwrap().unwrap();
+    assert_eq!(native.primary_column(), "shape");
+    assert_eq!(native.columns().len(), 1);
+    assert_eq!(native.primary().unwrap().edges(), Edges::Spherical);
+    assert!(native.primary().unwrap().crs_state().is_default_crs84());
+
+    meta.leaves[1].logical_type = Some(LogicalType::Geometry {
+        crs: Some("OGC:CRS84".into()),
+    });
+    let native = parse_geo_metadata(&meta).unwrap().unwrap();
+    assert_eq!(native.primary_column(), "geometry");
+    assert!(
+        native
+            .primary()
+            .unwrap()
+            .crs_state()
+            .declared()
+            .unwrap()
+            .is_wgs84()
+    );
+
+    let legacy_crs = serde_json::json!({"type":"GeographicCRS","name":"legacy declaration"});
+    let native_crs = serde_json::json!({"type":"GeographicCRS","name":"native declaration"});
+    meta.key_value_metadata.insert("geo".into(), serde_json::json!({
+        "primary_column": "shape", "columns": { "shape": { "crs": legacy_crs, "bbox":[1,2,3,4] } }
+    }).to_string());
+    for (crs, expected) in [
+        (None, &legacy_crs),
+        (Some("EPSG:4326".into()), &legacy_crs),
+        (Some(native_crs.to_string()), &native_crs),
+    ] {
+        meta.leaves[0].logical_type = Some(LogicalType::Geography {
+            crs,
+            algorithm: Some(EdgeInterpolationAlgorithm::Vincenty),
+        });
+        let dual = parse_geo_metadata(&meta).unwrap().unwrap();
+        assert_eq!(dual.primary_column(), "shape");
+        assert_eq!(dual.columns().len(), 2);
+        let shape = dual.primary().unwrap();
+        assert_eq!(shape.crs_state().declared().unwrap().raw(), expected);
+        assert_eq!(shape.edges(), Edges::Vincenty);
+        assert_eq!(shape.bbox(), Some([1., 2., 3., 4.]));
+    }
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn native_evidence_handles_wrap_invalid_bounds_and_covering_fallback() {
+    use crate::writer::*;
+    let columns = [Column::new(
+        "geometry",
+        ColumnData::Binary(Values::Required(vec![encode_wkb_point(4., 5.)])),
+    )];
+    let spec = GeoParquetV11Spec {
+        mode: GeoParquetWriteMode::Dual1_1And2_0,
+        ..Default::default()
+    };
+    let bytes = write_geoparquet(
+        &columns,
+        &spec,
+        WriterOptions::default().with_compression(CompressionCodec::Uncompressed),
+    )
+    .unwrap();
+    let mut meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+    for (xy, expected) in [
+        (
+            [170., 2., -170., 5.],
+            SpatialBoundEvidence::KnownOuterBound([170., 2., -170., 5.]),
+        ),
+        ([f64::NAN, 2., 4., 5.], SpatialBoundEvidence::Unknown),
+        (
+            [3., f64::NEG_INFINITY, 4., 5.],
+            SpatialBoundEvidence::Unknown,
+        ),
+        ([3., 2., f64::INFINITY, 5.], SpatialBoundEvidence::Unknown),
+        ([3., 2., 4., f64::NAN], SpatialBoundEvidence::Unknown),
+        ([3., 5., 4., 2.], SpatialBoundEvidence::Unknown),
+    ] {
+        let chunk = meta.row_groups[0].columns[0].meta_data.as_mut().unwrap();
+        let bbox = chunk
+            .geospatial_statistics
+            .as_mut()
+            .unwrap()
+            .bbox
+            .as_mut()
+            .unwrap();
+        [bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax] = xy;
+        let evidence = extract_rg_geospatial_evidence(&meta.row_groups[0], 0, &meta);
+        assert_eq!(evidence, expected);
+        let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+        if expected == SpatialBoundEvidence::Unknown {
+            assert_eq!(
+                index.row_group_bounds(),
+                [SpatialBoundEvidence::KnownOuterBound([4., 5., 4., 5.])]
+            );
+        } else {
+            assert_eq!(index.row_group_bounds(), [expected]);
+            assert!(evidence.can_prune_for_query([-2., 2., 2., 5.]));
+            assert!(!evidence.can_prune_for_query([-180., 2., -175., 5.]));
+        }
+    }
+    meta.row_groups[0].num_rows = 0;
+    assert_eq!(
+        extract_rg_geospatial_evidence(&meta.row_groups[0], 0, &meta),
+        SpatialBoundEvidence::Empty
+    );
 }

@@ -48,7 +48,7 @@ All on by default; disable them with `default-features = false`.
 | Feature | Enables |
 | :--- | :--- |
 | `snappy`, `gzip`, `zstd`, `brotli` | That page codec. Without it, such pages fail with `Unsupported::FeatureDisabled`. |
-| `geoparquet` | The `geoparquet` module (GeoParquet 1.1 metadata, CRS states, bbox pruning); pulls in `serde_json`. |
+| `geoparquet` | The `geoparquet` module (GeoParquet 1.1 JSON, Parquet 2.11 native geometry/geography, CRS states, and row-group bbox pruning); pulls in `serde_json`. |
 | `writer` | The minimal `writer` module. |
 
 ## What this is not

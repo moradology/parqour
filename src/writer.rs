@@ -1,9 +1,9 @@
-//! Pure-Rust, zero-Arrow Apache Parquet & GeoParquet v1.1 writer.
+//! Pure-Rust Apache Parquet and GeoParquet writer.
 //!
 //! Emits spec-compliant Parquet files (`PAR1` magic, `DataPage` v1 with `PLAIN` values and
 //! `RLE` definition levels, any enabled compression codec, v2 `min_value`/`max_value`
-//! statistics with `ColumnOrder::TypeDefinedOrder`, nested `bbox` structs, and GeoParquet v1.1
-//! `"geo"` JSON metadata).
+//! statistics on ordered leaves, nested `bbox` structs, GeoParquet 1.1 JSON, and native
+//! geometry/geography annotations with per-row-group spatial statistics).
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -177,18 +177,36 @@ impl Column {
     }
 }
 
-/// GeoParquet v1.1 `"geo"` metadata attached to the footer `key_value_metadata["geo"]`.
+/// GeoParquet metadata representation.
+#[cfg(feature = "geoparquet")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GeoParquetWriteMode {
+    /// Emit GeoParquet 1.1 JSON.
+    #[default]
+    V1_1,
+    /// Emit native schema annotations and geospatial statistics only.
+    Native2_0,
+    /// Emit both native metadata and GeoParquet 1.1 JSON.
+    Dual1_1And2_0,
+}
+
+/// Geometry column and metadata settings for [`write_geoparquet`].
 #[cfg(feature = "geoparquet")]
 #[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
 #[derive(Debug, Clone)]
 pub struct GeoParquetV11Spec {
+    /// Metadata representation (defaults to GeoParquet 1.1).
+    pub mode: GeoParquetWriteMode,
+    /// Edge interpolation (defaults to planar).
+    pub edges: crate::geoparquet::Edges,
     /// Name of the primary geometry column (default `"geometry"`).
     pub primary_column: String,
-    /// Geometry types written to `geometry_types` (default `["Polygon"]`).
+    /// Geometry types written to `geometry_types` (default `["Polygon"]`). Pass an empty vector to infer them from WKB.
     pub geometry_types: Vec<String>,
-    /// Overall `[xmin, ymin, xmax, ymax]` bounds, in the column's CRS.
+    /// Overall `[xmin, ymin, xmax, ymax]` bounds in the column's CRS, inferred when absent.
     pub bbox: Option<[f64; 4]>,
-    /// Name of the nested `bbox` struct column (default `"bbox"`), if present.
+    /// Name of the covering struct (default `"bbox"`). If missing, the writer generates it
+    /// when every row has bounds. Set to `None` to disable the covering.
     pub bbox_column: Option<String>,
     /// CRS: [`GeoCrsState::DefaultCrs84`] omits `"crs"`, [`GeoCrsState::Unknown`] writes
     /// `"crs": null`, and [`GeoCrsState::Declared`] writes the declaration.
@@ -203,6 +221,8 @@ pub struct GeoParquetV11Spec {
 impl Default for GeoParquetV11Spec {
     fn default() -> Self {
         Self {
+            mode: GeoParquetWriteMode::default(),
+            edges: Default::default(),
             primary_column: "geometry".to_string(),
             geometry_types: vec!["Polygon".to_string()],
             bbox: None,
@@ -222,6 +242,10 @@ impl GeoParquetV11Spec {
         let mut col = serde_json::Map::new();
         col.insert("encoding".to_string(), Value::String("WKB".to_string()));
         col.insert("geometry_types".to_string(), json!(self.geometry_types));
+        if self.edges != crate::geoparquet::Edges::Planar {
+            // Legacy metadata only distinguishes planar and spherical edges.
+            col.insert("edges".into(), json!("spherical"));
+        }
         if let Some(bb) = self.bbox {
             col.insert("bbox".to_string(), json!(bb));
         }
@@ -262,18 +286,169 @@ pub use crate::wkb::{
     encode_wkb_bbox_polygon, encode_wkb_multipolygon, encode_wkb_point, encode_wkb_polygon,
 };
 
-/// Write a GeoParquet v1.1 file with `"geo"` metadata populated from `geo`.
+/// Write GeoParquet with WKB-derived file bounds, types, and optional covering.
+/// Native modes additionally record each row group's bounds and ISO type codes.
+/// For non-planar curves and surfaces, the writer uses full geographic XY bounds:
+/// geodesic edges can extend beyond the extrema of their vertices.
 #[cfg(feature = "geoparquet")]
-#[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
 pub fn write_geoparquet(
     columns: &[Column],
     geo: &GeoParquetV11Spec,
-    options: WriterOptions,
+    mut options: WriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    write_parquet(
-        columns,
-        &options.with_key_value("geo", geo.to_json_string()),
+    use crate::wkb::{WkbSummary, wkb_summary};
+    let mut geo = geo.clone();
+    let find_column = |name: &str| columns.iter().position(|c| c.name == name);
+    let primary = find_column(&geo.primary_column).ok_or_else(|| {
+        ParquetError::invalid(format!(
+            "missing primary geometry column {:?}",
+            geo.primary_column
+        ))
+    })?;
+    let ColumnData::Binary(values) = &columns[primary].data else {
+        return Err(ParquetError::invalid(format!(
+            "primary geometry column {:?} must be binary",
+            geo.primary_column
+        )));
+    };
+    let mut covering = match geo.bbox_column.as_deref().and_then(find_column) {
+        Some(i) if !matches!(columns[i].data, ColumnData::Bbox(_)) => {
+            return Err(ParquetError::invalid(format!(
+                "covering column {:?} must be Bbox",
+                columns[i].name
+            )));
+        }
+        Some(_) => None,
+        None => geo.bbox_column.as_ref().map(|_| Vec::new()),
+    };
+    let native = geo.mode != GeoParquetWriteMode::V1_1;
+    let mut file = WkbSummary::default();
+    let mut groups = Vec::new();
+    let size = options.row_group_size.get();
+    for start in (0..values.len()).step_by(size) {
+        let end = start.saturating_add(size).min(values.len());
+        let mut group = WkbSummary::default();
+        for (offset, value) in values.view(start..end).into_iter().enumerate() {
+            let Some(wkb) = value else {
+                if covering.take().is_some() {
+                    geo.bbox_column = None;
+                }
+                continue;
+            };
+            let mut summary = wkb_summary(wkb).map_err(|e| {
+                ParquetError::invalid(format!(
+                    "invalid WKB in {:?}, row {}: {e}",
+                    geo.primary_column,
+                    start + offset
+                ))
+            })?;
+            if geo.edges != crate::geoparquet::Edges::Planar
+                && summary
+                    .geospatial_types
+                    .iter()
+                    .any(|code| !matches!(code % 1000, 1 | 4))
+                && let Some(b) = &mut summary.bounds
+            {
+                // Vertex extrema alone can miss a geodesic arc or a pole inside a polygon.
+                b.xmin = -180.;
+                b.xmax = 180.;
+                b.ymin = -90.;
+                b.ymax = 90.;
+            }
+            if let Some(rows) = &mut covering {
+                if let Some(b) = summary.bounds {
+                    rows.push([b.xmin, b.ymin, b.xmax, b.ymax]);
+                } else {
+                    covering = None;
+                    geo.bbox_column = None;
+                }
+            }
+            group.merge(&summary);
+        }
+        file.merge(&group);
+        if native {
+            groups.push(group);
+        }
+    }
+    if geo.bbox.is_none() {
+        geo.bbox = file.bounds.map(|b| [b.xmin, b.ymin, b.xmax, b.ymax]);
+    }
+    if geo.geometry_types.is_empty() {
+        geo.geometry_types = file
+            .geospatial_types
+            .iter()
+            .map(|&code| geometry_type_name(code))
+            .collect();
+    }
+    if geo.mode == GeoParquetWriteMode::Native2_0 {
+        options.key_value_metadata.remove("geo");
+    } else {
+        options
+            .key_value_metadata
+            .insert("geo".into(), geo.to_json_string());
+    }
+    let extra = geo
+        .bbox_column
+        .as_ref()
+        .zip(covering)
+        .map(|(name, rows)| Column::new(name, ColumnData::Bbox(rows)));
+    let columns: Vec<_> = columns.iter().chain(extra.iter()).collect();
+    let native = native.then(|| NativeColumn {
+        column: primary,
+        annotation: native_annotation(&geo),
+        groups,
+    });
+    write_columns(&columns, &options, native.as_ref())
+}
+
+#[cfg(feature = "geoparquet")]
+fn geometry_type_name(code: i32) -> String {
+    // wkb_summary only returns ISO simple features in the four known dimensional bands.
+    let names = [
+        "",
+        "Point",
+        "LineString",
+        "Polygon",
+        "MultiPoint",
+        "MultiLineString",
+        "MultiPolygon",
+        "GeometryCollection",
+    ];
+    format!(
+        "{}{}",
+        names[(code % 1000) as usize],
+        ["", " Z", " M", " ZM"][(code / 1000) as usize]
     )
+}
+
+#[cfg(feature = "geoparquet")]
+fn native_annotation(geo: &GeoParquetV11Spec) -> LogicalType {
+    use crate::{EdgeInterpolationAlgorithm as Algorithm, geoparquet::Edges};
+    let crs = geo.crs.declared().map(|c| {
+        c.raw()
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| c.raw().to_string())
+    });
+    let algorithm = match geo.edges {
+        Edges::Planar => return LogicalType::Geometry { crs },
+        Edges::Spherical => Algorithm::Spherical,
+        Edges::Vincenty => Algorithm::Vincenty,
+        Edges::Thomas => Algorithm::Thomas,
+        Edges::Andoyer => Algorithm::Andoyer,
+        Edges::Karney => Algorithm::Karney,
+        Edges::Unknown(v) => Algorithm::Unknown(v),
+    };
+    LogicalType::Geography {
+        crs,
+        algorithm: Some(algorithm),
+    }
+}
+
+struct NativeColumn {
+    column: usize,
+    annotation: LogicalType,
+    groups: Vec<crate::wkb::WkbSummary>,
 }
 
 struct LeafSpec {
@@ -282,6 +457,46 @@ struct LeafSpec {
     repetition: Repetition,
     logical_type: Option<LogicalType>,
     converted_type: Option<i32>,
+}
+
+impl LeafSpec {
+    fn is_native_geo(&self) -> bool {
+        matches!(
+            self.logical_type,
+            Some(LogicalType::Geometry { .. } | LogicalType::Geography { .. })
+        )
+    }
+}
+
+fn write_geospatial_statistics(w: &mut CompactWriter, summary: &crate::wkb::WkbSummary) {
+    let mut last = 0;
+    if let Some(b) = summary.bounds {
+        w.write_field_hdr(&mut last, 1, CompactType::Struct);
+        let mut bb = 0;
+        let axes = [
+            Some(b.xmin),
+            Some(b.xmax),
+            Some(b.ymin),
+            Some(b.ymax),
+            b.zmin,
+            b.zmax,
+            b.mmin,
+            b.mmax,
+        ];
+        for (i, axis) in axes.iter().enumerate() {
+            if let Some(v) = axis {
+                w.write_field_hdr(&mut bb, i as i16 + 1, CompactType::Double);
+                w.buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        w.write_stop();
+    }
+    w.write_field_hdr(&mut last, 2, CompactType::List);
+    w.write_list_header(CompactType::I32, summary.geospatial_types.len());
+    for &code in &summary.geospatial_types {
+        w.write_i32(code);
+    }
+    w.write_stop();
 }
 
 struct WrittenChunk {
@@ -304,6 +519,14 @@ struct WrittenRowGroup {
 ///
 /// Fails with [`ParquetError::InvalidInput`] for zero columns or columns of unequal length.
 pub fn write_parquet(columns: &[Column], options: &WriterOptions) -> Result<Vec<u8>, ParquetError> {
+    write_columns(&columns.iter().collect::<Vec<_>>(), options, None)
+}
+
+fn write_columns(
+    columns: &[&Column],
+    options: &WriterOptions,
+    native: Option<&NativeColumn>,
+) -> Result<Vec<u8>, ParquetError> {
     let Some(first) = columns.first() else {
         return Err(ParquetError::invalid(
             "cannot write Parquet file with zero columns".into(),
@@ -322,7 +545,7 @@ pub fn write_parquet(columns: &[Column], options: &WriterOptions) -> Result<Vec<
 
     // Flatten logical columns into Parquet leaf descriptors.
     let mut leaves: Vec<LeafSpec> = Vec::new();
-    for col in columns {
+    for (idx, col) in columns.iter().enumerate() {
         if matches!(&col.data, ColumnData::Bbox(_)) {
             for field in ["xmin", "ymin", "xmax", "ymax"] {
                 leaves.push(LeafSpec {
@@ -355,7 +578,10 @@ pub fn write_parquet(columns: &[Column], options: &WriterOptions) -> Result<Vec<
                 } else {
                     Repetition::Required
                 },
-                logical_type,
+                logical_type: native
+                    .filter(|n| n.column == idx)
+                    .map(|n| n.annotation.clone())
+                    .or(logical_type),
                 converted_type,
             });
         }
@@ -368,7 +594,7 @@ pub fn write_parquet(columns: &[Column], options: &WriterOptions) -> Result<Vec<
     if num_rows > 0 {
         let mut start = 0usize;
         while start < num_rows {
-            let end = (start + rg_size).min(num_rows);
+            let end = start.saturating_add(rg_size).min(num_rows);
             let rg_rows = end - start;
             let mut chunks = Vec::with_capacity(leaves.len());
             let mut rg_uncomp_bytes = 0i64;
@@ -385,6 +611,7 @@ pub fn write_parquet(columns: &[Column], options: &WriterOptions) -> Result<Vec<
                                 file: &mut file,
                                 leaf: leaf_idx,
                                 nullable: false,
+                                ordered: true,
                                 options,
                             };
                             let chunk = write_float_chunk(&mut sink, &view)?;
@@ -394,8 +621,14 @@ pub fn write_parquet(columns: &[Column], options: &WriterOptions) -> Result<Vec<
                         }
                     }
                     other => {
-                        let chunk =
-                            write_scalar_chunk(&mut file, leaf_idx, other, start..end, options)?;
+                        let chunk = write_scalar_chunk(
+                            &mut file,
+                            leaf_idx,
+                            other,
+                            start..end,
+                            options,
+                            !leaves[leaf_idx].is_native_geo(),
+                        )?;
                         rg_uncomp_bytes += chunk.total_uncompressed_size;
                         chunks.push(chunk);
                         leaf_idx += 1;
@@ -412,7 +645,14 @@ pub fn write_parquet(columns: &[Column], options: &WriterOptions) -> Result<Vec<
         }
     }
 
-    let footer = encode_file_metadata(columns, &leaves, &row_groups, num_rows as i64, options);
+    let footer = encode_file_metadata(
+        columns,
+        &leaves,
+        &row_groups,
+        num_rows as i64,
+        options,
+        native,
+    );
     file.extend_from_slice(&footer);
     file.extend_from_slice(&(footer.len() as u32).to_le_bytes());
     file.extend_from_slice(PARQUET_MAGIC);
@@ -542,6 +782,7 @@ struct ChunkSink<'a> {
     leaf: usize,
     nullable: bool,
     options: &'a WriterOptions,
+    ordered: bool,
 }
 
 impl ChunkSink<'_> {
@@ -555,7 +796,11 @@ impl ChunkSink<'_> {
     ) -> Result<WrittenChunk, ParquetError> {
         let mut raw = Vec::new();
         let mut null_count = 0i64;
-        let mut bounds = PageBounds::Empty;
+        let mut bounds = if self.ordered {
+            PageBounds::Empty
+        } else {
+            PageBounds::Suppressed
+        };
         encode_nullable_def_levels(values, self.nullable, &mut raw);
         for opt in values {
             match opt {
@@ -694,8 +939,10 @@ fn write_scalar_chunk(
     data: &ColumnData,
     range: std::ops::Range<usize>,
     options: &WriterOptions,
+    ordered: bool,
 ) -> Result<WrittenChunk, ParquetError> {
     let mut sink = ChunkSink {
+        ordered,
         file,
         leaf,
         nullable: data.is_optional(),
@@ -737,11 +984,12 @@ fn write_scalar_chunk(
 }
 
 fn encode_file_metadata(
-    columns: &[Column],
+    columns: &[&Column],
     leaves: &[LeafSpec],
     row_groups: &[WrittenRowGroup],
     num_rows: i64,
     options: &WriterOptions,
+    native: Option<&NativeColumn>,
 ) -> Vec<u8> {
     let mut fmd = CompactWriter::new();
     let mut fl = 0i16;
@@ -794,7 +1042,7 @@ fn encode_file_metadata(
     // Field 4: row_groups
     fmd.write_field_hdr(&mut fl, 4, CompactType::List);
     fmd.write_list_header(CompactType::Struct, row_groups.len());
-    for rg in row_groups {
+    for (index, rg) in row_groups.iter().enumerate() {
         let mut rl = 0i16;
         fmd.write_field_hdr(&mut rl, 1, CompactType::List);
         fmd.write_list_header(CompactType::Struct, rg.chunks.len());
@@ -833,6 +1081,12 @@ fn encode_file_metadata(
                 fmd.write_i64_field(&mut st, 9, nc);
             }
             fmd.write_stop(); // Statistics
+            if leaf.is_native_geo()
+                && let Some(n) = native
+            {
+                fmd.write_field_hdr(&mut cm, 17, CompactType::Struct);
+                write_geospatial_statistics(&mut fmd, &n.groups[index]);
+            }
             fmd.write_stop(); // ColumnMetaData
             fmd.write_stop(); // ColumnChunk
         }
@@ -856,13 +1110,15 @@ fn encode_file_metadata(
     // Field 6: created_by
     fmd.write_str_field(&mut fl, 6, "mini-parquet");
 
-    // Field 7: column_orders (TypeDefinedOrder for every leaf so readers trust v2 min/max stats)
+    // Field 7: native geometry leaves have undefined order.
     fmd.write_field_hdr(&mut fl, 7, CompactType::List);
     fmd.write_list_header(CompactType::Struct, leaves.len());
-    for _ in leaves {
-        let mut co = 0i16;
-        fmd.write_field_hdr(&mut co, 1, CompactType::Struct); // TYPE_ORDER
-        fmd.write_stop();
+    for leaf in leaves {
+        if !leaf.is_native_geo() {
+            let mut co = 0i16;
+            fmd.write_field_hdr(&mut co, 1, CompactType::Struct); // TYPE_ORDER
+            fmd.write_stop();
+        }
         fmd.write_stop();
     }
 
@@ -879,10 +1135,23 @@ fn write_leaf_schema_element(fmd: &mut CompactWriter, leaf: &LeafSpec) {
     if let Some(ct) = leaf.converted_type {
         fmd.write_i32_field(&mut sl, 6, ct);
     }
-    if let Some(LogicalType::String) = leaf.logical_type {
+    if let Some(annotation) = &leaf.logical_type {
+        let (id, crs, algorithm) = match annotation {
+            LogicalType::String => (1, None, None),
+            LogicalType::Geometry { crs } => (17, crs.as_deref(), None),
+            LogicalType::Geography { crs, algorithm } => (18, crs.as_deref(), *algorithm),
+            _ => unreachable!("unsupported writer logical type"),
+        };
         fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
         let mut lt = 0i16;
-        fmd.write_field_hdr(&mut lt, 1, CompactType::Struct); // STRING
+        fmd.write_field_hdr(&mut lt, id, CompactType::Struct);
+        let mut nested = 0;
+        if let Some(crs) = crs {
+            fmd.write_str_field(&mut nested, 1, crs);
+        }
+        if let Some(a) = algorithm {
+            fmd.write_i32_field(&mut nested, 2, a.into());
+        }
         fmd.write_stop();
         fmd.write_stop();
     }
