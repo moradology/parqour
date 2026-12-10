@@ -79,7 +79,11 @@ fn envelopes(file: &ParquetFile, bytes: &[u8], column: &str) -> Value {
     json!(groups)
 }
 
-fn probe(bytes: &[u8], column: Option<&str>, queries: &[[f64; 4]]) -> Result<Value, Box<dyn Error>> {
+fn probe(
+    bytes: &[u8],
+    column: Option<&str>,
+    queries: &[[f64; 4]],
+) -> Result<Value, Box<dyn Error>> {
     let file = ParquetFile::from_slice(bytes)?;
     let meta = file.metadata();
     let index = match column {
