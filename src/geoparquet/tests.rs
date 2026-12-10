@@ -14,6 +14,8 @@ fn parses_geoparquet_meta_crs_and_3d_bbox() {
             "geom": {
                 "encoding": "WKB",
                 "geometry_types": ["Polygon"],
+                "orientation": "counterclockwise",
+                "epoch": 2020.5,
                 "crs": {
                     "type": "ProjectedCRS",
                     "name": "WGS 84 / UTM zone 10N",
@@ -22,6 +24,8 @@ fn parses_geoparquet_meta_crs_and_3d_bbox() {
                 "bbox": [500000.0, 4190000.0, 0.0, 505000.0, 4200000.0, 100.0],
                 "covering": {
                     "bbox": {
+                        "zmin": ["bbox", "zmin"],
+                        "zmax": ["bbox", "zmax"],
                         "xmin": ["bbox", "xmin"],
                         "ymin": ["bbox", "ymin"],
                         "xmax": ["bbox", "xmax"],
@@ -56,7 +60,12 @@ fn parses_geoparquet_meta_crs_and_3d_bbox() {
     );
     assert_eq!(crs.authority(), Some("EPSG"));
     assert_eq!(crs.code(), Some(32610));
-    assert!(col.covering_bbox().is_some());
+    assert_eq!(col.orientation(), Some("counterclockwise"));
+    assert_eq!(col.epoch(), Some(2020.5));
+    assert_eq!(col.z_range(), Some([0., 100.]));
+    let covering = col.covering_bbox().unwrap();
+    assert_eq!(covering.zmin.as_ref().unwrap(), &["bbox", "zmin"]);
+    assert_eq!(covering.zmax.as_ref().unwrap(), &["bbox", "zmax"]);
 }
 
 #[test]
@@ -479,5 +488,219 @@ fn native_evidence_handles_wrap_invalid_bounds_and_covering_fallback() {
     assert_eq!(
         extract_rg_geospatial_evidence(&meta.row_groups[0], 0, &meta),
         SpatialBoundEvidence::Empty
+    );
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn only_selected_geometry_owns_its_covering() {
+    use crate::writer::*;
+    let points = |name, x| {
+        Column::new(
+            name,
+            ColumnData::Binary(Values::Required(vec![encode_wkb_point(x, 5.)])),
+        )
+    };
+    let bytes = write_geoparquet(
+        &[points("geometry", -20.), points("other", 80.)],
+        &GeoParquetV11Spec {
+            primary_column: "other".into(),
+            ..Default::default()
+        },
+        WriterOptions::default().with_compression(CompressionCodec::Uncompressed),
+    )
+    .unwrap();
+    let mut meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+    let mut geo: Value = serde_json::from_str(&meta.key_value_metadata["geo"]).unwrap();
+    geo["primary_column"] = "geometry".into();
+    geo["columns"]["geometry"] = serde_json::json!({"encoding":"WKB","crs":null});
+    let other = geo["columns"]
+        .as_object_mut()
+        .unwrap()
+        .remove("other")
+        .unwrap();
+    let query = [-21., 4., -19., 6.];
+    for flat in [false, true] {
+        if flat {
+            for leaf in &mut meta.leaves {
+                if leaf.path.len() == 2 {
+                    leaf.path.remove(0);
+                }
+            }
+        }
+        for covering in [
+            Value::Null,
+            serde_json::json!({"bbox":{
+                "xmin":["wrong","xmin"],"ymin":["wrong","ymin"],"xmax":["wrong","xmax"],"ymax":["wrong","ymax"]
+            }}),
+        ] {
+            geo["columns"]["geometry"]["covering"] = covering;
+            meta.key_value_metadata
+                .insert("geo".into(), geo.to_string());
+            let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+            assert_eq!(index.bbox_cols(), None);
+            assert!(!index.can_prune_row_group(0, query));
+            assert!(!index.can_prune_file(query));
+            let legacy = GeoParquetSpatialIndex::from_meta_with_heuristic_bbox(&meta).unwrap();
+            assert!(legacy.can_prune_row_group(0, query));
+            assert_eq!(legacy.bbox_cols(), find_bbox_cols_heuristic(&meta));
+        }
+        if !flat {
+            geo["columns"]["other"] = other.clone();
+            meta.key_value_metadata
+                .insert("geo".into(), geo.to_string());
+            let index = GeoParquetSpatialIndex::for_column(&meta, "other").unwrap();
+            assert!(index.crs_state().unwrap().is_wgs84());
+            assert!(index.can_prune_row_group(0, query));
+            assert!(index.can_prune_file(query));
+            assert!(!index.can_prune_row_group(0, [80., 5., 80., 5.]));
+            assert_eq!(find_bbox_cols_heuristic(&meta), None);
+            assert!(GeoParquetSpatialIndex::for_column(&meta, "absent").is_err());
+            let leaf = index.bbox_cols().unwrap().xmin;
+            meta.leaves[leaf].max_rep_level = 1;
+            assert!(
+                GeoParquetSpatialIndex::for_column(&meta, "other")
+                    .unwrap()
+                    .bbox_cols()
+                    .is_none()
+            );
+            meta.leaves[leaf].max_rep_level = 0;
+            geo["columns"].as_object_mut().unwrap().remove("other");
+        }
+    }
+}
+
+#[test]
+fn schema_validation_checks_primary_and_root_scalar_wkb() {
+    let mut builder = ParquetFixtureBuilder::new();
+    builder.set_schema(vec![
+        FixtureSchema::group("schema", Repetition::Required, 1),
+        FixtureSchema::leaf("geom", PhysicalType::ByteArray, Repetition::Optional),
+    ]);
+    let (bytes, _) = builder.finish();
+    let mut meta = parse_file_metadata(&bytes[4..bytes.len() - 8]).unwrap();
+    meta.key_value_metadata.insert(
+        "geo".into(),
+        r#"{"primary_column":"geom","columns":{"geom":{"encoding":"WKB"}}}"#.into(),
+    );
+    let mut geo = parse_geo_metadata(&meta).unwrap().unwrap();
+    validate_geo_schema(&meta, &geo).unwrap();
+    geo.primary_column = "other".into();
+    assert!(validate_geo_schema(&meta, &geo).is_err());
+    geo.primary_column = "geom".into();
+    meta.leaves[0].physical_type = PhysicalType::Double;
+    assert!(validate_geo_schema(&meta, &geo).is_err());
+    meta.leaves[0].physical_type = PhysicalType::ByteArray;
+    meta.leaves[0].max_rep_level = 1;
+    assert!(validate_geo_schema(&meta, &geo).is_err());
+    meta.leaves[0].max_rep_level = 0;
+    meta.leaves[0].path.insert(0, "nested".into());
+    assert!(validate_geo_schema(&meta, &geo).is_err());
+    geo.columns.clear();
+    validate_geo_schema(&meta, &geo).unwrap();
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn native_index_merges_and_queries_in_the_selected_crs() {
+    use crate::writer::*;
+    use std::num::NonZeroUsize;
+    let columns = [
+        Column::new(
+            "geometry",
+            ColumnData::Binary(Values::Required(vec![encode_wkb_point(175., 0.); 2])),
+        ),
+        Column::new(
+            "other",
+            ColumnData::Binary(Values::Required(vec![encode_wkb_point(0., 0.); 2])),
+        ),
+    ];
+    let bytes = write_geoparquet(
+        &columns,
+        &GeoParquetV11Spec {
+            mode: GeoParquetWriteMode::Native2_0,
+            ..Default::default()
+        },
+        WriterOptions::default().with_row_group_size(NonZeroUsize::new(1).unwrap()),
+    )
+    .unwrap();
+    let mut meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+    for (rg, coords) in meta
+        .row_groups
+        .iter_mut()
+        .zip([[170., -10., -170., 10.], [175., -5., -165., 15.]])
+    {
+        let bbox = rg.columns[0]
+            .meta_data
+            .as_mut()
+            .unwrap()
+            .geospatial_statistics
+            .as_mut()
+            .unwrap()
+            .bbox
+            .as_mut()
+            .unwrap();
+        [bbox.xmin, bbox.ymin, bbox.xmax, bbox.ymax] = coords;
+    }
+    let geo = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+    assert_eq!(
+        geo.file_bounds().known_outer_bound(),
+        Some([170., -10., -165., 15.])
+    );
+    for q in [
+        [180., 0., 180., 0.],
+        [-180., 0., -180., 0.],
+        [179., 1., -179., 2.],
+    ] {
+        assert!(!geo.can_prune_file(q));
+        assert!(!geo.can_prune_row_group(0, q));
+    }
+    let greenwich = [-1., 0., 1., 1.];
+    assert!(geo.can_prune_file(greenwich));
+    assert!(geo.can_prune_row_group(0, greenwich));
+    // Make the native column secondary. Its native statistics still belong to it alone.
+    meta.key_value_metadata.insert("geo".into(), serde_json::json!({
+        "primary_column": "other", "columns": {"other": {"encoding": "WKB", "bbox": [0.,0.,0.,0.]}}
+    }).to_string());
+    assert!(
+        !GeoParquetSpatialIndex::from_meta(&meta)
+            .unwrap()
+            .can_prune_file(greenwich)
+    );
+    let secondary = GeoParquetSpatialIndex::for_column(&meta, "geometry").unwrap();
+    assert_eq!(secondary.row_group_bounds(), geo.row_group_bounds());
+    assert_eq!(secondary.file_bounds(), geo.file_bounds());
+    for crs in [Value::Null, "EPSG:3857".into(), "EPSG:32610".into()] {
+        meta.key_value_metadata.insert(
+            "geo".into(),
+            serde_json::json!({"columns":{"geometry":{"crs":crs}}}).to_string(),
+        );
+        let planar = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+        assert!(!planar.can_prune_row_group(0, greenwich));
+        assert!(!planar.can_prune_file(greenwich));
+        let bbox = SpatialBoundEvidence::KnownOuterBound([500000., 1000., 510000., 2000.]);
+        assert!(planar.can_prune(bbox, greenwich));
+        assert!(!planar.can_prune(bbox, [520000., 2100., 490000., 3000.]));
+    }
+}
+
+#[test]
+fn geographic_bounds_share_poles_and_dateline_endpoints() {
+    for pole in [-90., 90.] {
+        let point = SpatialBoundEvidence::KnownOuterBound([0., pole, 0., pole]);
+        assert!(!point.can_prune_for_query([130., pole, 140., pole]));
+        assert!(point.can_prune_for_query([130., -1., 140., 1.]));
+    }
+    let east = SpatialBoundEvidence::KnownOuterBound([170., 0., 180., 1.]);
+    assert!(!east.can_prune_for_query([-180., 0., -170., 1.]));
+    let wide = SpatialBoundEvidence::KnownOuterBound([-170., 0., 170., 1.]);
+    let wrapped = SpatialBoundEvidence::KnownOuterBound([165., 0., -165., 1.]);
+    assert_eq!(
+        wide.merge_geographic(wrapped).known_outer_bound(),
+        Some([-180., 0., 180., 1.])
     );
 }
