@@ -497,4 +497,24 @@ fn polygon_writer_preserves_all_ordinate_bits_and_ring_counts() {
         }
     }
     assert_eq!(encode_wkb_polygon(&rings), wire);
+
+    // Slice-based and *_into encoders produce identical output without intermediate Vecs.
+    let ring_slice: &[[f64; 2]] = &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+    let mut buf = Vec::new();
+    encode_wkb_polygon_into(&[ring_slice], &mut buf);
+    assert_eq!(buf, encode_wkb_polygon(&[ring_slice]));
+    let mut mp_buf = Vec::new();
+    encode_wkb_multipolygon_into(&[&[ring_slice][..]], &mut mp_buf);
+    assert_eq!(mp_buf, encode_wkb_multipolygon(&[&[ring_slice][..]]));
+
+    let mut pt_buf = Vec::new();
+    encode_wkb_point_into(1.5, -2.5, &mut pt_buf);
+    assert_eq!(pt_buf, encode_wkb_point(1.5, -2.5));
+
+    let mut summary = WkbSummary::default();
+    let row = summary.observe_wkb(&buf).unwrap();
+    assert_eq!(row.iso_type_code, 3);
+    assert_eq!(summary.geospatial_types, vec![3]);
+    assert_eq!(WkbCoord::xy(1., 2.), WkbCoord { x: 1., y: 2., z: None, m: None });
+    assert_eq!(WkbCoord::xyz(1., 2., 3.), WkbCoord { x: 1., y: 2., z: Some(3.), m: None });
 }

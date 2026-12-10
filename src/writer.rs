@@ -283,7 +283,9 @@ impl GeoParquetV11Spec {
 }
 
 pub use crate::wkb::{
-    encode_wkb_bbox_polygon, encode_wkb_multipolygon, encode_wkb_point, encode_wkb_polygon,
+    encode_wkb_bbox_polygon, encode_wkb_bbox_polygon_into, encode_wkb_multipolygon,
+    encode_wkb_multipolygon_into, encode_wkb_point, encode_wkb_point_into, encode_wkb_polygon,
+    encode_wkb_polygon_into,
 };
 
 /// Write GeoParquet with WKB-derived file bounds, types, and optional covering.
@@ -296,7 +298,7 @@ pub fn write_geoparquet(
     geo: &GeoParquetV11Spec,
     mut options: WriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    use crate::wkb::{WkbSummary, wkb_summary};
+    use crate::wkb::{WkbSummary, wkb_row_summary};
     let mut geo = geo.clone();
     let find_column = |name: &str| columns.iter().position(|c| c.name == name);
     let primary = find_column(&geo.primary_column).ok_or_else(|| {
@@ -335,7 +337,7 @@ pub fn write_geoparquet(
                 }
                 continue;
             };
-            let mut summary = wkb_summary(wkb).map_err(|e| {
+            let mut summary = wkb_row_summary(wkb).map_err(|e| {
                 ParquetError::invalid(format!(
                     "invalid WKB in {:?}, row {}: {e}",
                     geo.primary_column,
@@ -343,10 +345,7 @@ pub fn write_geoparquet(
                 ))
             })?;
             if geo.edges != crate::geoparquet::Edges::Planar
-                && summary
-                    .geospatial_types
-                    .iter()
-                    .any(|code| !matches!(code % 1000, 1 | 4))
+                && !matches!(summary.iso_type_code % 1000, 1 | 4)
                 && let Some(b) = &mut summary.bounds
             {
                 // Vertex extrema alone can miss a geodesic arc or a pole inside a polygon.
@@ -363,7 +362,7 @@ pub fn write_geoparquet(
                     geo.bbox_column = None;
                 }
             }
-            group.merge(&summary);
+            group.include_row(summary);
         }
         file.merge(&group);
         if native {

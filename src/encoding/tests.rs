@@ -1319,3 +1319,137 @@ fn decode_size_limits_are_inclusive() {
         LimitExceeded
     );
 }
+
+#[test]
+fn typed_values_append_handles_byte_array_and_uncompressed_page_borrows() {
+    let mut a = TypedValues::ByteArray(ByteArrayBuffer::from_slices([b"hi".as_slice()]).unwrap());
+    let b = TypedValues::ByteArray(ByteArrayBuffer::from_slices([b"there".as_slice()]).unwrap());
+    let mut bytes = 0usize;
+    a.append(b, &mut bytes, 1024).unwrap();
+    let TypedValues::ByteArray(buf) = a else {
+        unreachable!();
+    };
+    let collected: Vec<&[u8]> = (&buf).into_iter().collect();
+    assert_eq!(collected, vec![b"hi".as_slice(), b"there".as_slice()]);
+    let mut iter = buf.iter();
+    assert!(iter.next().is_some());
+    assert!(iter.next().is_some());
+    assert!(iter.next().is_none());
+    assert!(iter.next().is_none()); // FusedIterator
+
+    let src = [1u8, 2, 3, 4];
+    let out = decompress_page(CompressionCodec::Uncompressed, &src, 4).unwrap();
+    assert!(matches!(out, Cow::Borrowed(_)));
+    assert_eq!(&*out, &src);
+}
+
+#[test]
+fn borrowing_flat_iterators_narrow_extractors_and_error_context() {
+    let str_col = DecodedColumn::new(
+        TypedValues::ByteArray(
+            ByteArrayBuffer::from_slices([b"alpha".as_slice(), b"gamma".as_slice()]).unwrap(),
+        ),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 1],
+        },
+    )
+    .unwrap();
+    let borrowed: Vec<Option<&str>> = str_col
+        .iter_flat_str()
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(borrowed, vec![Some("alpha"), None, Some("gamma")]);
+    assert!(
+        str_col
+            .iter_flat_i64()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("got BYTE_ARRAY")
+    );
+
+    // Invalid UTF-8 reports failing row index.
+    let bad_utf8 = DecodedColumn::new(
+        TypedValues::ByteArray(
+            ByteArrayBuffer::from_slices([b"ok".as_slice(), &[0xff, 0xfe][..]]).unwrap(),
+        ),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 1],
+        },
+    )
+    .unwrap();
+    let err = bad_utf8
+        .iter_flat_str()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_err();
+    assert!(err.to_string().contains("row 2"), "{err}");
+
+    let i32_col = DecodedColumn::new(
+        TypedValues::Int32(vec![-1, 42]),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 1],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        i32_col.iter_flat_i64().unwrap().collect::<Vec<_>>(),
+        vec![Some(-1), None, Some(42)]
+    );
+    assert_eq!(
+        i32_col.clone().into_flat_i32().unwrap(),
+        vec![Some(-1), None, Some(42)]
+    );
+    assert_eq!(
+        i32_col.clone().into_flat_u32().unwrap(),
+        vec![Some(u32::MAX), None, Some(42)]
+    );
+    assert_eq!(
+        i32_col.into_flat_u64().unwrap(),
+        vec![Some(u64::from(u32::MAX)), None, Some(42)]
+    );
+
+    let i64_col = DecodedColumn::new(TypedValues::Int64(vec![-1, 7]), Levels::Required).unwrap();
+    assert_eq!(
+        i64_col.iter_flat_i64().unwrap().collect::<Vec<_>>(),
+        vec![Some(-1), Some(7)]
+    );
+    assert_eq!(
+        i64_col.into_flat_u64().unwrap(),
+        vec![Some(u64::MAX), Some(7)]
+    );
+
+    let f32_col = DecodedColumn::new(
+        TypedValues::Float(vec![1.5, -2.5]),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![0, 1, 1],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        f32_col.iter_flat_f64().unwrap().collect::<Vec<_>>(),
+        vec![None, Some(1.5), Some(-2.5)]
+    );
+    assert_eq!(
+        f32_col.into_flat_f32().unwrap(),
+        vec![None, Some(1.5), Some(-2.5)]
+    );
+
+    let bool_col = DecodedColumn::new(
+        TypedValues::Boolean(vec![true, false]),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 1],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bool_col.iter_flat_bool().unwrap().collect::<Vec<_>>(),
+        vec![Some(true), None, Some(false)]
+    );
+}

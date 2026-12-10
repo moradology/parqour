@@ -11,7 +11,6 @@ fn disabled(feature: &'static str) -> ParquetError {
 #[cfg(any(feature = "gzip", feature = "zstd", feature = "brotli"))]
 fn read_exact_len(
     reader: &mut dyn std::io::Read,
-    init_cap: usize,
     expected_len: usize,
     max_bytes: usize,
     name: &str,
@@ -21,7 +20,7 @@ fn read_exact_len(
             "{name} page length {expected_len} exceeds cap {max_bytes}"
         )));
     }
-    let out = read_capped(reader, init_cap, expected_len, name)?;
+    let out = read_capped(reader, expected_len, expected_len, name)?;
     if out.len() != expected_len {
         return Err(ParquetError::codec(format!(
             "{name} decompress error: produced {} bytes, page header declares {expected_len}",
@@ -32,6 +31,10 @@ fn read_exact_len(
 }
 
 /// Read `reader` to the end, erroring if more than `max_bytes` are produced.
+///
+/// Fills an 8 KiB stack buffer before pre-allocating `init_cap.min(max_bytes)`, so
+/// high-ratio pages allocate once without repeated growth while hostile truncated streams
+/// never trigger a large up-front allocation.
 #[cfg(any(feature = "gzip", feature = "zstd", feature = "brotli"))]
 fn read_capped(
     reader: &mut dyn std::io::Read,
@@ -39,8 +42,24 @@ fn read_capped(
     max_bytes: usize,
     name: &str,
 ) -> Result<Vec<u8>, ParquetError> {
-    let mut out = Vec::with_capacity(init_cap.min(max_bytes));
     let mut buf = [0u8; 8192];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = reader
+            .read(&mut buf[filled..])
+            .map_err(|e| ParquetError::codec(format!("{name} decompress error: {e}")))?;
+        if n == 0 {
+            return Ok(buf[..filled].to_vec());
+        }
+        filled += n;
+        if filled > max_bytes {
+            return Err(ParquetError::codec(format!(
+                "{name} decompress error: output exceeds {max_bytes} bytes"
+            )));
+        }
+    }
+    let mut out = Vec::with_capacity(init_cap.min(max_bytes).max(filled));
+    out.extend_from_slice(&buf[..filled]);
     loop {
         let n = reader
             .read(&mut buf)
@@ -102,7 +121,6 @@ pub(crate) fn gzip_decompress(
     }
     read_exact_len(
         &mut flate2::read::MultiGzDecoder::new(src),
-        src.len(),
         expected_len,
         max_bytes,
         "gzip",
@@ -137,7 +155,7 @@ pub(crate) fn zstd_decompress(
     }
     let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
         .map_err(|e| ParquetError::codec(format!("zstd decompress error: {e}")))?;
-    read_exact_len(&mut dec, src.len(), expected_len, max_bytes, "zstd")
+    read_exact_len(&mut dec, expected_len, max_bytes, "zstd")
 }
 
 #[cfg(not(feature = "zstd"))]
@@ -157,7 +175,6 @@ pub(crate) fn brotli_decompress(
 ) -> Result<Vec<u8>, ParquetError> {
     read_exact_len(
         &mut brotli::Decompressor::new(src, 4096),
-        src.len(),
         expected_len,
         max_bytes,
         "brotli",
