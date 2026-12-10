@@ -38,7 +38,16 @@ def leaf_fields(field, path):
         yield path
 
 
-def expected_stream(field, array, path, physical):
+def decimal_storage(scalar, arrow_type, physical, type_length):
+    """Unscaled decimal as stored in Parquet: INT32/INT64 value or big-endian FLBA/BYTE_ARRAY."""
+    unscaled = int(scalar.as_py().scaleb(arrow_type.scale))
+    if physical in ("INT32", "INT64"):
+        return unscaled
+    width = type_length or (unscaled.bit_length() // 8 + 1)
+    return {"bytes_hex": unscaled.to_bytes(width, "big", signed=True).hex()}
+
+
+def expected_stream(field, array, path, physical, type_length=None):
     """Walk one Arrow leaf, stopping at the first absent ancestor in each slot."""
     defs, reps, values = [], [], []
 
@@ -69,6 +78,10 @@ def expected_stream(field, array, path, physical):
                 day, nanos = divmod(scalar.value, 86_400_000_000_000)
                 raw = nanos.to_bytes(8, "little") + (day + 2440588).to_bytes(4, "little")
                 values.append({"int96_hex": raw.hex()})
+            elif pa.types.is_decimal(field.type):
+                values.append(decimal_storage(scalar, field.type, physical, type_length))
+            elif pa.types.is_temporal(field.type):
+                values.append(scalar.value)  # storage integer, not datetime
             else:
                 v = scalar.as_py()
                 values.append({"bytes_hex": v.hex()} if isinstance(v, bytes) else v)
@@ -125,7 +138,8 @@ def compare_file(path, doc=None, leaf_index=None):
             check(leaf["max_def_level"], col.max_definition_level, where)
             check(leaf["max_rep_level"], col.max_repetition_level, where)
             array = table.column(p[0]).combine_chunks()
-            expected = expected_stream(schema.field(p[0]), array, p, col.physical_type)
+            expected = expected_stream(schema.field(p[0]), array, p, col.physical_type,
+                                       col.length if col.physical_type == "FIXED_LEN_BYTE_ARRAY" else None)
             for key, stream in expected.items():
                 actual = leaf[key]
                 check(len(actual), len(stream), f"{where} {key} length")
