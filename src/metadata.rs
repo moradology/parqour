@@ -969,6 +969,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
     }
 
     let leaves = build_leaves(&schema)?;
+    validate_chunks_match_leaves(&row_groups, &leaves)?;
     Ok(FileMetaData {
         version,
         schema,
@@ -978,6 +979,30 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
         key_value_metadata: kv,
         column_orders,
     })
+}
+
+/// Reject inline column metadata whose path or physical type disagrees with the schema leaf at
+/// the same ordinal, so a reordered chunk list cannot surface one column's values as another's.
+fn validate_chunks_match_leaves(
+    row_groups: &[RowGroupMetaData],
+    leaves: &[LeafColumn],
+) -> Result<(), ParquetError> {
+    for (rg_idx, rg) in row_groups.iter().enumerate() {
+        for (chunk, leaf) in rg.columns.iter().zip(leaves) {
+            let Some(cm) = &chunk.meta_data else { continue };
+            if cm.path_in_schema != leaf.path || cm.physical_type != leaf.physical_type {
+                return Err(ParquetError::footer(format!(
+                    "row group {rg_idx} column chunk {} ('{}', {:?}) does not match schema leaf '{}' ({:?})",
+                    leaf.leaf_index,
+                    cm.path_in_schema.join("."),
+                    cm.physical_type,
+                    leaf.path.join("."),
+                    leaf.physical_type
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn read_column_order(r: &mut CompactReader<'_>) -> Result<ColumnOrder, ParquetError> {

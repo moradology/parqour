@@ -228,3 +228,45 @@ fn parquet_file_error_cases() {
         Err(ParquetError::UnknownColumn { path }) if path == vec!["missing", "leaf"]
     ));
 }
+
+/// Swap the first (schema) occurrence of two equal-length names, leaving the row-group chunks'
+/// `path_in_schema` untouched: the chunk list is now reversed relative to the schema leaves.
+#[cfg(feature = "writer")]
+#[test]
+fn open_rejects_chunks_whose_path_disagrees_with_the_schema_leaf() {
+    use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+
+    let cols = [
+        Column::new(
+            "colaaaa",
+            ColumnData::Int32(Values::Required(vec![1, 2, 3])),
+        ),
+        Column::new(
+            "colbbbb",
+            ColumnData::Int32(Values::Required(vec![10, 20, 30])),
+        ),
+    ];
+    let mut bytes = write_parquet(&cols, &WriterOptions::default()).unwrap();
+    assert!(ParquetFile::from_slice(&bytes).is_ok());
+
+    let find = |bytes: &[u8], needle: &[u8]| {
+        bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap()
+    };
+    let footer_start = bytes.len() - 8 - {
+        let n = bytes.len();
+        u32::from_le_bytes(bytes[n - 8..n - 4].try_into().unwrap()) as usize
+    };
+    let a = footer_start + find(&bytes[footer_start..], b"colaaaa");
+    let b = footer_start + find(&bytes[footer_start..], b"colbbbb");
+    bytes[a..a + 7].copy_from_slice(b"colbbbb");
+    bytes[b..b + 7].copy_from_slice(b"colaaaa");
+
+    let err = ParquetFile::from_slice(&bytes).unwrap_err();
+    assert!(
+        err.to_string().contains("does not match schema leaf"),
+        "{err}"
+    );
+}
