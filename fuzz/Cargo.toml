@@ -20,6 +20,8 @@ lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "s
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 snap = "1"
 brotli = { version = "8", default-features = false, features = ["std"] }
+bytes = "1"
+parquet = { version = "55", default-features = false, features = ["snap", "flate2", "zstd", "brotli", "lz4"] }
 
 # Keep the fuzz crate out of any parent workspace.
 [workspace]
@@ -61,6 +63,20 @@ bench = false
 [[bin]]
 name = "encodings_and_v2"
 path = "fuzz_targets/encodings_and_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "geoparquet_prune"
+path = "fuzz_targets/geoparquet_prune.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parquet_rs_diff"
+path = "fuzz_targets/parquet_rs_diff.rs"
 test = false
 doc = false
 bench = false

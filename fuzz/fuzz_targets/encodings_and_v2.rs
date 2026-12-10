@@ -76,6 +76,7 @@ enum EncMode {
     RleDictThenPlain,
     DeltaBinaryPacked,
     DeltaLengthByteArray,
+    DeltaByteArray,
     ByteStreamSplit,
     RleBool,
 }
@@ -344,6 +345,7 @@ fuzz_target!(|input: Input| {
             EncMode::DeltaBinaryPacked
         }
         (EncMode::DeltaLengthByteArray, PhysicalType::ByteArray) => EncMode::DeltaLengthByteArray,
+        (EncMode::DeltaByteArray, PhysicalType::ByteArray) => EncMode::DeltaByteArray,
         (
             EncMode::ByteStreamSplit,
             PhysicalType::Int32
@@ -585,6 +587,30 @@ fuzz_target!(|input: Input| {
                         out.extend_from_slice(s);
                     }
                     (Encoding::DeltaLengthByteArray, out)
+                }
+                EncMode::DeltaByteArray => {
+                    let Expected::ByteArray(ref v) = expected else {
+                        unreachable!()
+                    };
+                    let mut prefixes = Vec::with_capacity(v.len());
+                    let mut suffix_lens = Vec::with_capacity(v.len());
+                    let mut suffixes = Vec::new();
+                    let mut prev: &[u8] = &[];
+                    for s in v {
+                        let p = prev
+                            .iter()
+                            .zip(s.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        prefixes.push(p as i64);
+                        suffix_lens.push((s.len() - p) as i64);
+                        suffixes.extend_from_slice(&s[p..]);
+                        prev = s;
+                    }
+                    let mut out = encode_delta_binary_packed(&prefixes);
+                    out.extend_from_slice(&encode_delta_binary_packed(&suffix_lens));
+                    out.extend_from_slice(&suffixes);
+                    (Encoding::DeltaByteArray, out)
                 }
                 EncMode::ByteStreamSplit => {
                     let elem = match pt {
