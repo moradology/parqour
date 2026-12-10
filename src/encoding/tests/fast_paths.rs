@@ -540,17 +540,21 @@ mod zstd_frames {
     }
 
     #[test]
-    fn only_the_first_frame_is_decoded() {
-        // Single-frame semantics, as with the streaming reader on `main`: the page is the first
-        // frame, and bytes after it (another frame or garbage) are never decoded.
+    fn concatenated_frames_decode_and_trailing_junk_is_rejected() {
         let (a, b) = (sample(5000, 3), sample(700, 9));
         let mut dec = ZstdDecoder::default();
         let two = [frame(&a), frame(&b)].concat();
-        assert_eq!(decode(&mut dec, &two, a.len()).unwrap(), a);
-        let err = decode(&mut dec, &two, a.len() + b.len()).unwrap_err();
-        assert!(err.to_string().contains("produced 5000 bytes"), "{err}");
+        assert_eq!(
+            decode(&mut dec, &two, a.len() + b.len()).unwrap(),
+            [a.as_slice(), b.as_slice()].concat()
+        );
+        let err = decode(&mut dec, &two, a.len()).unwrap_err();
+        assert!(err.to_string().contains("output exceeds"), "{err}");
         let trailing = [frame(&a), b"junk".to_vec()].concat();
-        assert_eq!(decode(&mut dec, &trailing, a.len()).unwrap(), a);
+        assert!(decode(&mut dec, &trailing, a.len()).is_err());
+        let mut skippable = vec![0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 1, 2, 3, 4];
+        skippable.extend(frame(&a));
+        assert_eq!(decode(&mut dec, &skippable, a.len()).unwrap(), a);
     }
 
     #[test]
@@ -560,15 +564,13 @@ mod zstd_frames {
         let mut corrupt = z.clone();
         let mid = corrupt.len() / 2;
         corrupt[mid..mid + 16].fill(0xff);
-        let mut skippable = vec![0x50, 0x2a, 0x4d, 0x18, 4, 0, 0, 0, 1, 2, 3, 4];
-        skippable.extend(&z);
         let mut dec = ZstdDecoder::default();
         for bad in [
+            &[][..],                   // empty input
             &z[..3],                   // shorter than the magic number
             &z[..z.len() / 2],         // truncated mid-frame
             &z[..z.len() - 1],         // truncated last block
             &corrupt[..],              // corrupt block contents
-            &skippable[..],            // a skippable frame is not a page
             &[0u8, 1, 2, 3, 4, 5][..], // bad magic
         ] {
             assert!(
