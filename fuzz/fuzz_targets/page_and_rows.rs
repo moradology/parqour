@@ -13,26 +13,23 @@
 //! - aggregate schema-path storage stays within `MAX_SCHEMA_PATH_BYTES` or parsing fails.
 #![no_main]
 
-use std::future::ready;
-use std::sync::Arc;
-
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::compact::{CompactType, CompactWriter};
-use mini_parquet::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
-use mini_parquet::work::WorkingMemoryBudget;
-use mini_parquet::writer::wrap_data_page_v1;
+use mini_parquet::limits::MAX_SCHEMA_PATH_BYTES;
 use mini_parquet::{
-    CompressionCodec, DecodedColumn, Encoding, MAX_SCHEMA_PATH_BYTES, ParquetError, ParquetFile,
-    PhysicalType, Repetition, TypedValues, fetch_row_group_leaves, parse_file_metadata,
+    BoundedPool, CompressionCodec, DecodeOptions, DecodedColumn, Encoding, ParquetFile,
+    PhysicalType, Repetition, TypedValues, Unbounded,
 };
-use mini_parquet_fuzz::{CountingAlloc, assert_decoded_invariants, block_on, measure_peak_growth};
+use mini_parquet_fuzz::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+use mini_parquet_fuzz::pages::{wrap_data_page_v1, wrap_footer};
+use mini_parquet_fuzz::thrift::{CompactType, CompactWriter};
+use mini_parquet_fuzz::{CountingAlloc, assert_decoded_invariants, measure_peak_growth};
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
 
-/// Fixed heap allowance for bookkeeping that is not charged to the working-memory budget
-/// (fetched chunk copies of these small inputs, result maps, error strings).
+/// Fixed heap allowance for bookkeeping that is not charged to the memory pool
+/// (chunk slices of these small inputs, result vectors, error strings).
 const BUDGET_SLACK: usize = 1 << 20;
 
 #[derive(Arbitrary, Debug, Clone, Copy)]
@@ -191,7 +188,7 @@ fn encode_plain(v: &Val, out: &mut Vec<u8>) {
 }
 
 fn decoded_values(dc: &DecodedColumn) -> Vec<Val> {
-    match &dc.values {
+    match dc.values() {
         TypedValues::Int32(v) => v.iter().map(|&x| Val::I32(x)).collect(),
         TypedValues::Int64(v) => v.iter().map(|&x| Val::I64(x)).collect(),
         TypedValues::Double(v) => v.iter().map(|x| Val::F64(x.to_bits())).collect(),
@@ -206,8 +203,16 @@ fn decoded_values(dc: &DecodedColumn) -> Vec<Val> {
 struct Expected {
     rep: Vec<u16>,
     def: Vec<u16>,
+    max_def: u16,
     values: Vec<Val>,
     grouped: Option<Vec<Vec<Option<String>>>>,
+}
+
+impl Expected {
+    /// Definition levels as decoded: required columns carry none.
+    fn def_if_nullable(&self) -> &[u16] {
+        if self.max_def == 0 { &[] } else { &self.def }
+    }
 }
 
 /// Root -> shared required group (name length varies) -> leaves; each `List` leaf is the
@@ -277,8 +282,8 @@ fn check_schema_amplification(name_len: usize, leaves: usize) {
     if leaves == 0 {
         return;
     }
-    let footer = amplification_footer(name_len, leaves);
-    let (parsed, peak) = measure_peak_growth(|| parse_file_metadata(&footer));
+    let footer = wrap_footer(&amplification_footer(name_len, leaves));
+    let (parsed, peak) = measure_peak_growth(|| ParquetFile::from_slice(&footer));
     // Peak growth must be bounded even when the footer is rejected: a regression that
     // materializes all leaf paths before checking the cap would otherwise go unnoticed.
     let linear = 512 * footer.len() + BUDGET_SLACK;
@@ -286,12 +291,13 @@ fn check_schema_amplification(name_len: usize, leaves: usize) {
         peak <= MAX_SCHEMA_PATH_BYTES + linear,
         "footer parse grew heap by {peak} bytes"
     );
-    let Ok(meta) = parsed else { return };
-    assert_eq!(meta.leaves.len(), leaves);
+    let Ok(file) = parsed else { return };
+    let meta = file.metadata();
+    assert_eq!(meta.leaves().len(), leaves);
     let path_bytes: usize = meta
-        .leaves
+        .leaves()
         .iter()
-        .flat_map(|l| &l.path)
+        .flat_map(|l| l.path())
         .map(|c| c.len() + size_of::<String>())
         .sum();
     assert!(
@@ -332,6 +338,7 @@ fuzz_target!(|input: Input| {
         let mut exp = Expected {
             rep: Vec::new(),
             def: Vec::new(),
+            max_def,
             values: Vec::new(),
             grouped: matches!((leaf.shape, leaf.ty), (Shape::List, Ty::Utf8)).then(Vec::new),
         };
@@ -408,7 +415,7 @@ fuzz_target!(|input: Input| {
     }
     let consistent = !corrupted && declared_rows == n_rows as i64 && input.num_values_delta == 0;
 
-    // --- Unbudgeted projection path ------------------------------------------------------
+    // --- Unbounded plan -> admit -> decode path ----------------------------------------
     let opened = ParquetFile::from_slice(&file);
     if consistent {
         assert!(
@@ -417,114 +424,133 @@ fuzz_target!(|input: Input| {
         );
     }
     let Ok(pf) = opened else { return };
-    let path_strs: Vec<Vec<&str>> = paths
+    let meta = pf.metadata();
+    // A corrupted byte may rename a schema element, so lookups only must succeed when
+    // the file is consistent.
+    let leaf_indices: Result<Vec<usize>, _> = paths
         .iter()
-        .map(|p| p.iter().map(String::as_str).collect())
+        .map(|p| {
+            let path: Vec<&str> = p.iter().map(String::as_str).collect();
+            pf.leaf_index(&path)
+        })
         .collect();
-    let path_refs: Vec<&[&str]> = path_strs.iter().map(Vec::as_slice).collect();
-    let proj = pf.project_row_group(0, &path_refs);
     if consistent {
-        assert!(proj.is_ok(), "well-formed projection failed: {proj:?}");
+        assert!(
+            leaf_indices.is_ok(),
+            "generated leaf missing: {leaf_indices:?}"
+        );
     }
-    if let Ok(proj) = &proj {
-        for (i, col) in proj.columns().iter().enumerate() {
-            let chunk = col
-                .range()
-                .slice(&file)
-                .expect("projected range within file");
-            let decoded = col.decode(chunk);
-            if consistent {
-                assert!(
-                    decoded.is_ok(),
-                    "well-formed column {i} failed: {decoded:?}"
-                );
-            }
-            let Ok(dc) = decoded else { continue };
-            assert_decoded_invariants(col.leaf(), &dc, proj.num_rows());
-            if consistent {
-                let exp = &expected[i];
-                assert_eq!(dc.def_levels, exp.def, "def levels, column {i}");
-                assert_eq!(dc.rep_levels, exp.rep, "rep levels, column {i}");
-                assert_eq!(decoded_values(&dc), exp.values, "values, column {i}");
-            }
-            if col.is_repeated() && matches!(dc.values, TypedValues::ByteArray(_)) {
-                // Decoded rows equal the declared count (checked above); any other untrusted
-                // row count must be rejected, never padded or pre-allocated.
-                let rows = usize::try_from(proj.num_rows()).expect("validated row count");
-                assert!(
-                    dc.clone()
-                        .into_row_grouped_strings_at(usize::MAX, 2)
-                        .is_err()
-                );
-                assert!(dc.clone().into_row_grouped_strings_at(rows + 1, 2).is_err());
-                if rows > 0 {
-                    assert!(dc.clone().into_row_grouped_strings_at(rows - 1, 2).is_err());
-                }
-                let grouped = dc.into_row_grouped_strings_at(rows, 2);
-                if let Ok(g) = &grouped {
-                    assert_eq!(g.len(), rows, "grouped row count");
-                }
-                if consistent && let Some(exp_g) = &expected[i].grouped {
+    let leaf_indices = leaf_indices.unwrap_or_default();
+    let plan = pf.plan(0, &leaf_indices);
+    if consistent {
+        assert!(plan.is_ok(), "well-formed plan failed: {plan:?}");
+    }
+    let unbounded = plan.and_then(|plan| plan.admit(&Unbounded));
+    if let Ok(admitted) = unbounded {
+        let num_rows = admitted_rows(&pf);
+        let chunks: Vec<&[u8]> = admitted
+            .ranges()
+            .map(|r| r.slice(&file).expect("planned range within file"))
+            .collect();
+        let decoded = admitted.decode(&chunks, &DecodeOptions::default());
+        if consistent {
+            assert!(decoded.is_ok(), "well-formed decode failed: {decoded:?}");
+        }
+        if let Ok(mut rg) = decoded {
+            assert_eq!(rg.num_rows(), num_rows);
+            for (i, &leaf_index) in leaf_indices.iter().enumerate() {
+                let leaf = &meta.leaves()[leaf_index];
+                let dc = rg.take(leaf_index).expect("decoded planned leaf");
+                assert_decoded_invariants(leaf, &dc, num_rows);
+                if consistent {
+                    let exp = &expected[i];
                     assert_eq!(
-                        grouped.as_ref().ok(),
-                        Some(exp_g),
-                        "grouped rows, column {i}"
+                        dc.levels().def_levels().unwrap_or_default(),
+                        exp.def_if_nullable(),
+                        "def levels, column {i}"
                     );
+                    assert_eq!(
+                        dc.levels().rep_levels().unwrap_or_default(),
+                        exp.rep,
+                        "rep levels, column {i}"
+                    );
+                    assert_eq!(decoded_values(&dc), exp.values, "values, column {i}");
+                }
+                if leaf.is_repeated() && matches!(dc.values(), TypedValues::ByteArray(_)) {
+                    // Decoded rows equal the declared count (checked above); any other
+                    // untrusted row count must be rejected, never padded or pre-allocated.
+                    let rows = usize::try_from(num_rows).expect("validated row count");
+                    assert!(
+                        dc.clone()
+                            .into_row_grouped_strings_at(usize::MAX, 2)
+                            .is_err()
+                    );
+                    assert!(dc.clone().into_row_grouped_strings_at(rows + 1, 2).is_err());
+                    if rows > 0 {
+                        assert!(dc.clone().into_row_grouped_strings_at(rows - 1, 2).is_err());
+                    }
+                    let grouped = dc.into_row_grouped_strings_at(rows, 2);
+                    if let Ok(g) = &grouped {
+                        assert_eq!(g.len(), rows, "grouped row count");
+                    }
+                    if consistent && let Some(exp_g) = &expected[i].grouped {
+                        assert_eq!(
+                            grouped.as_ref().ok(),
+                            Some(exp_g),
+                            "grouped rows, column {i}"
+                        );
+                    }
                 }
             }
         }
     }
 
-    // --- Budgeted fetch + decode path ----------------------------------------------------
+    // --- Bounded-pool decode path ----------------------------------------------------------
     let limit = u64::from(input.budget_kib) * 1024;
-    let budget = Arc::new(WorkingMemoryBudget::new(limit));
-    let meta = pf.metadata();
-    let leaf_indices: Vec<usize> = (0..meta.leaves.len()).collect();
-    let file_ref = file.as_slice();
+    let pool = BoundedPool::new(limit);
+    let all_leaves: Vec<usize> = (0..meta.leaves().len()).collect();
     let (result, peak) = measure_peak_growth(|| {
-        block_on(fetch_row_group_leaves(
-            meta,
-            0,
-            pf.file_len(),
-            &leaf_indices,
-            Some(&budget),
-            |ranges| {
-                let bufs = ranges
-                    .iter()
-                    .map(|&(o, l)| file_ref[o as usize..(o + l) as usize].to_vec())
-                    .collect::<Vec<_>>();
-                ready(Ok::<_, ParquetError>(bufs))
-            },
-            |_, e| e,
-        ))
+        let admitted = pf.plan(0, &all_leaves)?.admit(&pool)?;
+        admitted.decode_file_bytes(&file, &DecodeOptions::default())
     });
-    assert!(budget.peak_bytes() <= limit);
+    assert!(pool.peak_bytes() <= limit);
     assert!(
         peak <= limit as usize + 4 * file.len() + BUDGET_SLACK,
-        "budgeted decode grew heap by {peak} bytes with a {limit}-byte budget"
+        "bounded decode grew heap by {peak} bytes with a {limit}-byte pool"
     );
     match result {
-        Ok((cols, lease)) => {
-            assert!(lease.bytes() <= limit);
+        Ok(rg) => {
+            assert!(rg.reserved_bytes() <= limit);
+            assert_eq!(pool.live_bytes(), rg.reserved_bytes());
+            let num_rows = rg.num_rows();
+            let (cols, reservation) = rg.into_parts();
             for (li, dc) in &cols {
-                let leaf = &meta.leaves[*li];
-                assert_decoded_invariants(leaf, dc, meta.row_groups[0].num_rows);
+                assert_decoded_invariants(&meta.leaves()[*li], dc, num_rows);
                 if consistent {
-                    assert_eq!(dc.def_levels, expected[*li].def);
+                    assert_eq!(
+                        dc.levels().def_levels().unwrap_or_default(),
+                        expected[*li].def_if_nullable()
+                    );
                     assert_eq!(decoded_values(dc), expected[*li].values);
                 }
             }
             drop(cols);
-            drop(lease);
+            drop(reservation);
         }
         Err(e) => {
             if consistent {
-                assert!(
-                    matches!(e.kind(), mini_parquet::ErrorKind::LimitExceeded),
-                    "well-formed budgeted decode failed for a non-budget reason: {e}"
+                assert_eq!(
+                    e.kind(),
+                    mini_parquet::ErrorKind::LimitExceeded,
+                    "well-formed bounded decode failed for a non-memory reason: {e}"
                 );
             }
         }
     }
-    assert_eq!(budget.live_bytes(), 0, "lease leaked");
+    assert_eq!(pool.live_bytes(), 0, "reservation leaked");
 });
+
+/// Row count of row group 0, as validated by the footer parser.
+fn admitted_rows(pf: &ParquetFile) -> u64 {
+    pf.metadata().row_groups()[0].num_rows()
+}

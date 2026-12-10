@@ -8,6 +8,14 @@ use std::task::{Context, Poll, Waker};
 
 use mini_parquet::{DecodedColumn, LeafColumn};
 
+// Hand-built Parquet fixtures shared with the crate's own tests.
+#[path = "../../tests/common/fixture.rs"]
+pub mod fixture;
+#[path = "../../tests/common/pages.rs"]
+pub mod pages;
+#[path = "../../tests/common/thrift.rs"]
+pub mod thrift;
+
 /// Poll a future that must complete without yielding (all mock fetches are `ready`).
 pub fn block_on<F: Future>(fut: F) -> F::Output {
     let mut cx = Context::from_waker(Waker::noop());
@@ -64,38 +72,41 @@ pub fn measure_peak_growth<T>(f: impl FnOnce() -> T) -> (T, usize) {
 
 /// Check structural invariants every successfully decoded column must satisfy against the
 /// row group's declared `num_rows`.
-pub fn assert_decoded_invariants(leaf: &LeafColumn, dc: &DecodedColumn, num_rows: i64) {
-    assert_eq!(dc.max_def_level, leaf.max_def_level);
-    assert_eq!(dc.max_rep_level, leaf.max_rep_level);
-    assert!(dc.def_levels.iter().all(|&d| d <= dc.max_def_level));
-    let non_null = dc
-        .def_levels
-        .iter()
-        .filter(|&&d| d == dc.max_def_level)
-        .count();
-    assert_eq!(non_null, values_len(dc), "non-null slots != decoded values");
-    if leaf.max_rep_level == 0 {
-        assert_eq!(dc.def_levels.len() as i64, num_rows, "scalar cardinality");
+pub fn assert_decoded_invariants(leaf: &LeafColumn, dc: &DecodedColumn, num_rows: u64) {
+    let levels = dc.levels();
+    let max_def = levels.max_def_level();
+    let max_rep = levels.max_rep_level();
+    assert_eq!(max_def, leaf.max_def_level());
+    assert_eq!(max_rep, leaf.max_rep_level());
+    let non_null = match levels.def_levels() {
+        Some(def) => {
+            assert_eq!(def.len(), dc.num_slots());
+            assert!(def.iter().all(|&d| d <= max_def));
+            def.iter().filter(|&&d| d == max_def).count()
+        }
+        None => {
+            assert_eq!(max_def, 0, "only required columns omit definition levels");
+            dc.num_slots()
+        }
+    };
+    assert_eq!(
+        non_null,
+        dc.values().len(),
+        "non-null slots != decoded values"
+    );
+    if !leaf.is_repeated() {
+        assert!(levels.rep_levels().is_none());
+        assert_eq!(dc.num_slots() as u64, num_rows, "scalar cardinality");
     } else {
-        assert_eq!(dc.rep_levels.len(), dc.def_levels.len(), "rep/def length");
-        assert!(dc.rep_levels.iter().all(|&r| r <= dc.max_rep_level));
-        if let Some(&first) = dc.rep_levels.first() {
+        let rep = levels
+            .rep_levels()
+            .expect("repeated column has repetition levels");
+        assert_eq!(rep.len(), dc.num_slots(), "rep/def length");
+        assert!(rep.iter().all(|&r| r <= max_rep));
+        if let Some(&first) = rep.first() {
             assert_eq!(first, 0, "first entry must start a row");
         }
-        let rows = dc.rep_levels.iter().filter(|&&r| r == 0).count();
-        assert_eq!(rows as i64, num_rows, "repeated row cardinality");
-    }
-}
-
-/// Number of decoded non-null values.
-pub fn values_len(dc: &DecodedColumn) -> usize {
-    use mini_parquet::TypedValues as T;
-    match &dc.values {
-        T::Boolean(v) => v.len(),
-        T::Int32(v) => v.len(),
-        T::Int64(v) => v.len(),
-        T::Float(v) => v.len(),
-        T::Double(v) => v.len(),
-        T::ByteArray(v) => v.len(),
+        let rows = rep.iter().filter(|&&r| r == 0).count();
+        assert_eq!(rows as u64, num_rows, "repeated row cardinality");
     }
 }

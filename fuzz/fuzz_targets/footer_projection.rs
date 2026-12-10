@@ -4,6 +4,8 @@
 //! - Every range requested from the fetch callback or produced by projection lies within the
 //!   file length.
 //! - A short or oversized fetch response must be rejected.
+//! - The sans-IO `open` / `finish` path agrees with the callback path.
+//! - Planned, admitted and decoded row groups satisfy the structural invariants.
 #![no_main]
 
 use std::future::ready;
@@ -11,8 +13,7 @@ use std::future::ready;
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use mini_parquet::{
-    ByteRange, FileMetaData, PARQUET_MAGIC, ParquetError, ParquetFile, parse_footer_with_fetch,
-    plan_row_group_leaves,
+    BoundedPool, ByteRange, DecodeOptions, ErrorKind, FileMetaData, Open, ParquetFile, ReadError,
 };
 use mini_parquet_fuzz::{assert_decoded_invariants, block_on};
 
@@ -50,9 +51,12 @@ impl<'a> Arbitrary<'a> for Input {
 
 fn respond(bytes: &[u8], range: ByteRange, mode: ResponseMode) -> Vec<u8> {
     let file_len = bytes.len() as u64;
-    assert!(range.start <= range.end, "inverted fetch range {range:?}");
     assert!(
-        range.end <= file_len,
+        range.start() <= range.end(),
+        "inverted fetch range {range:?}"
+    );
+    assert!(
+        range.end() <= file_len,
         "fetch range {range:?} past EOF {file_len}"
     );
     let exact = range.slice(bytes).expect("checked range").to_vec();
@@ -73,43 +77,53 @@ fn respond(bytes: &[u8], range: ByteRange, mode: ResponseMode) -> Vec<u8> {
 }
 
 fn same_metadata(a: &FileMetaData, b: &FileMetaData) -> bool {
-    a.version == b.version
-        && a.num_rows == b.num_rows
-        && a.key_value_metadata == b.key_value_metadata
-        && format!("{:?}", a.schema) == format!("{:?}", b.schema)
-        && format!("{:?}", a.leaves) == format!("{:?}", b.leaves)
-        && format!("{:?}", a.row_groups) == format!("{:?}", b.row_groups)
-        && format!("{:?}", a.column_orders) == format!("{:?}", b.column_orders)
+    a.version() == b.version()
+        && a.num_rows() == b.num_rows()
+        && a.key_value_metadata() == b.key_value_metadata()
+        && format!("{:?}", a.schema()) == format!("{:?}", b.schema())
+        && format!("{:?}", a.leaves()) == format!("{:?}", b.leaves())
+        && format!("{:?}", a.row_groups()) == format!("{:?}", b.row_groups())
+        && format!("{:?}", a.column_orders()) == format!("{:?}", b.column_orders())
 }
 
-fn check_projection(file: &ParquetFile, bytes: &[u8]) {
+fn check_row_groups(file: &ParquetFile, bytes: &[u8], pool_limit: u64) {
     let meta = file.metadata();
     let file_len = file.file_len();
-    let paths: Vec<Vec<&str>> = meta
-        .leaves
-        .iter()
-        .take(16)
-        .map(|l| l.path.iter().map(String::as_str).collect())
-        .collect();
-    let path_refs: Vec<&[&str]> = paths.iter().map(Vec::as_slice).collect();
-    let all_leaves: Vec<usize> = (0..meta.leaves.len().min(16)).collect();
+    let leaves: Vec<usize> = (0..meta.leaves().len().min(16)).collect();
+    let pool = BoundedPool::new(pool_limit);
     for rg in 0..file.num_row_groups().min(4) {
-        if let Ok(planned) = plan_row_group_leaves(meta, rg, file_len, &all_leaves) {
-            for p in &planned {
-                assert!(p.end() <= file_len && p.offset <= p.end(), "planned {p:?}");
-            }
-        }
-        let Ok(proj) = file.project_row_group(rg, &path_refs) else {
+        let Ok(plan) = file.plan(rg, &leaves) else {
             continue;
         };
-        for col in proj.columns() {
-            let r = col.range();
-            assert!(r.start <= r.end && r.end <= file_len, "projected {r:?}");
-            let chunk = r.slice(bytes).expect("projected range within file");
-            if let Ok(dc) = col.decode(chunk) {
-                assert_decoded_invariants(col.leaf(), &dc, proj.num_rows());
+        for r in plan.ranges() {
+            assert!(r.start() <= r.end() && r.end() <= file_len, "planned {r:?}");
+        }
+        let estimate = plan.memory_estimate();
+        let num_rows = plan.num_rows();
+        let admitted = match plan.admit(&pool) {
+            Ok(admitted) => admitted,
+            Err(e) => {
+                assert_eq!(e.kind(), ErrorKind::LimitExceeded, "{e}");
+                assert!(estimate > pool_limit);
+                continue;
+            }
+        };
+        assert_eq!(admitted.reserved_bytes(), estimate);
+        let chunks: Vec<&[u8]> = admitted
+            .ranges()
+            .map(|r| r.slice(bytes).expect("planned range within file"))
+            .collect();
+        let leaf_ids: Vec<usize> = admitted.leaves().collect();
+        if let Ok(decoded) = admitted.decode(&chunks, &DecodeOptions::default()) {
+            assert!(pool.live_bytes() <= pool_limit);
+            assert_eq!(decoded.num_rows(), num_rows);
+            for leaf in leaf_ids {
+                let dc = decoded.column(leaf).expect("decoded planned leaf");
+                assert_decoded_invariants(&meta.leaves()[leaf], dc, num_rows);
             }
         }
+        assert_eq!(pool.live_bytes(), 0, "reservation leaked");
+        assert!(pool.peak_bytes() <= pool_limit);
     }
 }
 
@@ -124,19 +138,18 @@ fuzz_target!(|input: Input| {
     let mut requested: Vec<ByteRange> = Vec::new();
     let mut response_exact = true;
     let mut response_len_ok = true;
-    let range_open = block_on(ParquetFile::open_with_fetch(
-        tail,
-        file_len,
-        |range| {
-            requested.push(range);
-            let resp = respond(bytes, range, input.mode);
-            response_exact = resp.as_slice() == range.slice(bytes).expect("checked range");
-            response_len_ok = resp.len() as u64 == range.len();
-            ready(Ok::<_, ParquetError>(resp))
-        },
-        |e| e,
-    ));
+    let range_open = block_on(ParquetFile::open_with(tail, file_len, |range| {
+        requested.push(range);
+        let resp = respond(bytes, range, input.mode);
+        response_exact = resp.as_slice() == range.slice(bytes).expect("checked range");
+        response_len_ok = resp.len() as u64 == range.len();
+        ready(Ok::<_, ()>(resp))
+    }));
     assert!(requested.len() <= 1, "at most one footer fetch");
+    assert!(
+        !matches!(range_open, Err(ReadError::Fetch(()))),
+        "the mock fetch never fails"
+    );
     if !response_len_ok {
         assert!(
             range_open.is_err(),
@@ -144,14 +157,14 @@ fuzz_target!(|input: Input| {
         );
     }
 
-    // A tail too short to hold the length + magic trailer is a caller error.
+    // A tail too short to hold the length + magic trailer is rejected without fetching.
     if tail.len() < 8 {
         assert!(range_open.is_err() && requested.is_empty());
     }
     // Exact-range-open must agree with slice-open whenever the tail holds the trailer,
     // slice-open's extra leading-magic precondition holds, and the mock served exact bytes.
     let comparable =
-        response_exact && tail.len() >= 8 && bytes.len() >= 12 && bytes[..4] == PARQUET_MAGIC[..];
+        response_exact && tail.len() >= 8 && bytes.len() >= 12 && bytes[..4] == *b"PAR1";
     if comparable {
         match (&slice_open, &range_open) {
             (Ok(a), Ok(b)) => {
@@ -170,25 +183,23 @@ fuzz_target!(|input: Input| {
         }
     }
 
-    // Library-level fetch path enforces the same response-length rule.
-    let lib_meta = block_on(parse_footer_with_fetch(
-        tail,
-        file_len,
-        |offset, length| {
-            let range = ByteRange::from_offset_len(offset, length).expect("valid footer range");
-            ready(Ok::<_, ParquetError>(respond(bytes, range, input.mode)))
-        },
-        |e| e,
-    ));
-    if let (Ok(a), Ok(b)) = (&lib_meta, &range_open) {
-        assert!(same_metadata(a, b.metadata()));
-    }
-    if lib_meta.is_ok() != range_open.is_ok() {
-        // Only `from_metadata`'s 12-byte floor can separate the two paths.
-        assert!(file_len < 12);
+    // The sans-IO state machine is the same path without the callback.
+    let manual = ParquetFile::open(tail, file_len).and_then(|open| match open {
+        Open::Ready(file) => {
+            assert!(requested.is_empty());
+            Ok(file)
+        }
+        Open::NeedFooter(req) => {
+            assert_eq!(requested.first(), Some(&req.range()));
+            req.finish(&respond(bytes, req.range(), input.mode))
+        }
+    });
+    assert_eq!(manual.is_ok(), range_open.is_ok());
+    if let (Ok(a), Ok(b)) = (&manual, &range_open) {
+        assert!(same_metadata(a.metadata(), b.metadata()));
     }
 
     if let Ok(file) = &slice_open {
-        check_projection(file, bytes);
+        check_row_groups(file, bytes, u64::from(input.suffix_len >> 8));
     }
 });
