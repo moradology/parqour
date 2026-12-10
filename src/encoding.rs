@@ -944,7 +944,12 @@ fn decode_page_values(
             )
         }
         Encoding::DeltaByteArray => {
-            let vals = decode_delta_byte_array(src, non_null, admission)?;
+            let vals = decode_delta_byte_array(
+                src,
+                non_null,
+                max_column_bytes.saturating_sub(*decoded_bytes),
+                admission,
+            )?;
             out.append(
                 TypedValues::ByteArray(vals),
                 decoded_bytes,
@@ -1544,6 +1549,7 @@ fn decode_delta_length_byte_array(src: &[u8], count: usize) -> Result<Vec<Vec<u8
 fn decode_delta_byte_array(
     src: &[u8],
     count: usize,
+    remaining_column_bytes: usize,
     admission: &mut Admission<'_>,
 ) -> Result<Vec<Vec<u8>>, ParquetError> {
     let (prefixes, used_p) = decode_delta_binary_packed(src, count)?;
@@ -1558,6 +1564,10 @@ fn decode_delta_byte_array(
                 })?;
                 Ok::<_, ParquetError>(sum.saturating_add(prefix).saturating_add(suffix.len()))
             })?;
+        // Enforce the caller's column budget before growing the reservation or building output.
+        if bytes > remaining_column_bytes {
+            return Err(MemoryError::too_large(bytes as u64, remaining_column_bytes as u64).into());
+        }
         admission.charge_expansion(bytes, src.len())?;
     }
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(suffixes.len());

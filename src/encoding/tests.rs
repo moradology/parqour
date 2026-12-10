@@ -417,7 +417,7 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(b"ab");
 
-    let err = decode_delta_byte_array(&buf, 2, &mut admission(&mut unbounded())).unwrap_err();
+    let err = decode_delta_byte_array(&buf, 2, usize::MAX, &mut admission(&mut unbounded())).unwrap_err();
     assert!(matches!(err, ParquetError::Corrupt { .. }));
     assert!(err.to_string().contains("prefix overflow"));
 }
@@ -729,4 +729,32 @@ fn decoded_column_new_validates_levels_against_values() {
         let err = DecodedColumn::new(vals(), bad.clone()).unwrap_err();
         assert_eq!(err.kind(), crate::ErrorKind::InvalidInput, "{bad:?}");
     }
+}
+
+#[test]
+fn delta_byte_array_enforces_column_budget_before_growing_reservation() {
+    // Two values: "a" then prefix 1 + suffix "bcd" -> 5 expanded bytes against a 4-byte budget.
+    let mut buf = Vec::new();
+    encode_uleb128(128, &mut buf);
+    encode_uleb128(4, &mut buf);
+    encode_uleb128(2, &mut buf);
+    encode_zigzag_i64(0, &mut buf);
+    encode_zigzag_i64(1, &mut buf);
+    buf.extend_from_slice(&[0, 0, 0, 0]);
+    encode_uleb128(128, &mut buf);
+    encode_uleb128(4, &mut buf);
+    encode_uleb128(2, &mut buf);
+    encode_zigzag_i64(1, &mut buf);
+    encode_zigzag_i64(2, &mut buf);
+    buf.extend_from_slice(&[0, 0, 0, 0]);
+    buf.extend_from_slice(b"abcd");
+
+    let pool = BoundedPool::new(1 << 20);
+    let mut reservation = Reservation::reserve(&pool, 10).unwrap();
+    let err = decode_delta_byte_array(&buf, 2, 4, &mut admission(&mut reservation)).unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
+    assert_eq!(reservation.bytes(), 10, "reservation must not have grown");
+
+    let ok = decode_delta_byte_array(&buf, 2, 5, &mut admission(&mut reservation)).unwrap();
+    assert_eq!(ok, vec![b"a".to_vec(), b"abcd".to_vec()]);
 }
