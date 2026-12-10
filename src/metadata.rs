@@ -116,8 +116,15 @@ wire_enum! {
         Gzip = 2,
         /// Brotli; needs the `brotli` feature.
         Brotli = 4,
+        /// Legacy Hadoop-framed LZ4 (wire ID 5; read-only); needs the `lz4` feature.
+        ///
+        /// Distinct from [`CompressionCodec::Lz4Raw`]. Some old `parquet-cpp` files store bare LZ4
+        /// blocks under this ID; those are accepted as a fallback when Hadoop framing does not parse.
+        Lz4 = 5,
         /// Zstandard; needs the `zstd` feature.
         Zstd = 6,
+        /// LZ4 raw block format (wire ID 7); needs the `lz4` feature.
+        Lz4Raw = 7,
     }
 }
 
@@ -129,10 +136,10 @@ impl CompressionCodec {
             Self::Snappy => "snappy",
             Self::Gzip => "gzip",
             Self::Brotli => "brotli",
+            Self::Lz4 => "lz4",
             Self::Zstd => "zstd",
+            Self::Lz4Raw => "lz4_raw",
             Self::Unknown(3) => "lzo",
-            Self::Unknown(5) => "lz4",
-            Self::Unknown(7) => "lz4_raw",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -149,8 +156,10 @@ impl std::str::FromStr for CompressionCodec {
             "gzip" => Ok(Self::Gzip),
             "brotli" => Ok(Self::Brotli),
             "zstd" => Ok(Self::Zstd),
+            "lz4" => Ok(Self::Lz4),
+            "lz4_raw" => Ok(Self::Lz4Raw),
             _ => Err(Unsupported::Codec(format!(
-                "'{s}' (expected one of: uncompressed, snappy, gzip, brotli, zstd)"
+                "'{s}' (expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4, lz4_raw)"
             ))
             .into()),
         }
@@ -921,6 +930,12 @@ impl FileMetaData {
             .rev()
             .filter(|(k, _)| k == key)
             .find_map(|(_, v)| v.as_deref())
+            .or_else(|| {
+                std::str::from_utf8(key)
+                    .ok()
+                    .and_then(|k| self.key_value_metadata.get(k))
+                    .map(String::as_bytes)
+            })
     }
 
     /// Per-leaf statistics sort orders as written; empty when the writer omitted them.

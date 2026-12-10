@@ -47,7 +47,7 @@ All on by default; disable them with `default-features = false`.
 
 | Feature | Enables |
 | :--- | :--- |
-| `snappy`, `gzip`, `zstd`, `brotli` | That page codec. Without it, such pages fail with `Unsupported::FeatureDisabled`. |
+| `snappy`, `gzip`, `zstd`, `brotli`, `lz4` | That page codec (`lz4` covers `LZ4_RAW`, writable, and read-only legacy Hadoop-framed `LZ4`; pure-Rust `lz4_flex`). Without it, such pages fail with `Unsupported::FeatureDisabled`. |
 | `geoparquet` | The `geoparquet` module (GeoParquet 1.1 JSON, Parquet 2.11 native geometry/geography, CRS states, and row-group bbox pruning); pulls in `serde_json`. |
 | `writer` | The minimal `writer` module. |
 
@@ -60,7 +60,7 @@ All on by default; disable them with `default-features = false`.
 | Page types | Data page v1, v2, dictionary page | Index pages, bloom filters, page indexes |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY` / `RLE_DICTIONARY`, `RLE`, `DELTA_*` | `BYTE_STREAM_SPLIT`, other unlisted encodings |
 | Physical types | `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` | `INT96` |
-| Compression | `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI` (each behind its default feature) | `LZO`, `LZ4`, `LZ4_RAW` |
+| Compression | `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI`, `LZ4_RAW`, legacy `LZ4` (read-only) (each behind its default feature) | `LZO` |
 | Nesting | Optional/required leaves, `STRUCT`, `MAP`, repeated leaves | Full Dremel record assembly into row objects |
 | Encryption | — | Parquet modular encryption |
 

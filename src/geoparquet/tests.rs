@@ -537,6 +537,7 @@ fn only_selected_geometry_owns_its_covering() {
             }}),
         ] {
             geo["columns"]["geometry"]["covering"] = covering;
+            meta.key_value_metadata_raw.clear();
             meta.key_value_metadata
                 .insert("geo".into(), geo.to_string());
             let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
@@ -549,6 +550,7 @@ fn only_selected_geometry_owns_its_covering() {
         }
         if !flat {
             geo["columns"]["other"] = other.clone();
+            meta.key_value_metadata_raw.clear();
             meta.key_value_metadata
                 .insert("geo".into(), geo.to_string());
             let index = GeoParquetSpatialIndex::for_column(&meta, "other").unwrap();
