@@ -24,6 +24,7 @@ fn decode_with_cap(
         &DecodeOptions::new().with_max_column_bytes(cap),
         &mut unbounded(),
         None,
+        &mut PageDecompressor::default(),
     )
 }
 
@@ -239,12 +240,14 @@ fn v1_bit_packed_levels_and_short_delta_count() {
 
     let bytes = [0x05, 0x39, 0x77]; // 0..8 in three-bit, MSB-first order
     let mut cur = bytes.as_slice();
-    let (levels, _) = LevelBytes::take_v1(&mut cur, Encoding::BitPacked, 7, 8)
+    let mut levels = Vec::new();
+    let at_max = LevelBytes::take_v1(&mut cur, Encoding::BitPacked, 7, 8)
         .unwrap()
         .unwrap()
-        .decode(7, 8, None)
+        .decode_into(7, 8, None, &mut levels)
         .unwrap();
     assert_eq!(levels, [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(at_max, 1);
     assert!(cur.is_empty());
 
     let spec = SinglePageSpec {
@@ -341,8 +344,8 @@ fn rejects_required_page_with_huge_num_values_and_rle_bit_width_zero() {
         assert!(start.elapsed() < Duration::from_millis(50));
     }
 
-    // Direct decode_rle_hybrid with bit_width == 0 above MAX_PAGE_VALUES must fail.
-    let err = decode_rle_hybrid(&[], 0, 1 << 27).unwrap_err();
+    // A bit_width == 0 RLE stream above MAX_PAGE_VALUES must fail.
+    let err = RleRuns::new(&[], 0, 1 << 27).unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
 }
 
@@ -484,20 +487,32 @@ fn rejects_plain_byte_array_and_fixed_len_oversized_counts() {
 
 #[test]
 fn cumulative_dict_byte_array_cap_and_uncompressed_len_check_1688() {
-    let dict = TypedValues::ByteArray(ByteArrayBuffer::from_slices([b"abcdefgh"]).unwrap());
-    let mut out = TypedValues::ByteArray(ByteArrayBuffer::new());
+    let dict = ByteArrayBuffer::from_slices([b"abcdefgh"]).unwrap();
+    let mut out = ByteArrayBuffer::new();
+    let mut reservation = unbounded();
+    let mut admission = admission(&mut reservation);
     let mut decoded_bytes = 0usize;
     let entry_cost = 8 + 4;
     let cap = entry_cost + 4;
+    let index_zero = RleRuns::new(&[2, 0], 1, 1).unwrap(); // one repeat of index 0
+    let mut page = |out: &mut ByteArrayBuffer, decoded_bytes: &mut usize| {
+        extend_dict_bytes(
+            out,
+            &dict,
+            index_zero,
+            &mut admission,
+            decoded_bytes,
+            cap,
+            2,
+        )
+    };
     // First page fits within cap.
-    out.extend_from_dict(&dict, &[0], &mut decoded_bytes, cap)
-        .expect("first page fits cap");
+    page(&mut out, &mut decoded_bytes).expect("first page fits cap");
     assert_eq!(decoded_bytes, entry_cost);
     // Second page individually fits cap, but cumulative 2 * entry_cost > cap must fail.
-    let err = out
-        .extend_from_dict(&dict, &[0], &mut decoded_bytes, cap)
-        .unwrap_err();
+    let err = page(&mut out, &mut decoded_bytes).unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
+    assert_eq!(out.len(), 1, "a rejected page copies nothing");
 
     // Uncompressed page whose actual length != declared uncompressed_len must fail.
     let err = decompress_page(CompressionCodec::Uncompressed, &[1, 2, 3, 4], 2).unwrap_err();
@@ -1046,6 +1061,7 @@ fn lz4_pages_report_feature_disabled_only_when_decompressed() {
 }
 
 mod conformance;
+mod fast_paths;
 
 mod page_integrity {
     use super::*;

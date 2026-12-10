@@ -358,6 +358,7 @@ impl AdmittedRowGroup<'_> {
             )));
         }
         let mut columns = Vec::with_capacity(chunks.len());
+        let mut pages = encoding::PageDecompressor::default();
         for (planned, raw) in plan.chunks.iter().zip(chunks) {
             let raw = raw.as_ref();
             if raw.len() as u64 != planned.range.len() {
@@ -376,6 +377,7 @@ impl AdmittedRowGroup<'_> {
                 opts,
                 &mut self.reservation,
                 plan.file.meta.created_by(),
+                &mut pages,
             )?;
             encoding::validate_row_cardinality(leaf, &dc, plan.rg.num_rows)?;
             columns.push((planned.leaf, Some(dc)));

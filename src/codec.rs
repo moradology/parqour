@@ -8,7 +8,7 @@ fn disabled(feature: &'static str) -> ParquetError {
 }
 
 /// Read `reader` to EOF, requiring exactly `expected_len` bytes (and never more than `max_bytes`).
-#[cfg(any(feature = "gzip", feature = "zstd", feature = "brotli"))]
+#[cfg(any(feature = "gzip", feature = "brotli"))]
 fn read_exact_len(
     reader: &mut dyn std::io::Read,
     init_cap: usize,
@@ -32,7 +32,7 @@ fn read_exact_len(
 }
 
 /// Read `reader` to the end, erroring if more than `max_bytes` are produced.
-#[cfg(any(feature = "gzip", feature = "zstd", feature = "brotli"))]
+#[cfg(any(feature = "gzip", feature = "brotli"))]
 fn read_capped(
     reader: &mut dyn std::io::Read,
     init_cap: usize,
@@ -57,35 +57,62 @@ fn read_capped(
     }
 }
 
+/// Fill `dst` from `reader`, requiring exactly `dst.len()` bytes before EOF.
+#[cfg(feature = "zstd")]
+fn read_exact_into(
+    reader: &mut dyn std::io::Read,
+    dst: &mut [u8],
+    name: &str,
+) -> Result<(), ParquetError> {
+    let read = |reader: &mut dyn std::io::Read, buf: &mut [u8]| {
+        reader
+            .read(buf)
+            .map_err(|e| ParquetError::codec(format!("{name} decompress error: {e}")))
+    };
+    let mut filled = 0;
+    while filled < dst.len() {
+        match read(reader, &mut dst[filled..])? {
+            0 => {
+                return Err(ParquetError::codec(format!(
+                    "{name} decompress error: produced {filled} bytes, page header declares {}",
+                    dst.len()
+                )));
+            }
+            n => filled += n,
+        }
+    }
+    if read(reader, &mut [0])? != 0 {
+        return Err(ParquetError::codec(format!(
+            "{name} decompress error: output exceeds {} bytes",
+            dst.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Decompress a raw Snappy block into exactly `dst.len()` bytes.
 #[cfg(feature = "snappy")]
-pub(crate) fn snappy_decompress(
-    src: &[u8],
-    expected_len: usize,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ParquetError> {
+pub(crate) fn snappy_decompress_into(src: &[u8], dst: &mut [u8]) -> Result<(), ParquetError> {
     let decoded_len = snap::raw::decompress_len(src)
         .map_err(|e| ParquetError::codec(format!("snappy header error: {e}")))?;
-    if decoded_len != expected_len {
+    if decoded_len != dst.len() {
         return Err(ParquetError::codec(
             "Snappy payload length disagrees with page header".into(),
         ));
     }
-    if decoded_len > max_bytes {
-        return Err(ParquetError::LimitExceeded(format!(
-            "snappy page length {decoded_len} exceeds cap"
+    let n = snap::raw::Decoder::new()
+        .decompress(src, dst)
+        .map_err(|e| ParquetError::codec(format!("snappy decompress error: {e}")))?;
+    if n != decoded_len {
+        return Err(ParquetError::codec(format!(
+            "snappy decompress error: produced {n} bytes, expected {decoded_len}"
         )));
     }
-    snap::raw::Decoder::new()
-        .decompress_vec(src)
-        .map_err(|e| ParquetError::codec(format!("snappy decompress error: {e}")))
+    Ok(())
 }
 
 #[cfg(not(feature = "snappy"))]
-pub(crate) fn snappy_decompress(
-    _src: &[u8],
-    _expected_len: usize,
-    _max_bytes: usize,
-) -> Result<Vec<u8>, ParquetError> {
+pub(crate) fn snappy_decompress_into(_src: &[u8], _dst: &mut [u8]) -> Result<(), ParquetError> {
     Err(disabled("snappy"))
 }
 
@@ -118,12 +145,20 @@ pub(crate) fn gzip_decompress(
     Err(disabled("gzip"))
 }
 
+/// Zstandard frame decoder kept across pages so its window and tables are allocated once.
+#[derive(Default)]
+pub(crate) struct ZstdDecoder {
+    #[cfg(feature = "zstd")]
+    frame: ruzstd::decoding::FrameDecoder,
+}
+
+/// Decompress one Zstandard frame into exactly `dst.len()` bytes.
 #[cfg(feature = "zstd")]
-pub(crate) fn zstd_decompress(
+pub(crate) fn zstd_decompress_into(
+    decoder: &mut ZstdDecoder,
     src: &[u8],
-    expected_len: usize,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ParquetError> {
+    dst: &mut [u8],
+) -> Result<(), ParquetError> {
     if src.len() < 4 {
         return Err(ParquetError::codec(
             "zstd decompress error: truncated zstd frame".into(),
@@ -135,17 +170,17 @@ pub(crate) fn zstd_decompress(
             "zstd decompress error: corrupt zstd frame header".into(),
         ));
     }
-    let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
+    let mut frame = ruzstd::decoding::StreamingDecoder::new_with_decoder(src, &mut decoder.frame)
         .map_err(|e| ParquetError::codec(format!("zstd decompress error: {e}")))?;
-    read_exact_len(&mut dec, src.len(), expected_len, max_bytes, "zstd")
+    read_exact_into(&mut frame, dst, "zstd")
 }
 
 #[cfg(not(feature = "zstd"))]
-pub(crate) fn zstd_decompress(
+pub(crate) fn zstd_decompress_into(
+    _decoder: &mut ZstdDecoder,
     _src: &[u8],
-    _expected_len: usize,
-    _max_bytes: usize,
-) -> Result<Vec<u8>, ParquetError> {
+    _dst: &mut [u8],
+) -> Result<(), ParquetError> {
     Err(disabled("zstd"))
 }
 

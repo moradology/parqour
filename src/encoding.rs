@@ -9,6 +9,9 @@ use crate::metadata::{
 };
 use crate::{ParquetError, Unsupported};
 
+mod rle;
+use rle::{RleRuns, Run};
+
 /// Maximum uncompressed size of a single Parquet page.
 pub const MAX_UNCOMPRESSED_PAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Default cap on cumulative decoded value bytes across all pages of one column chunk.
@@ -166,7 +169,31 @@ impl ByteArrayBuffer {
         self.offsets.push(end);
         Ok(())
     }
+    /// Appends `count` copies of `value`, doubling the copied run so a long repeat costs
+    /// O(log count) copies instead of `count`. The caller checks the offset range first.
+    fn push_repeated(&mut self, value: &[u8], count: usize) {
+        let start = self.data.len();
+        let total = value.len() * count;
+        if total > 0 {
+            self.data.extend_from_slice(value);
+            while self.data.len() - start < total {
+                let have = self.data.len() - start;
+                self.data
+                    .extend_from_within(start..start + have.min(total - have));
+            }
+        }
+        self.offsets
+            .extend((1..=count).map(|k| (start + k * value.len()) as u32));
+    }
+    /// Length of one value by index.
+    fn value_len(&self, index: usize) -> Option<usize> {
+        match self.offsets.get(index..)?.get(..2)? {
+            [start, end] => Some((end - start) as usize),
+            _ => None,
+        }
+    }
     /// Borrows one value by index.
+    #[inline]
     pub fn get(&self, index: usize) -> Option<&[u8]> {
         let bounds = self.offsets.get(index..)?.get(..2)?;
         Some(&self.data[bounds[0] as usize..bounds[1] as usize])
@@ -261,11 +288,47 @@ fn charge_decoded_bytes(
     Ok(())
 }
 
-#[inline]
-fn extend_dict_copy<T: Copy>(
+/// Appends the dictionary entries selected by an `RLE_DICTIONARY` index stream.
+fn extend_from_dict(
+    dict: &TypedValues,
+    indices: RleRuns<'_>,
+    encoded_len: usize,
+    page: &mut PageOut<'_, '_>,
+) -> Result<(), ParquetError> {
+    let (decoded_bytes, max) = (&mut *page.decoded_bytes, page.max_column_bytes);
+    match (&mut *page.values, dict) {
+        (TypedValues::Boolean(dst), TypedValues::Boolean(d)) => {
+            extend_dict_fixed(dst, d, indices, decoded_bytes, max)
+        }
+        (TypedValues::Int32(dst), TypedValues::Int32(d)) => {
+            extend_dict_fixed(dst, d, indices, decoded_bytes, max)
+        }
+        (TypedValues::Int64(dst), TypedValues::Int64(d)) => {
+            extend_dict_fixed(dst, d, indices, decoded_bytes, max)
+        }
+        (TypedValues::Int96(dst), TypedValues::Int96(d)) => {
+            extend_dict_fixed(dst, d, indices, decoded_bytes, max)
+        }
+        (TypedValues::Float(dst), TypedValues::Float(d)) => {
+            extend_dict_fixed(dst, d, indices, decoded_bytes, max)
+        }
+        (TypedValues::Double(dst), TypedValues::Double(d)) => {
+            extend_dict_fixed(dst, d, indices, decoded_bytes, max)
+        }
+        (TypedValues::ByteArray(dst), TypedValues::ByteArray(d)) => {
+            let admission = &mut *page.admission;
+            extend_dict_bytes(dst, d, indices, admission, decoded_bytes, max, encoded_len)
+        }
+        _ => Err(ParquetError::encoding("dictionary type mismatch".into())),
+    }
+}
+
+/// Appends the fixed-width dictionary entries selected by `indices`, charging the column
+/// budget before anything is copied.
+fn extend_dict_fixed<T: Copy>(
     dst: &mut Vec<T>,
-    d: &[T],
-    indices: &[u32],
+    dict: &[T],
+    indices: RleRuns<'_>,
     decoded_bytes: &mut usize,
     max_column_bytes: usize,
 ) -> Result<(), ParquetError> {
@@ -274,10 +337,81 @@ fn extend_dict_copy<T: Copy>(
         indices.len().saturating_mul(std::mem::size_of::<T>()),
         max_column_bytes,
     )?;
-    for &i in indices {
-        dst.push(*d.get(i as usize).ok_or_else(|| dict_oob(i, d.len()))?);
+    indices.for_each(|run| {
+        match run {
+            Run::Repeat { value, count } => {
+                let entry = *dict
+                    .get(value as usize)
+                    .ok_or_else(|| dict_oob(value, dict.len()))?;
+                dst.extend(std::iter::repeat_n(entry, count));
+            }
+            Run::Literal(batch) => {
+                // One bounds check per batch keeps the gather loop tight.
+                let highest = batch.iter().copied().max().unwrap_or(0);
+                if highest as usize >= dict.len() {
+                    return Err(dict_oob(highest, dict.len()));
+                }
+                dst.extend(batch.iter().map(|&i| dict[i as usize]));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Appends the binary dictionary entries selected by `indices`.
+///
+/// A first pass validates every index and measures the output, so admission, the page cap and
+/// the column budget are all enforced before the single copying pass.
+fn extend_dict_bytes(
+    dst: &mut ByteArrayBuffer,
+    dict: &ByteArrayBuffer,
+    indices: RleRuns<'_>,
+    admission: &mut Admission<'_>,
+    decoded_bytes: &mut usize,
+    max_column_bytes: usize,
+    encoded_len: usize,
+) -> Result<(), ParquetError> {
+    let oob = |i: u32| dict_oob(i, dict.len());
+    let entry = |i: u32| dict.get(i as usize).ok_or_else(|| oob(i));
+    let entry_len = |i: u32| dict.value_len(i as usize).ok_or_else(|| oob(i));
+    let mut bytes = 0usize;
+    indices.for_each(|run| {
+        let run_bytes = match run {
+            Run::Repeat { value, count } => entry_len(value)?.saturating_mul(count),
+            Run::Literal(batch) => batch.iter().try_fold(0usize, |sum, &i| {
+                Ok::<_, ParquetError>(sum.saturating_add(entry_len(i)?))
+            })?,
+        };
+        bytes = bytes.saturating_add(run_bytes);
+        Ok(())
+    })?;
+    admission.charge_expansion(bytes, encoded_len)?;
+    if bytes > MAX_UNCOMPRESSED_PAGE_BYTES {
+        return Err(ParquetError::LimitExceeded(format!(
+            "Parquet dictionary-decoded BYTE_ARRAY page exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
+        )));
     }
-    Ok(())
+    charge_decoded_bytes(
+        decoded_bytes,
+        bytes.saturating_add(indices.len().saturating_mul(4)),
+        max_column_bytes,
+    )?;
+    // The final offset bounds every intermediate one.
+    dst.end_after(bytes)?;
+    dst.data.reserve(bytes);
+    dst.offsets.reserve(indices.len());
+    indices.for_each(|run| {
+        match run {
+            Run::Repeat { value, count } => dst.push_repeated(entry(value)?, count),
+            Run::Literal(batch) => {
+                for &i in batch {
+                    dst.data.extend_from_slice(entry(i)?);
+                    dst.offsets.push(dst.data.len() as u32);
+                }
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Interpret a legacy INT96 timestamp as Unix nanoseconds. Returns `None` for
@@ -337,89 +471,25 @@ impl TypedValues {
         }
     }
 
-    fn extend_from_dict(
-        &mut self,
-        dict: &TypedValues,
-        indices: &[u32],
-        decoded_bytes: &mut usize,
-        max_column_bytes: usize,
-    ) -> Result<(), ParquetError> {
-        match (self, dict) {
-            (Self::Boolean(dst), Self::Boolean(d)) => {
-                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
-            }
-            (Self::Int32(dst), Self::Int32(d)) => {
-                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
-            }
-            (Self::Int64(dst), Self::Int64(d)) => {
-                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
-            }
-            (Self::Int96(dst), Self::Int96(d)) => {
-                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
-            }
-            (Self::Float(dst), Self::Float(d)) => {
-                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
-            }
-            (Self::Double(dst), Self::Double(d)) => {
-                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
-            }
-            (Self::ByteArray(dst), Self::ByteArray(d)) => {
-                let mut page_bytes = 0usize;
-                for &i in indices {
-                    let entry = d.get(i as usize).ok_or_else(|| dict_oob(i, d.len()))?;
-                    page_bytes = page_bytes
-                        .checked_add(entry.len())
-                        .filter(|&n| n <= MAX_UNCOMPRESSED_PAGE_BYTES)
-                        .ok_or_else(|| {
-                            ParquetError::LimitExceeded(format!(
-                                "Parquet dictionary-decoded BYTE_ARRAY page exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
-                            ))
-                        })?;
-                    charge_decoded_bytes(
-                        decoded_bytes,
-                        entry.len().saturating_add(4),
-                        max_column_bytes,
-                    )?;
-                    dst.push(entry)?;
-                }
-            }
-            _ => return Err(ParquetError::encoding("dictionary type mismatch".into())),
+    /// Retained bytes per value, or `None` for variable-width byte arrays.
+    fn fixed_width(&self) -> Option<usize> {
+        match self {
+            Self::Boolean(_) => Some(1),
+            Self::Int32(_) | Self::Float(_) => Some(4),
+            Self::Int64(_) | Self::Double(_) => Some(8),
+            Self::Int96(_) => Some(12),
+            Self::ByteArray(_) => None,
         }
-        Ok(())
     }
 
     fn payload_bytes(&self) -> usize {
         match self {
-            Self::Boolean(v) => v.len(),
-            Self::Int32(v) => v.len().saturating_mul(4),
-            Self::Int64(v) => v.len().saturating_mul(8),
-            Self::Int96(v) => v.len().saturating_mul(12),
-            Self::Float(v) => v.len().saturating_mul(4),
-            Self::Double(v) => v.len().saturating_mul(8),
             Self::ByteArray(v) => v
                 .data
                 .len()
                 .saturating_add(v.offsets.len().saturating_mul(4)),
+            _ => self.len().saturating_mul(self.fixed_width().unwrap_or(0)),
         }
-    }
-
-    fn append(
-        &mut self,
-        other: TypedValues,
-        decoded_bytes: &mut usize,
-        max_column_bytes: usize,
-    ) -> Result<(), ParquetError> {
-        charge_decoded_bytes(decoded_bytes, other.payload_bytes(), max_column_bytes)?;
-        match (self, other) {
-            (Self::Boolean(a), Self::Boolean(mut b)) => a.append(&mut b),
-            (Self::Int32(a), Self::Int32(mut b)) => a.append(&mut b),
-            (Self::Int64(a), Self::Int64(mut b)) => a.append(&mut b),
-            (Self::Int96(a), Self::Int96(mut b)) => a.append(&mut b),
-            (Self::Float(a), Self::Float(mut b)) => a.append(&mut b),
-            (Self::Double(a), Self::Double(mut b)) => a.append(&mut b),
-            _ => return Err(ParquetError::encoding("column page type mismatch".into())),
-        }
-        Ok(())
     }
 }
 
@@ -530,13 +600,23 @@ impl DecodedColumn {
     /// inconsistent with the [`Levels`] variant, repetition and definition levels differ in
     /// length, or the number of defined slots differs from `values.len()`.
     pub fn new(values: TypedValues, levels: Levels) -> Result<Self, ParquetError> {
+        Self::assemble(values, levels, None)
+    }
+
+    /// [`Self::new`], except that `counted` may supply the number of defined slots when the
+    /// page decoders already range-checked every level, skipping the rescan of the levels.
+    fn assemble(
+        values: TypedValues,
+        levels: Levels,
+        counted: Option<usize>,
+    ) -> Result<Self, ParquetError> {
         let defined = match &levels {
             Levels::Required => values.len(),
             Levels::Optional { max_def, def } => {
                 if *max_def == 0 {
                     return Err(bad_input("optional levels need max_def > 0".into()));
                 }
-                count_defined(def, *max_def)?
+                counted.map_or_else(|| count_defined(def, *max_def), Ok)?
             }
             Levels::Repeated {
                 max_def,
@@ -556,12 +636,12 @@ impl DecodedColumn {
                         def.len()
                     )));
                 }
-                if rep.iter().any(|r| r > max_rep) {
+                if counted.is_none() && rep.iter().any(|r| r > max_rep) {
                     return Err(bad_input(format!(
                         "repetition level exceeds max_rep {max_rep}"
                     )));
                 }
-                count_defined(def, *max_def)?
+                counted.map_or_else(|| count_defined(def, *max_def), Ok)?
             }
         };
         if defined != values.len() {
@@ -885,6 +965,7 @@ fn column_value_count(num_values: u64) -> Result<usize, ParquetError> {
 
 /// Decode every page of one column chunk (dictionary page + data pages), growing
 /// `reservation` for observed expansion beyond the column's share of the up-front estimate.
+/// `pages` carries decompression buffers from one column chunk to the next.
 pub(crate) fn decode_column_chunk(
     leaf: &LeafColumn,
     col_meta: &ColumnMetaData,
@@ -892,6 +973,7 @@ pub(crate) fn decode_column_chunk(
     opts: &crate::DecodeOptions<'_>,
     reservation: &mut Reservation,
     created_by: Option<&str>,
+    pages: &mut PageDecompressor,
 ) -> Result<DecodedColumn, ParquetError> {
     let max_column_bytes = opts.max_column_bytes.unwrap_or(DEFAULT_MAX_COLUMN_BYTES);
     let mut admission = Admission {
@@ -916,6 +998,7 @@ pub(crate) fn decode_column_chunk(
         def_levels: &mut def_levels,
         rep_levels: &mut rep_levels,
         slots: &mut slots,
+        defined: 0,
         values: &mut values,
         decoded_bytes: &mut decoded_bytes,
         max_column_bytes,
@@ -977,8 +1060,11 @@ pub(crate) fn decode_column_chunk(
                 ) {
                     out.admission.charge_extra((num_values as u64 + 1) * 4)?;
                 }
-                let raw =
-                    decompress_page(col_meta.codec, compressed_slice, hdr.uncompressed_page_size)?;
+                let raw = pages.decompress(
+                    col_meta.codec,
+                    compressed_slice,
+                    hdr.uncompressed_page_size,
+                )?;
                 match encoding {
                     Encoding::Plain | Encoding::PlainDictionary => {
                         let parsed = if matches!(
@@ -991,7 +1077,7 @@ pub(crate) fn decode_column_chunk(
                             decode_plain_bytes(
                                 leaf.physical_type,
                                 leaf.type_length,
-                                &raw,
+                                raw,
                                 num_values,
                                 &mut dst,
                                 budget - 4,
@@ -1001,7 +1087,7 @@ pub(crate) fn decode_column_chunk(
                             decode_plain_values(
                                 leaf.physical_type,
                                 leaf.type_length,
-                                &raw,
+                                raw,
                                 num_values,
                             )?
                             .0
@@ -1027,9 +1113,11 @@ pub(crate) fn decode_column_chunk(
                 encoding,
             } => {
                 validate_data_page_num_values("data page", num_values, total_target, *out.slots)?;
-                let raw =
-                    decompress_page(col_meta.codec, compressed_slice, hdr.uncompressed_page_size)?;
-                let mut cur = raw.as_slice();
+                let mut cur = pages.decompress(
+                    col_meta.codec,
+                    compressed_slice,
+                    hdr.uncompressed_page_size,
+                )?;
                 let rep_bytes =
                     LevelBytes::take_v1(&mut cur, rep_encoding, leaf.max_rep_level, num_values)?;
                 let def_bytes =
@@ -1075,9 +1163,9 @@ pub(crate) fn decode_column_chunk(
                             )
                         })?;
                 let val_raw = if expected_vals == 0 && val_compressed.is_empty() {
-                    Vec::new()
+                    &[]
                 } else if is_compressed {
-                    decompress_page(col_meta.codec, val_compressed, expected_vals)?
+                    pages.decompress(col_meta.codec, val_compressed, expected_vals)?
                 } else {
                     if val_compressed.len() != expected_vals {
                         return Err(ParquetError::encoding(format!(
@@ -1086,7 +1174,7 @@ pub(crate) fn decode_column_chunk(
                             expected_vals
                         )));
                     }
-                    val_compressed.to_vec()
+                    val_compressed
                 };
                 decode_and_append_data_page(
                     leaf,
@@ -1095,7 +1183,7 @@ pub(crate) fn decode_column_chunk(
                     DataPageSlices {
                         rep_bytes,
                         def_bytes,
-                        val_bytes: &val_raw,
+                        val_bytes: val_raw,
                     },
                     dict.as_ref(),
                     &mut out,
@@ -1105,6 +1193,7 @@ pub(crate) fn decode_column_chunk(
         }
     }
 
+    let defined = out.defined;
     if slots < total_target {
         return Err(ParquetError::encoding(format!(
             "truncated Parquet column chunk '{}': decoded {slots} values before EOF, expected {total_target}",
@@ -1112,8 +1201,10 @@ pub(crate) fn decode_column_chunk(
         )));
     }
 
-    let mut column = DecodedColumn::new(values, Levels::for_leaf(leaf, def_levels, rep_levels))
-        .map_err(|e| match e {
+    // Every level was range-checked as its page was decoded.
+    let levels = Levels::for_leaf(leaf, def_levels, rep_levels);
+    let mut column =
+        DecodedColumn::assemble(values, levels, Some(defined)).map_err(|e| match e {
             ParquetError::InvalidInput(msg) => ParquetError::encoding(msg),
             other => other,
         })?;
@@ -1130,45 +1221,77 @@ fn check_page_size(uncompressed_len: usize) -> Result<(), ParquetError> {
     Ok(())
 }
 
-fn decompress_page(
+/// Page decompression state reused across the pages and column chunks of a row group: an
+/// output buffer that grows to the largest page seen (covered by the plan's per-column scratch
+/// estimate) and the Zstandard decoder's window and entropy tables.
+#[derive(Default)]
+pub(crate) struct PageDecompressor {
+    scratch: Vec<u8>,
+    zstd: crate::codec::ZstdDecoder,
+}
+
+impl PageDecompressor {
+    /// Decompress one page payload into exactly `uncompressed_len` bytes. Uncompressed pages
+    /// are borrowed from `src`; anything else stays valid until the next call.
+    pub(crate) fn decompress<'a>(
+        &'a mut self,
+        codec: CompressionCodec,
+        src: &'a [u8],
+        uncompressed_len: usize,
+    ) -> Result<&'a [u8], ParquetError> {
+        check_page_size(uncompressed_len)?;
+        match codec {
+            CompressionCodec::Uncompressed => {
+                if src.len() != uncompressed_len {
+                    return Err(ParquetError::codec(format!(
+                        "uncompressed Parquet page length {} does not match declared {}",
+                        src.len(),
+                        uncompressed_len
+                    )));
+                }
+                Ok(src)
+            }
+            CompressionCodec::Snappy => {
+                let out = page_buffer(&mut self.scratch, uncompressed_len);
+                crate::codec::snappy_decompress_into(src, out)?;
+                Ok(out)
+            }
+            CompressionCodec::Zstd => {
+                let out = page_buffer(&mut self.scratch, uncompressed_len);
+                crate::codec::zstd_decompress_into(&mut self.zstd, src, out)?;
+                Ok(out)
+            }
+            _ => {
+                self.scratch = decompress_owned(codec, src, uncompressed_len)?;
+                Ok(&self.scratch)
+            }
+        }
+    }
+}
+
+/// The first `len` bytes of `scratch`, growing (never shrinking) it as needed. Decoders must
+/// fill the whole slice, so bytes left over from an earlier, larger page are never exposed.
+fn page_buffer(scratch: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    }
+    &mut scratch[..len]
+}
+
+/// Codecs whose decoders allocate their own output.
+fn decompress_owned(
     codec: CompressionCodec,
     src: &[u8],
     uncompressed_len: usize,
 ) -> Result<Vec<u8>, ParquetError> {
-    check_page_size(uncompressed_len)?;
+    let max = MAX_UNCOMPRESSED_PAGE_BYTES;
     let decoded = match codec {
-        CompressionCodec::Unknown(_) => Err(Unsupported::Codec(codec.to_string()).into()),
-        CompressionCodec::Uncompressed => {
-            if src.len() != uncompressed_len {
-                return Err(ParquetError::codec(format!(
-                    "uncompressed Parquet page length {} does not match declared {}",
-                    src.len(),
-                    uncompressed_len
-                )));
-            }
-            Ok(src.to_vec())
-        }
-        CompressionCodec::Snappy => {
-            crate::codec::snappy_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
-        }
-        CompressionCodec::Gzip => {
-            crate::codec::gzip_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
-        }
-        CompressionCodec::Zstd => {
-            crate::codec::zstd_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
-        }
-        CompressionCodec::Brotli => {
-            crate::codec::brotli_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
-        }
-        CompressionCodec::Lz4Raw => {
-            crate::codec::lz4_raw_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
-        }
-        CompressionCodec::Lzo => {
-            crate::codec::lzo_hadoop_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
-        }
-        CompressionCodec::Lz4 => {
-            crate::codec::lz4_hadoop_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
-        }
+        CompressionCodec::Gzip => crate::codec::gzip_decompress(src, uncompressed_len, max),
+        CompressionCodec::Brotli => crate::codec::brotli_decompress(src, uncompressed_len, max),
+        CompressionCodec::Lz4Raw => crate::codec::lz4_raw_decompress(src, uncompressed_len, max),
+        CompressionCodec::Lzo => crate::codec::lzo_hadoop_decompress(src, uncompressed_len, max),
+        CompressionCodec::Lz4 => crate::codec::lz4_hadoop_decompress(src, uncompressed_len, max),
+        _ => Err(Unsupported::Codec(codec.to_string()).into()),
     }?;
     if decoded.len() != uncompressed_len {
         return Err(ParquetError::codec(format!(
@@ -1177,6 +1300,18 @@ fn decompress_page(
         )));
     }
     Ok(decoded)
+}
+
+/// One-shot [`PageDecompressor::decompress`] into an owned buffer.
+#[cfg(test)]
+fn decompress_page(
+    codec: CompressionCodec,
+    src: &[u8],
+    uncompressed_len: usize,
+) -> Result<Vec<u8>, ParquetError> {
+    PageDecompressor::default()
+        .decompress(codec, src, uncompressed_len)
+        .map(<[u8]>::to_vec)
 }
 
 fn decode_page_values(
@@ -1218,28 +1353,24 @@ fn decode_page_values(
                 *decoded_bytes += dst.data.len() - before + 4 * non_null;
                 return Ok(());
             }
-            let (vals, _) =
-                decode_plain_values(leaf.physical_type, leaf.type_length, src, non_null)?;
-            out.append(vals, decoded_bytes, max_column_bytes)
+            let width = out.fixed_width().unwrap_or(0);
+            charge_decoded_bytes(
+                decoded_bytes,
+                non_null.saturating_mul(width),
+                max_column_bytes,
+            )?;
+            extend_plain_values(out, leaf.physical_type, leaf.type_length, src, non_null)?;
+            Ok(())
         }
         Encoding::RleDictionary | Encoding::PlainDictionary => {
             let dict_vals = dict.ok_or_else(|| {
                 ParquetError::encoding("dictionary-encoded page without dictionary page".into())
             })?;
-            let bit_width = *src
-                .first()
+            let (&bit_width, indices) = src
+                .split_first()
                 .ok_or_else(|| ParquetError::encoding("empty RLE dictionary page".into()))?;
-            let indices = decode_rle_hybrid(&src[1..], bit_width, non_null)?;
-            if let TypedValues::ByteArray(entries) = dict_vals {
-                let bytes = indices.iter().try_fold(0usize, |sum, &idx| {
-                    let value = entries
-                        .get(idx as usize)
-                        .ok_or_else(|| dict_oob(idx, entries.len()))?;
-                    Ok::<_, ParquetError>(sum.saturating_add(value.len()))
-                })?;
-                page.admission.charge_expansion(bytes, src.len())?;
-            }
-            out.extend_from_dict(dict_vals, &indices, decoded_bytes, max_column_bytes)
+            let indices = RleRuns::new(indices, bit_width, non_null)?;
+            extend_from_dict(dict_vals, indices, src.len(), page)
         }
         Encoding::Rle => {
             if leaf.physical_type != PhysicalType::Boolean {
@@ -1248,13 +1379,21 @@ fn decode_page_values(
                     leaf.physical_type
                 ))));
             }
-            let (raw_bools, _) = read_v1_levels(src, 1, non_null)?;
-            charge_decoded_bytes(decoded_bytes, raw_bools.len(), max_column_bytes)?;
+            let (bits, _) = slice_v1_level_bytes(src)?;
+            let bits = RleRuns::new(bits, 1, non_null)?;
+            charge_decoded_bytes(decoded_bytes, non_null, max_column_bytes)?;
             let TypedValues::Boolean(dst) = out else {
                 unreachable!();
             };
-            dst.extend(raw_bools.into_iter().map(|v| v != 0));
-            Ok(())
+            bits.for_each(|run| {
+                match run {
+                    Run::Repeat { value, count } => {
+                        dst.extend(std::iter::repeat_n(value != 0, count));
+                    }
+                    Run::Literal(batch) => dst.extend(batch.iter().map(|&v| v != 0)),
+                }
+                Ok(())
+            })
         }
         Encoding::DeltaBinaryPacked => match leaf.physical_type {
             PhysicalType::Int32 => {
@@ -1370,23 +1509,26 @@ impl<'a> LevelBytes<'a> {
         Ok(Some(levels))
     }
 
-    fn decode(
+    /// Appends `count` levels in `0..=max` to `out`, returning how many equal `max`.
+    fn decode_into(
         self,
         max: u16,
         count: usize,
         capacity: Option<usize>,
-    ) -> Result<(Vec<u16>, usize), ParquetError> {
+        out: &mut Vec<u16>,
+    ) -> Result<usize, ParquetError> {
         let width = bits_required(max);
         let data = match self {
             Self::Rle(data) => {
-                return decode_rle_levels_u16(data, width, count, Some((max, capacity)));
+                let runs = RleRuns::new(data, width, count)?;
+                return rle::decode_levels_into(runs, max, capacity, out);
             }
             Self::BitPacked(data) => data,
         };
         // Deprecated BIT_PACKED levels start at the most significant bit of each byte.
         let mut bit = 0;
         let mut present = 0;
-        let mut levels = Vec::with_capacity(count);
+        out.reserve(count);
         for _ in 0..count {
             let mut level = 0;
             for _ in 0..width {
@@ -1399,9 +1541,9 @@ impl<'a> LevelBytes<'a> {
                 ));
             }
             present += usize::from(level == max);
-            levels.push(level);
+            out.push(level);
         }
-        Ok((levels, present))
+        Ok(present)
     }
 }
 
@@ -1418,6 +1560,8 @@ struct PageOut<'a, 'r> {
     def_levels: &'a mut Vec<u16>,
     rep_levels: &'a mut Vec<u16>,
     slots: &'a mut usize,
+    /// Slots holding a value so far (definition level at the maximum).
+    defined: usize,
     values: &'a mut TypedValues,
     decoded_bytes: &'a mut usize,
     max_column_bytes: usize,
@@ -1497,9 +1641,11 @@ fn decode_and_append_data_page(
         encoding,
         slices.val_bytes.len(),
     )?;
-    let (defs, non_null) = match slices.def_bytes {
-        Some(levels) => levels.decode(leaf.max_def_level, num_values, max_non_null)?,
-        None => (Vec::new(), num_values),
+    let non_null = match slices.def_bytes {
+        Some(levels) => {
+            levels.decode_into(leaf.max_def_level, num_values, max_non_null, out.def_levels)?
+        }
+        None => num_values,
     };
     if let Some(cap) = max_non_null
         && non_null > cap
@@ -1508,227 +1654,36 @@ fn decode_and_append_data_page(
             "Parquet page declares {non_null} non-null values, exceeding payload capacity {cap}"
         )));
     }
-    let reps = slices
-        .rep_bytes
-        .map(|levels| levels.decode(leaf.max_rep_level, num_values, None))
-        .transpose()?;
+    if let Some(levels) = slices.rep_bytes {
+        levels.decode_into(leaf.max_rep_level, num_values, None, out.rep_levels)?;
+    }
     decode_page_values(leaf, encoding, slices.val_bytes, non_null, dict, out)?;
     // All-null delta pages preserve the preceding delta history, if any.
     out.carry_delta = out.legacy_delta
         && encoding == Encoding::DeltaByteArray
         && (non_null > 0 || out.carry_delta);
     *out.slots += num_values;
-    if leaf.max_def_level > 0 {
-        out.def_levels.extend(defs);
-    }
-    if let Some((levels, _)) = reps {
-        out.rep_levels.extend(levels);
-    }
+    out.defined += non_null;
     Ok(())
 }
 
-fn read_v1_levels(
-    src: &[u8],
-    bit_width: u8,
-    num_values: usize,
-) -> Result<(Vec<u16>, &[u8]), ParquetError> {
-    let (lvl_bytes, rest) = slice_v1_level_bytes(src)?;
-    let (levels, _) = decode_rle_levels_u16(lvl_bytes, bit_width, num_values, None)?;
-    Ok((levels, rest))
-}
-
-#[inline(always)]
-fn decode_rle_runs(
-    mut src: &[u8],
-    bit_width: u8,
-    num_values: usize,
-    mut on_run: impl FnMut(u32, usize) -> Result<(), ParquetError>,
-) -> Result<(), ParquetError> {
-    let bw = bit_width as usize;
-    let byte_width = bw.div_ceil(8);
-    let mask = if bit_width == 32 {
-        u32::MAX
-    } else {
-        (1u32 << bit_width) - 1
-    };
-    let mut emitted = 0usize;
-
-    while emitted < num_values {
-        let header = read_uleb128_u32(&mut src)?;
-        if (header & 1) == 1 {
-            // Bit-packed run: `(header >> 1)` groups of 8 values.
-            let num_groups = (header >> 1) as usize;
-            let total_bytes = num_groups
-                .checked_mul(bw)
-                .filter(|&b| b <= src.len())
-                .ok_or_else(|| ParquetError::encoding("truncated bit-packed RLE run".into()))?;
-            let packed = &src[..total_bytes];
-            src = &src[total_bytes..];
-
-            let mut bit_pos = 0usize;
-            let take = num_groups.saturating_mul(8).min(num_values - emitted);
-            for _ in 0..take {
-                let byte_idx = bit_pos / 8;
-                let bit_off = bit_pos % 8;
-                let mut acc = 0u64;
-                for k in 0..byte_width.saturating_add(1) {
-                    if let Some(&b) = packed.get(byte_idx + k) {
-                        acc |= (b as u64) << (k * 8);
-                    }
-                }
-                on_run(((acc >> bit_off) as u32) & mask, 1)?;
-                bit_pos += bw;
-            }
-            emitted += take;
-        } else {
-            // Repeat run: `header >> 1` repetitions of `byte_width` LE bytes.
-            let count = (header >> 1) as usize;
-            if src.len() < byte_width {
-                return Err(ParquetError::encoding("truncated RLE repeat value".into()));
-            }
-            let mut v = 0u32;
-            for (k, &b) in src[..byte_width].iter().enumerate() {
-                v |= (b as u32) << (k * 8);
-            }
-            src = &src[byte_width..];
-            let take = count.min(num_values - emitted);
-            on_run(v, take)?;
-            emitted += take;
-        }
-    }
-    Ok(())
-}
-
-/// Decode RLE/Bit-Packed hybrid levels directly into `Vec<u16>`, optionally tracking and bounding
-/// how many elements equal `max_def_level` before expanding repeat runs.
-fn decode_rle_levels_u16(
-    src: &[u8],
-    bit_width: u8,
-    num_values: usize,
-    non_null_check: Option<(u16, Option<usize>)>,
-) -> Result<(Vec<u16>, usize), ParquetError> {
-    if num_values > MAX_PAGE_VALUES {
-        return Err(ParquetError::LimitExceeded(format!(
-            "RLE level count {num_values} exceeds cap {MAX_PAGE_VALUES}"
-        )));
-    }
-    if bit_width == 0 {
-        let non_null = match non_null_check {
-            Some((0, max_nn)) => {
-                if let Some(cap) = max_nn
-                    && num_values > cap
-                {
-                    return Err(ParquetError::encoding(format!(
-                        "Parquet page declares {num_values} non-null values, exceeding payload capacity {cap}"
-                    )));
-                }
-                num_values
-            }
-            _ => 0,
-        };
-        return Ok((vec![0u16; num_values], non_null));
-    }
-    if bit_width > 16 {
-        return Err(ParquetError::encoding(format!(
-            "invalid RLE level bit_width {bit_width}"
-        )));
-    }
-    let mut out = Vec::with_capacity(num_values.min(65536));
-    let mut non_null = 0usize;
-    decode_rle_runs(src, bit_width, num_values, |v, take| {
-        if let Some((max_level, max_nn)) = non_null_check {
-            if v > u32::from(max_level) {
-                return Err(ParquetError::encoding(format!(
-                    "RLE level {v} exceeds schema maximum {max_level}"
-                )));
-            }
-            if v as u16 == max_level {
-                non_null += take;
-                if let Some(cap) = max_nn
-                    && non_null > cap
-                {
-                    return Err(ParquetError::encoding(format!(
-                        "Parquet page non-null count {non_null} exceeds payload capacity {cap}"
-                    )));
-                }
-            }
-        }
-        let v16 = v as u16;
-        if take == 1 {
-            out.push(v16);
-        } else {
-            out.extend(std::iter::repeat_n(v16, take));
-        }
-        Ok(())
-    })?;
-    Ok((out, non_null))
-}
-
-/// Parquet RLE/Bit-Packed hybrid decoder.
-pub(crate) fn decode_rle_hybrid(
-    src: &[u8],
-    bit_width: u8,
-    num_values: usize,
-) -> Result<Vec<u32>, ParquetError> {
-    if num_values > MAX_PAGE_VALUES {
-        return Err(ParquetError::LimitExceeded(format!(
-            "RLE value count {num_values} exceeds cap {MAX_PAGE_VALUES}"
-        )));
-    }
-    if bit_width == 0 {
-        return Ok(vec![0u32; num_values]);
-    }
-    if bit_width > 32 {
-        return Err(ParquetError::encoding(format!(
-            "invalid RLE bit_width {bit_width}"
-        )));
-    }
-    let mut out = Vec::with_capacity(num_values.min(65536));
-    decode_rle_runs(src, bit_width, num_values, |v, take| {
-        if take == 1 {
-            out.push(v);
-        } else {
-            out.extend(std::iter::repeat_n(v, take));
-        }
-        Ok(())
-    })?;
-    Ok(out)
-}
-
-fn read_uleb128_u32(src: &mut &[u8]) -> Result<u32, ParquetError> {
-    let mut pos = 0usize;
-    let out = crate::varint::decode_varint_u32(src, &mut pos).map_err(|e| match e {
-        crate::varint::VarintError::UnexpectedEof => {
-            ParquetError::encoding("unexpected EOF reading RLE varint".into())
-        }
-        crate::varint::VarintError::Overflow => {
-            ParquetError::encoding("RLE varint overflows u32".into())
-        }
-    })?;
-    *src = &src[pos..];
-    Ok(out)
-}
-
+/// Appends `count` little-endian `N`-byte values, returning the unread rest of `src`.
 #[inline]
-fn decode_plain_fixed<'a, T, const N: usize>(
+fn extend_plain_fixed<'a, T, const N: usize>(
+    dst: &mut Vec<T>,
     src: &'a [u8],
     count: usize,
     label: &str,
     from_le: impl Fn([u8; N]) -> T,
-) -> Result<(Vec<T>, &'a [u8]), ParquetError> {
+) -> Result<&'a [u8], ParquetError> {
     let need = count
         .checked_mul(N)
         .ok_or_else(|| ParquetError::encoding(format!("PLAIN {label} count overflow")))?;
-    if src.len() < need {
-        return Err(ParquetError::encoding(format!("truncated PLAIN {label}")));
-    }
-    let out = src[..need]
-        .as_chunks::<N>()
-        .0
-        .iter()
-        .map(|&c| from_le(c))
-        .collect();
-    Ok((out, &src[need..]))
+    let (values, rest) = src
+        .split_at_checked(need)
+        .ok_or_else(|| ParquetError::encoding(format!("truncated PLAIN {label}")))?;
+    dst.extend(values.as_chunks::<N>().0.iter().map(|&c| from_le(c)));
+    Ok(rest)
 }
 
 fn check_byte_budget(cost: usize, budget: usize) -> Result<(), ParquetError> {
@@ -1816,45 +1771,36 @@ fn decode_plain_values(
     src: &[u8],
     count: usize,
 ) -> Result<(TypedValues, &[u8]), ParquetError> {
-    match ptype {
-        PhysicalType::Boolean => {
+    let mut out = TypedValues::empty_for(ptype)?;
+    let rest = extend_plain_values(&mut out, ptype, type_length, src, count)?;
+    Ok((out, rest))
+}
+
+/// Appends `count` PLAIN values of `out`'s type (`ptype` tells `BYTE_ARRAY` from
+/// `FIXED_LEN_BYTE_ARRAY`), returning the unread rest of `src`.
+fn extend_plain_values<'a>(
+    out: &mut TypedValues,
+    ptype: PhysicalType,
+    type_length: Option<i32>,
+    src: &'a [u8],
+    count: usize,
+) -> Result<&'a [u8], ParquetError> {
+    match out {
+        TypedValues::Boolean(v) => {
             let need = count.div_ceil(8);
             if src.len() < need {
                 return Err(ParquetError::encoding("truncated PLAIN booleans".into()));
             }
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                out.push(((src[i / 8] >> (i % 8)) & 1) != 0);
-            }
-            Ok((TypedValues::Boolean(out), &src[need..]))
+            v.extend((0..count).map(|i| ((src[i / 8] >> (i % 8)) & 1) != 0));
+            Ok(&src[need..])
         }
-        PhysicalType::Int32 => {
-            let (out, rest) = decode_plain_fixed(src, count, "INT32", i32::from_le_bytes)?;
-            Ok((TypedValues::Int32(out), rest))
-        }
-        PhysicalType::Int64 => {
-            let (out, rest) = decode_plain_fixed(src, count, "INT64", i64::from_le_bytes)?;
-            Ok((TypedValues::Int64(out), rest))
-        }
-        PhysicalType::Float => {
-            let (out, rest) = decode_plain_fixed(src, count, "FLOAT", f32::from_le_bytes)?;
-            Ok((TypedValues::Float(out), rest))
-        }
-        PhysicalType::Double => {
-            let (out, rest) = decode_plain_fixed(src, count, "DOUBLE", f64::from_le_bytes)?;
-            Ok((TypedValues::Double(out), rest))
-        }
-        PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => {
-            let mut out = ByteArrayBuffer::new();
-            let rest = decode_plain_bytes(ptype, type_length, src, count, &mut out, usize::MAX)?;
-            Ok((TypedValues::ByteArray(out), rest))
-        }
-        PhysicalType::Int96 => {
-            let (out, rest) = decode_plain_fixed(src, count, "INT96", std::convert::identity)?;
-            Ok((TypedValues::Int96(out), rest))
-        }
-        PhysicalType::Unknown(id) => {
-            Err(Unsupported::Type(format!("physical type id {id}")).into())
+        TypedValues::Int32(v) => extend_plain_fixed(v, src, count, "INT32", i32::from_le_bytes),
+        TypedValues::Int64(v) => extend_plain_fixed(v, src, count, "INT64", i64::from_le_bytes),
+        TypedValues::Float(v) => extend_plain_fixed(v, src, count, "FLOAT", f32::from_le_bytes),
+        TypedValues::Double(v) => extend_plain_fixed(v, src, count, "DOUBLE", f64::from_le_bytes),
+        TypedValues::Int96(v) => extend_plain_fixed(v, src, count, "INT96", std::convert::identity),
+        TypedValues::ByteArray(v) => {
+            decode_plain_bytes(ptype, type_length, src, count, v, usize::MAX)
         }
     }
 }

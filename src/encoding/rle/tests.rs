@@ -1,0 +1,232 @@
+use super::*;
+use crate::ErrorKind;
+
+fn uleb128(mut v: u32, out: &mut Vec<u8>) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Reference LSB-first bit packer, one bit at a time.
+fn pack(values: &[u32], width: usize) -> Vec<u8> {
+    let mut out = vec![0u8; (values.len() * width).div_ceil(8)];
+    for (i, &v) in values.iter().enumerate() {
+        for b in 0..width {
+            if (v >> b) & 1 == 1 {
+                let bit = i * width + b;
+                out[bit / 8] |= 1 << (bit % 8);
+            }
+        }
+    }
+    out
+}
+
+/// A bit-packed run holding `values`, zero-padded to whole groups of 8.
+pub(crate) fn packed_run(values: &[u32], width: usize, out: &mut Vec<u8>) {
+    let groups = values.len().div_ceil(8);
+    let mut padded = values.to_vec();
+    padded.resize(groups * 8, 0);
+    uleb128(((groups as u32) << 1) | 1, out);
+    out.extend(pack(&padded, width));
+}
+
+/// A repeat run of `count` copies of `value`.
+pub(crate) fn repeat_run(value: u32, count: u32, width: usize, out: &mut Vec<u8>) {
+    uleb128(count << 1, out);
+    out.extend(&value.to_le_bytes()[..width.div_ceil(8)]);
+}
+
+/// Decodes through `for_each`, also checking that runs are never empty.
+fn collect(src: &[u8], width: u8, len: usize) -> Result<Vec<u32>, ParquetError> {
+    let mut out = Vec::new();
+    RleRuns::new(src, width, len)?.for_each(|run| {
+        match run {
+            Run::Repeat { value, count } => {
+                assert!(count > 0, "empty repeat run");
+                out.extend(std::iter::repeat_n(value, count));
+            }
+            Run::Literal(batch) => {
+                assert!(!batch.is_empty() && batch.len() <= BATCH);
+                out.extend_from_slice(batch);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Deterministic xorshift values masked to `width` bits.
+fn values(n: usize, width: usize, seed: u64) -> Vec<u32> {
+    let mut state = seed | 1;
+    let mask = if width == 32 {
+        u32::MAX
+    } else {
+        (1 << width) - 1
+    };
+    (0..n)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u32 & mask
+        })
+        .collect()
+}
+
+#[test]
+fn bit_packed_runs_round_trip_every_width() {
+    // Lengths cover a partial group, a whole group, a partial batch, exactly one batch and
+    // several batches with a ragged tail.
+    for width in 1..=32 {
+        for n in [1, 7, 8, 9, 100, BATCH, BATCH + 1, 3 * BATCH + 5] {
+            let expected = values(n, width, (width * 1000 + n) as u64);
+            let mut src = Vec::new();
+            packed_run(&expected, width, &mut src);
+            assert_eq!(
+                collect(&src, width as u8, n).unwrap(),
+                expected,
+                "width {width}, n {n}"
+            );
+        }
+    }
+}
+
+#[test]
+fn extreme_values_unpack_at_every_width() {
+    for width in 1..=32 {
+        let max = if width == 32 {
+            u32::MAX
+        } else {
+            (1 << width) - 1
+        };
+        let expected: Vec<u32> = (0..24).map(|i| if i % 3 == 0 { 0 } else { max }).collect();
+        let mut src = Vec::new();
+        packed_run(&expected, width, &mut src);
+        assert_eq!(collect(&src, width as u8, 24).unwrap(), expected, "{width}");
+    }
+}
+
+#[test]
+fn repeat_runs_use_little_endian_value_bytes() {
+    for (width, value) in [(1, 1), (8, 0xab), (9, 0x1ff), (16, 0xbeef), (24, 0xabcdef)] {
+        let mut src = Vec::new();
+        repeat_run(value, 5, width, &mut src);
+        let mut seen = Vec::new();
+        RleRuns::new(&src, width as u8, 5)
+            .unwrap()
+            .for_each(|run| {
+                let Run::Repeat { value, count } = run else {
+                    panic!("expected one repeat run");
+                };
+                seen.push((value, count));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, [(value, 5)], "width {width}");
+    }
+}
+
+#[test]
+fn mixed_runs_stop_at_len_and_skip_empty_repeats() {
+    let mut src = Vec::new();
+    repeat_run(3, 4, 3, &mut src);
+    repeat_run(6, 0, 3, &mut src); // empty run: contributes nothing
+    packed_run(&[1, 2, 3, 4, 5, 6, 7, 0, 1, 2], 3, &mut src);
+    repeat_run(5, 100, 3, &mut src);
+    let all: Vec<u32> = [3; 4]
+        .into_iter()
+        .chain([1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 0, 0, 0, 0, 0, 0])
+        .chain([5; 100])
+        .collect();
+    assert_eq!(collect(&src, 3, all.len()).unwrap(), all);
+    // Shorter lengths truncate mid-run, both packed and repeated, without reading further.
+    for len in [0, 3, 4, 5, 13, 20, 21, 50] {
+        assert_eq!(collect(&src, 3, len).unwrap(), &all[..len], "len {len}");
+    }
+}
+
+#[test]
+fn zero_width_is_all_zeros_without_reading() {
+    assert_eq!(collect(&[], 0, 5).unwrap(), [0; 5]);
+    assert_eq!(collect(&[0xff], 0, 0).unwrap(), Vec::<u32>::new());
+}
+
+#[test]
+fn malformed_streams_are_rejected() {
+    let corrupt = |src: &[u8], width: u8, len: usize| {
+        let err = collect(src, width, len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{src:?}: {err}");
+    };
+    corrupt(&[], 1, 1); // missing run header
+    corrupt(&[0x80], 1, 1); // unterminated varint
+    corrupt(&[0x04], 9, 2); // repeat value needs two bytes
+    corrupt(&[0x04, 0x01], 9, 2);
+    corrupt(&[0x03, 0xff], 2, 8); // one group of 2-bit values needs 2 bytes
+    corrupt(&[0x02, 0x01], 1, 2); // runs end before `len` values
+    // A huge group count must not overflow the byte-length computation.
+    let mut src = Vec::new();
+    uleb128(u32::MAX, &mut src);
+    corrupt(&src, 32, 8);
+
+    let err = RleRuns::new(&[], 33, 1).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    let err = RleRuns::new(&[], 1, MAX_PAGE_VALUES + 1).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+}
+
+#[test]
+fn levels_append_and_count_the_maximum() {
+    let mut src = Vec::new();
+    repeat_run(2, 3, 2, &mut src);
+    packed_run(&[0, 1, 2, 2, 1, 0, 2, 2], 2, &mut src);
+    let mut out = vec![9];
+    let runs = RleRuns::new(&src, 2, 11).unwrap();
+    let at_max = decode_levels_into(runs, 2, Some(7), &mut out).unwrap();
+    assert_eq!(out, [9, 2, 2, 2, 0, 1, 2, 2, 1, 0, 2, 2]);
+    assert_eq!(at_max, 7);
+}
+
+#[test]
+fn levels_above_the_maximum_are_rejected() {
+    for literal in [false, true] {
+        let mut src = Vec::new();
+        if literal {
+            packed_run(&[1, 0, 3, 1], 2, &mut src);
+        } else {
+            repeat_run(3, 4, 2, &mut src);
+        }
+        let runs = RleRuns::new(&src, 2, 4).unwrap();
+        let err = decode_levels_into(runs, 2, None, &mut Vec::new()).unwrap_err();
+        assert!(err.to_string().contains("exceeds schema maximum"), "{err}");
+    }
+}
+
+#[test]
+fn level_cap_is_checked_before_a_repeat_is_expanded() {
+    let mut src = Vec::new();
+    repeat_run(1, 4_000_000, 1, &mut src);
+    let runs = RleRuns::new(&src, 1, 4_000_000).unwrap();
+    let mut out = Vec::new();
+    let err = decode_levels_into(runs, 1, Some(10), &mut out).unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds payload capacity"),
+        "{err}"
+    );
+    assert!(out.is_empty(), "nothing appended before the cap check");
+
+    let mut src = Vec::new();
+    packed_run(&[1; 16], 1, &mut src);
+    let runs = RleRuns::new(&src, 1, 16).unwrap();
+    assert!(decode_levels_into(runs, 1, Some(15), &mut Vec::new()).is_err());
+    let runs = RleRuns::new(&src, 1, 16).unwrap();
+    assert_eq!(
+        decode_levels_into(runs, 1, Some(16), &mut Vec::new()),
+        Ok(16)
+    );
+}
