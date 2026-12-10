@@ -74,6 +74,7 @@ fn record(hex: &str) -> Value {
             WkbDecodeError::Malformed(_) => "Malformed",
             WkbDecodeError::NonFinite(_) => "NonFinite",
             WkbDecodeError::UnsupportedType(_) => "UnsupportedType",
+            _ => "Other",
         };
         json!({"ok": false, "error_kind": kind, "error": e.to_string()})
     })

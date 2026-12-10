@@ -1,4 +1,4 @@
-//! External acceptance tests for row-group planning and decoding (issue #1260).
+//! External acceptance tests for row-group planning and decoding.
 
 #[path = "../src/test_support/mod.rs"]
 mod common;

@@ -671,13 +671,13 @@ pub(crate) fn wrap_data_page_v1(
 ) -> Result<(Vec<u8>, usize, usize), ParquetError> {
     use crate::encoding::{MAX_PAGE_VALUES, MAX_UNCOMPRESSED_PAGE_BYTES};
     if num_values > MAX_PAGE_VALUES {
-        return Err(ParquetError::invalid(format!(
+        return Err(ParquetError::LimitExceeded(format!(
             "page holds {num_values} values, above the {MAX_PAGE_VALUES} cap; \
              lower WriterOptions::row_group_size"
         )));
     }
     if uncompressed_len > MAX_UNCOMPRESSED_PAGE_BYTES {
-        return Err(ParquetError::invalid(format!(
+        return Err(ParquetError::LimitExceeded(format!(
             "page uncompressed size {uncompressed_len} exceeds the \
              {MAX_UNCOMPRESSED_PAGE_BYTES} byte cap; lower WriterOptions::row_group_size"
         )));

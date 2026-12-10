@@ -380,6 +380,7 @@ impl GeoCrs {
 
 /// Geometry edge interpolation (`columns.<col>.edges`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum Edges {
     /// Straight lines in the coordinate space (the default when `edges` is omitted).
     #[default]
@@ -943,10 +944,9 @@ impl GeoParquetSpatialIndex {
             .to_owned();
         let column = geo_meta.as_ref().and_then(|g| g.column(&column_name));
         if requested.is_some() && column.is_none() {
-            return Err(ParquetError::corrupt(
-                Stage::GeoMetadata,
-                format!("undeclared geometry column {column_name}"),
-            ));
+            return Err(ParquetError::UnknownColumn {
+                path: vec![column_name],
+            });
         }
         let bbox_cols = find_bbox_cols(meta, column.and_then(GeoColumnMeta::covering_bbox))
             .or_else(|| {

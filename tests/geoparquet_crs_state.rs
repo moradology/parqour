@@ -1,4 +1,4 @@
-//! External acceptance tests for GeoParquet 1.1 CRS states (issue #1232).
+//! External acceptance tests for GeoParquet 1.1 CRS states.
 #![cfg(all(feature = "geoparquet", feature = "writer"))]
 
 #[test]

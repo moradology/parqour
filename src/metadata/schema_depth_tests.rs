@@ -38,8 +38,8 @@ fn build_nested_schema_parquet(chain_len: usize) -> Vec<u8> {
 
 #[test]
 fn rejects_deeply_nested_20000_schema_chain_on_2mib_stack() {
-    // Issue #1181: 20,000-element chain (~60 KB footer) must fail cleanly with Format error
-    // without overflowing a 2 MiB Tokio-sized worker thread stack.
+    // A 20,000-element chain (~60 KB footer) must fail cleanly with a format error
+    // without overflowing a 2 MiB worker thread stack.
     let file = build_nested_schema_parquet(20_000);
     assert!(file.len() < 128 * 1024);
 

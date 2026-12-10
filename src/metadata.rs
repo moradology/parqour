@@ -131,17 +131,17 @@ wire_enum! {
 }
 
 impl CompressionCodec {
-    /// Lowercase codec name (`"uncompressed"`, `"snappy"`, ...).
+    /// Parquet codec name (`"UNCOMPRESSED"`, `"SNAPPY"`, ...), or `"unknown"` for an unrecognized ID.
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Uncompressed => "uncompressed",
-            Self::Snappy => "snappy",
-            Self::Gzip => "gzip",
-            Self::Brotli => "brotli",
-            Self::Lz4 => "lz4",
-            Self::Zstd => "zstd",
-            Self::Lz4Raw => "lz4_raw",
-            Self::Lzo => "lzo",
+            Self::Uncompressed => "UNCOMPRESSED",
+            Self::Snappy => "SNAPPY",
+            Self::Gzip => "GZIP",
+            Self::Brotli => "BROTLI",
+            Self::Lz4 => "LZ4",
+            Self::Zstd => "ZSTD",
+            Self::Lz4Raw => "LZ4_RAW",
+            Self::Lzo => "LZO",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -256,6 +256,7 @@ pub enum TimeUnit {
 
 /// Edge interpolation for a Parquet GEOGRAPHY column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum EdgeInterpolationAlgorithm {
     /// Spherical interpolation.
     Spherical,
@@ -1022,12 +1023,6 @@ impl FileMetaData {
             .rev()
             .filter(|(k, _)| k == key)
             .find_map(|(_, v)| v.as_deref())
-            .or_else(|| {
-                std::str::from_utf8(key)
-                    .ok()
-                    .and_then(|k| self.key_value_metadata.get(k))
-                    .map(String::as_bytes)
-            })
     }
 
     /// Per-leaf statistics sort orders as written; empty when the writer omitted them.
@@ -1087,7 +1082,7 @@ fn check_footer_len(meta_len: usize) -> Result<(), ParquetError> {
 /// Validate that a fetched footer buffer is exactly the `expected` length requested.
 pub(crate) fn check_fetched_footer_len(actual: usize, expected: u64) -> Result<(), ParquetError> {
     if actual as u64 != expected {
-        return Err(ParquetError::footer(format!(
+        return Err(ParquetError::invalid(format!(
             "fetched Parquet footer is {actual} bytes, expected exactly {expected}"
         )));
     }

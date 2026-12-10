@@ -81,6 +81,7 @@ pub fn encode_wkb_bbox_polygon(bbox: [f64; 4]) -> Vec<u8> {
 
 /// Failure to represent a geometry in the requested layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum WkbEncodeError {
     /// A count or the total encoded byte length exceeds its representation.
     #[error("WKB count or size overflow")]

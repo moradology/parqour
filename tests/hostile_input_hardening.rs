@@ -195,6 +195,7 @@ fn open_with_requires_exact_response_length() {
         let ReadError::Parquet(err) = err else {
             panic!("length mismatch is a Parquet error, not a fetch error");
         };
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
         assert!(err.to_string().contains("expected exactly"), "{err}");
     }
 }

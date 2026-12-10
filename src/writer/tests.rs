@@ -390,9 +390,9 @@ fn column_chunk_file_offset_is_zero_and_pages_are_checked() {
 
     // A page above the reader's value cap is rejected rather than written unreadably.
     let err = wrap_data_page_v1(8, &[0; 8], MAX_PAGE_VALUES + 1, Encoding::Plain).unwrap_err();
-    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
     let err = wrap_data_page_v1(usize::MAX, &[], 1, Encoding::Plain).unwrap_err();
-    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
     assert!(wrap_data_page_v1(8, &[0; 8], 2, Encoding::Plain).is_ok());
 
     let big = vec![0i32; MAX_PAGE_VALUES + 1];
@@ -403,7 +403,7 @@ fn column_chunk_file_offset_is_zero_and_pages_are_checked() {
             .with_row_group_size(NonZeroUsize::new(MAX_PAGE_VALUES + 1).unwrap()),
     )
     .unwrap_err();
-    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
 }
 
 #[cfg(feature = "geoparquet")]

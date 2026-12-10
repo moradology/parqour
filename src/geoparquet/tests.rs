@@ -543,9 +543,7 @@ fn only_selected_geometry_owns_its_covering() {
             }}),
         ] {
             geo["columns"]["geometry"]["covering"] = covering;
-            meta.key_value_metadata_raw.clear();
-            meta.key_value_metadata
-                .insert("geo".into(), geo.to_string());
+            set_geo_kv(&mut meta, geo.to_string());
             let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
             assert_eq!(index.bbox_cols(), None);
             assert!(!index.can_prune_row_group(0, query));
@@ -556,16 +554,19 @@ fn only_selected_geometry_owns_its_covering() {
         }
         if !flat {
             geo["columns"]["other"] = other.clone();
-            meta.key_value_metadata_raw.clear();
-            meta.key_value_metadata
-                .insert("geo".into(), geo.to_string());
+            set_geo_kv(&mut meta, geo.to_string());
             let index = GeoParquetSpatialIndex::for_column(&meta, "other").unwrap();
             assert!(index.crs_state().unwrap().is_wgs84());
             assert!(index.can_prune_row_group(0, query));
             assert!(index.can_prune_file(query));
             assert!(!index.can_prune_row_group(0, [80., 5., 80., 5.]));
             assert_eq!(find_bbox_cols_heuristic(&meta), None);
-            assert!(GeoParquetSpatialIndex::for_column(&meta, "absent").is_err());
+            assert_eq!(
+                GeoParquetSpatialIndex::for_column(&meta, "absent")
+                    .unwrap_err()
+                    .kind(),
+                crate::ErrorKind::NotFound
+            );
             let leaf = index.bbox_cols().unwrap().xmin;
             meta.leaves[leaf].max_rep_level = 1;
             assert!(
@@ -580,6 +581,13 @@ fn only_selected_geometry_owns_its_covering() {
     }
 }
 
+fn set_geo_kv(meta: &mut FileMetaData, geo: String) {
+    meta.key_value_metadata_raw.retain(|(k, _)| k != b"geo");
+    meta.key_value_metadata_raw
+        .push((b"geo".to_vec(), Some(geo.as_bytes().to_vec())));
+    meta.key_value_metadata.insert("geo".into(), geo);
+}
+
 #[test]
 fn schema_validation_checks_primary_and_root_scalar_wkb() {
     let mut builder = ParquetFixtureBuilder::new();
@@ -589,8 +597,8 @@ fn schema_validation_checks_primary_and_root_scalar_wkb() {
     ]);
     let (bytes, _) = builder.finish();
     let mut meta = parse_file_metadata(&bytes[4..bytes.len() - 8]).unwrap();
-    meta.key_value_metadata.insert(
-        "geo".into(),
+    set_geo_kv(
+        &mut meta,
         r#"{"primary_column":"geom","columns":{"geom":{"encoding":"WKB"}}}"#.into(),
     );
     let mut geo = parse_geo_metadata(&meta).unwrap().unwrap();
@@ -671,9 +679,13 @@ fn native_index_merges_and_queries_in_the_selected_crs() {
     assert!(geo.can_prune_file(greenwich));
     assert!(geo.can_prune_row_group(0, greenwich));
     // Make the native column secondary. Its native statistics still belong to it alone.
-    meta.key_value_metadata.insert("geo".into(), serde_json::json!({
-        "primary_column": "other", "columns": {"other": {"encoding": "WKB", "bbox": [0.,0.,0.,0.]}}
-    }).to_string());
+    set_geo_kv(
+        &mut meta,
+        serde_json::json!({
+            "primary_column": "other", "columns": {"other": {"encoding": "WKB", "bbox": [0.,0.,0.,0.]}}
+        })
+        .to_string(),
+    );
     assert!(
         !GeoParquetSpatialIndex::from_meta(&meta)
             .unwrap()
@@ -683,8 +695,8 @@ fn native_index_merges_and_queries_in_the_selected_crs() {
     assert_eq!(secondary.row_group_bounds(), geo.row_group_bounds());
     assert_eq!(secondary.file_bounds(), geo.file_bounds());
     for crs in [Value::Null, "EPSG:3857".into(), "EPSG:32610".into()] {
-        meta.key_value_metadata.insert(
-            "geo".into(),
+        set_geo_kv(
+            &mut meta,
             serde_json::json!({"columns":{"geometry":{"crs":crs}}}).to_string(),
         );
         let planar = GeoParquetSpatialIndex::from_meta(&meta).unwrap();

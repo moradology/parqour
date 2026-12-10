@@ -1,5 +1,5 @@
 //! Independent Parquet wide-integer, nullability, encoding, compression, and
-//! schema/validity parity tests (`Part of #1021`).
+//! schema/validity parity tests.
 //!
 //! Exercises [`ParquetFile::from_slice`], [`ParquetFile::plan`] and row-group decoding across:
 //! - Native `INT64` and `UINT64` wide integers above `2^53` (`9_007_199_254_740_993`,

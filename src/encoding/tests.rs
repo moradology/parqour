@@ -265,7 +265,7 @@ fn v1_bit_packed_levels_and_short_delta_count() {
 
 #[test]
 fn rejects_tiny_parquet_with_huge_page_num_values_and_rle_repeat_run() {
-    // Issue #1180: ~252-byte Parquet file with OPTIONAL BYTE_ARRAY column, huge page
+    // Crafted ~252-byte Parquet file with OPTIONAL BYTE_ARRAY column, huge page
     // num_values, and a single RLE repeat run of 1s (all non-null) with 0 value bytes.
     for &(rg_rows, col_vals, page_vals) in &[
         (1i64, 1i64, 1i32 << 27),             // page > column chunk remaining
@@ -423,7 +423,7 @@ fn rejects_delta_binary_packed_huge_total_count_and_invalid_headers() {
 
 #[test]
 fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
-    // Issue #1180 comment: `plen` from DELTA_BINARY_PACKED must be validated against
+    // `plen` from DELTA_BINARY_PACKED must be validated against
     // `prev.len()` BEFORE `Vec::with_capacity(plen + suf.len())`.
     let mut buf = Vec::new();
     // prefixes: [0, 1_000_000_000_000_000] (min_delta = 10^15, bw = 0)
@@ -458,7 +458,7 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
 
 #[test]
 fn rejects_plain_byte_array_and_fixed_len_oversized_counts() {
-    // Issue #1180 comment: dictionary / plain BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY
+    // Dictionary / plain BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY
     // must validate count against payload bytes (and reject flen == 0) before allocating.
     let err =
         decode_plain_values(PhysicalType::ByteArray, None, &[0u8; 16], 1_000_000).unwrap_err();
@@ -1019,8 +1019,8 @@ mod lz4_compat {
         assert_eq!(i32::from(CompressionCodec::Lz4), 5);
         assert_eq!(i32::from(CompressionCodec::Lz4Raw), 7);
         assert_ne!(CompressionCodec::Lz4, CompressionCodec::Lz4Raw);
-        assert_eq!(CompressionCodec::Lz4.as_str(), "lz4");
-        assert_eq!(CompressionCodec::Lz4Raw.as_str(), "lz4_raw");
+        assert_eq!(CompressionCodec::Lz4.as_str(), "LZ4");
+        assert_eq!(CompressionCodec::Lz4Raw.as_str(), "LZ4_RAW");
         let raw = sample(2000);
         let framed = hadoop_frame(&[&raw]);
         let block = lz4_flex::block::compress(&raw);

@@ -59,6 +59,7 @@ impl WkbKind {
 
 /// Structured error returned when decoding an ISO WKB / EWKB geometry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WkbDecodeError {
     /// Valid ISO WKB geometry type outside the supported simple-feature subset (`kind > 7`).
     UnsupportedType(String),
