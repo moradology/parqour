@@ -57,39 +57,6 @@ fn read_capped(
     }
 }
 
-/// Fill `dst` from `reader`, requiring exactly `dst.len()` bytes before EOF.
-#[cfg(feature = "zstd")]
-fn read_exact_into(
-    reader: &mut dyn std::io::Read,
-    dst: &mut [u8],
-    name: &str,
-) -> Result<(), ParquetError> {
-    let read = |reader: &mut dyn std::io::Read, buf: &mut [u8]| {
-        reader
-            .read(buf)
-            .map_err(|e| ParquetError::codec(format!("{name} decompress error: {e}")))
-    };
-    let mut filled = 0;
-    while filled < dst.len() {
-        match read(reader, &mut dst[filled..])? {
-            0 => {
-                return Err(ParquetError::codec(format!(
-                    "{name} decompress error: produced {filled} bytes, page header declares {}",
-                    dst.len()
-                )));
-            }
-            n => filled += n,
-        }
-    }
-    if read(reader, &mut [0])? != 0 {
-        return Err(ParquetError::codec(format!(
-            "{name} decompress error: output exceeds {} bytes",
-            dst.len()
-        )));
-    }
-    Ok(())
-}
-
 /// Decompress a raw Snappy block into exactly `dst.len()` bytes.
 #[cfg(feature = "snappy")]
 pub(crate) fn snappy_decompress_into(src: &[u8], dst: &mut [u8]) -> Result<(), ParquetError> {
@@ -170,9 +137,42 @@ pub(crate) fn zstd_decompress_into(
             "zstd decompress error: corrupt zstd frame header".into(),
         ));
     }
-    let mut frame = ruzstd::decoding::StreamingDecoder::new_with_decoder(src, &mut decoder.frame)
-        .map_err(|e| ParquetError::codec(format!("zstd decompress error: {e}")))?;
-    read_exact_into(&mut frame, dst, "zstd")
+    use ruzstd::decoding::BlockDecodingStrategy;
+    use std::io::Read;
+    let fail =
+        |e: &dyn std::fmt::Display| ParquetError::codec(format!("zstd decompress error: {e}"));
+    let frame = &mut decoder.frame;
+    // One frame, decoded block by block straight out of the reused decoder's buffer. Bytes
+    // after the frame are not decoded (as with a streaming read of the first frame).
+    let mut input = src;
+    frame.reset(&mut input).map_err(|e| fail(&e))?;
+    let mut filled = 0;
+    loop {
+        // Decode about what still fits (at least one block, at most 1 MiB per step), so a frame
+        // that inflates past the page buffers at most one step beyond its window.
+        let want = (dst.len() - filled).clamp(1, 1 << 20);
+        frame
+            .decode_blocks(&mut input, BlockDecodingStrategy::UptoBytes(want))
+            .map_err(|e| fail(&e))?;
+        filled += frame.read(&mut dst[filled..]).map_err(|e| fail(&e))?;
+        // `read` drains everything collectable into a non-full `dst`.
+        if frame.can_collect() > 0 {
+            return Err(ParquetError::codec(format!(
+                "zstd decompress error: output exceeds {} bytes",
+                dst.len()
+            )));
+        }
+        if frame.is_finished() {
+            break;
+        }
+    }
+    if filled != dst.len() {
+        return Err(ParquetError::codec(format!(
+            "zstd decompress error: produced {filled} bytes, page header declares {}",
+            dst.len()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "zstd"))]

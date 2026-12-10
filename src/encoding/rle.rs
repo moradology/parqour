@@ -54,14 +54,29 @@ impl<'a> RleRuns<'a> {
         self.len
     }
 
-    /// Feeds exactly `len` values to `on_run` in order, as non-empty runs.
+    /// Bit width of each value; bit-packed values are always below `1 << bit_width`.
+    pub(super) fn bit_width(&self) -> u8 {
+        self.bit_width
+    }
+
+    /// Feeds exactly `len` values to `on_run` in order.
     ///
     /// A zero bit width encodes only zeros and reads nothing from the source. Runs that extend
-    /// past `len` are truncated; runs whose bytes extend past the source are an error.
+    /// past `len` are truncated; runs whose bytes extend past the source are an error. A repeat
+    /// run with a zero count is still reported (as `count == 0`) so level decoding can range
+    /// check its value; literal batches are never empty.
     pub(super) fn for_each(
         self,
-        mut on_run: impl FnMut(Run<'_>) -> Result<(), ParquetError>,
+        on_run: impl FnMut(Run<'_>) -> Result<(), ParquetError>,
     ) -> Result<(), ParquetError> {
+        self.try_for_each(on_run)
+    }
+
+    /// [`Self::for_each`] with a caller-chosen error type, so a consumer can stop early.
+    pub(super) fn try_for_each<E: From<ParquetError>>(
+        self,
+        mut on_run: impl FnMut(Run<'_>) -> Result<(), E>,
+    ) -> Result<(), E> {
         if self.bit_width == 0 {
             return match self.len {
                 0 => Ok(()),
@@ -86,30 +101,69 @@ impl<'a> RleRuns<'a> {
                     .fold(0u32, |v, &b| (v << 8) | u32::from(b));
                 let count = run_len.min(remaining);
                 remaining -= count;
-                if count > 0 {
-                    on_run(Run::Repeat { value, count })?;
-                }
+                on_run(Run::Repeat { value, count })?;
             } else {
                 // `run_len` groups of 8 values; each group spans exactly `bw` bytes.
-                let (packed, rest) = run_len
+                let body = src;
+                let rest = run_len
                     .checked_mul(bw)
-                    .and_then(|n| src.split_at_checked(n))
+                    .and_then(|n| src.get(n..))
                     .ok_or_else(|| ParquetError::encoding("truncated bit-packed RLE run".into()))?;
                 src = rest;
                 let mut take = run_len.saturating_mul(8).min(remaining);
                 remaining -= take;
-                for chunk in packed.chunks(BATCH / 8 * bw) {
-                    if take == 0 {
-                        break;
-                    }
-                    let n = (chunk.len() / bw * 8).min(take);
-                    unpack(chunk, bw, &mut batch);
+                // Only the groups holding the `take` wanted values are unpacked. `body` runs on
+                // past this run, so most groups can be loaded as whole words straight from it.
+                let mut offset = 0;
+                while take > 0 {
+                    let n = take.min(BATCH);
+                    let groups = n.div_ceil(8);
+                    unpack(&body[offset..], groups, bw, &mut batch);
                     on_run(Run::Literal(&batch[..n]))?;
+                    offset += groups * bw;
                     take -= n;
                 }
             }
         }
         Ok(())
+    }
+
+    /// Whether the stream is exactly `0, 1, ..., len - 1`. Stops at the first value out of
+    /// place, so a non-identity stream usually costs only its first run.
+    pub(super) fn is_identity(self) -> Result<bool, ParquetError> {
+        enum Stop {
+            Mismatch,
+            Corrupt(ParquetError),
+        }
+        impl From<ParquetError> for Stop {
+            fn from(e: ParquetError) -> Self {
+                Self::Corrupt(e)
+            }
+        }
+        let mut next = 0usize;
+        let walk = self.try_for_each(|run| {
+            let in_place = match run {
+                Run::Repeat { count: 0, .. } => true,
+                Run::Repeat { value, count } => count == 1 && value as usize == next,
+                Run::Literal(batch) => batch
+                    .iter()
+                    .zip(next..)
+                    .all(|(&v, want)| v as usize == want),
+            };
+            if !in_place {
+                return Err(Stop::Mismatch);
+            }
+            next += match run {
+                Run::Repeat { count, .. } => count,
+                Run::Literal(batch) => batch.len(),
+            };
+            Ok(())
+        });
+        match walk {
+            Ok(()) => Ok(true),
+            Err(Stop::Mismatch) => Ok(false),
+            Err(Stop::Corrupt(e)) => Err(e),
+        }
     }
 }
 
@@ -131,6 +185,8 @@ pub(super) fn decode_levels_into(
             _ => Ok(()),
         }
     };
+    // The count comes from the page header, so only a bounded amount is reserved eagerly.
+    out.reserve(runs.len().min(super::EAGER_RESERVE_VALUES));
     let check = |level: u32| {
         if level > u32::from(max) {
             return Err(ParquetError::encoding(format!(
@@ -177,13 +233,14 @@ fn read_uleb128_u32(src: &mut &[u8]) -> Result<u32, ParquetError> {
     Ok(out)
 }
 
-/// Unpacks whole 8-value groups of `bit_width`-bit values (`1..=32`) from `packed` into `out`.
-/// `packed` holds at most `BATCH / 8` groups.
-fn unpack(packed: &[u8], bit_width: usize, out: &mut [u32; BATCH]) {
+/// Unpacks `groups` whole 8-value groups of `bit_width`-bit values (`1..=32`) from the start
+/// of `packed` into `out`. `packed` holds at least `groups * bit_width` bytes (anything after
+/// them is ignored), and `groups` is at most `BATCH / 8`.
+fn unpack(packed: &[u8], groups: usize, bit_width: usize, out: &mut [u32; BATCH]) {
     macro_rules! dispatch {
         ($($w:literal)*) => {
             match bit_width {
-                $($w => unpack_groups::<$w>(packed, out),)*
+                $($w => unpack_groups::<$w>(packed, groups, out),)*
                 _ => unreachable!("RLE bit width {bit_width} outside 1..=32"),
             }
         };
@@ -191,19 +248,63 @@ fn unpack(packed: &[u8], bit_width: usize, out: &mut [u32; BATCH]) {
     dispatch!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32);
 }
 
+/// Bytes read to unpack one group of `W`-bit values: a single `u64` (`W <= 8`) or `u128`
+/// (`W <= 16`) word, or for wider values one `u64` per value, the last starting at byte
+/// `7 * W / 8`.
+const fn window<const W: usize>() -> usize {
+    match W {
+        0..=8 => 8,
+        9..=16 => 16,
+        _ => 7 * W / 8 + 8,
+    }
+}
+
 /// Little-endian bit unpacking specialized per width so the shifts and masks are constants.
 #[inline(always)]
-fn unpack_groups<const W: usize>(packed: &[u8], out: &mut [u32]) {
-    let mask = (1u64 << W) - 1;
-    for (group, values) in packed.chunks_exact(W).zip(out.chunks_exact_mut(8)) {
-        // Value `j` lies in the 8-byte window at byte `j * W / 8`; zero padding keeps every
-        // window in bounds (the last one ends by byte 7 * 32 / 8 + 8 = 36).
+fn unpack_groups<const W: usize>(packed: &[u8], groups: usize, out: &mut [u32]) {
+    let need = window::<W>();
+    // Groups whose whole load window lies inside `packed` are read in place; the last few
+    // (at most `need / W + 1`) are copied into a zero-padded window first.
+    let direct = match packed.len().checked_sub(need) {
+        Some(slack) => (slack / W + 1).min(groups),
+        None => 0,
+    };
+    let mut values = out.chunks_exact_mut(8);
+    for (g, dst) in values.by_ref().take(direct).enumerate() {
+        unpack_group::<W>(&packed[g * W..][..need], dst);
+    }
+    for (g, dst) in (direct..groups).zip(values) {
         let mut padded = [0u8; 40];
-        padded[..W].copy_from_slice(group);
-        for (j, value) in values.iter_mut().enumerate() {
+        padded[..W].copy_from_slice(&packed[g * W..][..W]);
+        unpack_group::<W>(&padded[..need], dst);
+    }
+}
+
+/// The first `N` bytes of `bytes`; always `Some` for the in-bounds windows used here.
+#[inline(always)]
+fn load<const N: usize>(bytes: &[u8]) -> Option<[u8; N]> {
+    bytes.first_chunk::<N>().copied()
+}
+
+/// Unpacks the 8 values of one group from `window` (`window::<W>()` bytes, group first).
+#[inline(always)]
+fn unpack_group<const W: usize>(window: &[u8], dst: &mut [u32]) {
+    let mask = (1u64 << W) - 1;
+    if W <= 8 {
+        let word = load::<8>(window).map_or(0, u64::from_le_bytes);
+        for (j, v) in dst.iter_mut().enumerate() {
+            *v = ((word >> (j * W)) & mask) as u32;
+        }
+    } else if W <= 16 {
+        let word = load::<16>(window).map_or(0, u128::from_le_bytes);
+        for (j, v) in dst.iter_mut().enumerate() {
+            *v = ((word >> (j * W)) as u64 & mask) as u32;
+        }
+    } else {
+        for (j, v) in dst.iter_mut().enumerate() {
             let bit = j * W;
-            let word = u64::from_le_bytes(std::array::from_fn(|k| padded[bit / 8 + k]));
-            *value = ((word >> (bit % 8)) & mask) as u32;
+            let word = load::<8>(&window[bit / 8..]).map_or(0, u64::from_le_bytes);
+            *v = ((word >> (bit % 8)) & mask) as u32;
         }
     }
 }

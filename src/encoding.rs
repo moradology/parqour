@@ -20,6 +20,9 @@ pub const DEFAULT_MAX_COLUMN_BYTES: usize = 512 * 1024 * 1024;
 pub const MAX_PAGE_VALUES: usize = 4 * 1024 * 1024;
 /// Maximum number of values allowed in a single Parquet column chunk.
 pub const MAX_COLUMN_CHUNK_VALUES: usize = 16 * 1024 * 1024;
+/// Most values' worth of storage reserved from a page header's (unverified) value count before
+/// any of them is decoded or charged; larger pages grow as they decode.
+const EAGER_RESERVE_VALUES: usize = 1 << 16;
 
 /// Cancellation callback: returns `true` once the work should stop.
 pub(crate) type CancelFn<'a> = Option<&'a (dyn Fn() -> bool + Sync)>;
@@ -337,8 +340,14 @@ fn extend_dict_fixed<T: Copy>(
         indices.len().saturating_mul(std::mem::size_of::<T>()),
         max_column_bytes,
     )?;
+    dst.reserve(indices.len());
+    // Bit-packed indices are below `1 << bit_width`; when the dictionary covers that whole
+    // range no literal batch can be out of bounds, so the per-batch scan is skipped.
+    let literals_in_range = 1u64 << indices.bit_width() <= dict.len() as u64;
     indices.for_each(|run| {
         match run {
+            // Like `main`, a zero-length run selects nothing and is not looked up.
+            Run::Repeat { count: 0, .. } => {}
             Run::Repeat { value, count } => {
                 let entry = *dict
                     .get(value as usize)
@@ -346,10 +355,12 @@ fn extend_dict_fixed<T: Copy>(
                 dst.extend(std::iter::repeat_n(entry, count));
             }
             Run::Literal(batch) => {
-                // One bounds check per batch keeps the gather loop tight.
-                let highest = batch.iter().copied().max().unwrap_or(0);
-                if highest as usize >= dict.len() {
-                    return Err(dict_oob(highest, dict.len()));
+                if !literals_in_range {
+                    // One bounds check per batch keeps the gather loop tight.
+                    let highest = batch.iter().copied().max().unwrap_or(0);
+                    if highest as usize >= dict.len() {
+                        return Err(dict_oob(highest, dict.len()));
+                    }
                 }
                 dst.extend(batch.iter().map(|&i| dict[i as usize]));
             }
@@ -358,10 +369,55 @@ fn extend_dict_fixed<T: Copy>(
     })
 }
 
-/// Appends the binary dictionary entries selected by `indices`.
-///
-/// A first pass validates every index and measures the output, so admission, the page cap and
-/// the column budget are all enforced before the single copying pass.
+/// Per-page charging for dictionary-expanded binary values. Every run of output is charged
+/// before it is copied, in a fixed order: the page cap on the running page total, then the
+/// column budget, then pool admission. The run that takes a page past the cap is therefore
+/// reported as [`ParquetError::LimitExceeded`] before the column budget or the pool is charged
+/// for it.
+struct ByteExpansion<'p, 'r> {
+    admission: &'p mut Admission<'r>,
+    decoded_bytes: &'p mut usize,
+    max_column_bytes: usize,
+    /// Encoded page bytes credited against admission (they are already accounted for).
+    encoded_len: usize,
+    /// Value bytes charged so far for this page.
+    page_bytes: usize,
+}
+
+impl ByteExpansion<'_, '_> {
+    /// Charges `bytes` of values and `count` offsets. Admission grows by the same total as one
+    /// `charge_expansion(page_bytes, encoded_len)` for the whole page.
+    fn charge(&mut self, bytes: usize, count: usize) -> Result<(), ParquetError> {
+        let before = self.page_bytes;
+        let after = before.saturating_add(bytes);
+        if after > MAX_UNCOMPRESSED_PAGE_BYTES {
+            return Err(dict_page_too_large());
+        }
+        charge_decoded_bytes(
+            self.decoded_bytes,
+            bytes.saturating_add(count.saturating_mul(4)),
+            self.max_column_bytes,
+        )?;
+        let uncovered = |n: usize| n.saturating_sub(self.encoded_len) as u64;
+        self.admission
+            .charge_extra((uncovered(after) - uncovered(before)).saturating_mul(2))?;
+        self.page_bytes = after;
+        Ok(())
+    }
+}
+
+fn dict_page_too_large() -> ParquetError {
+    ParquetError::LimitExceeded(format!(
+        "Parquet dictionary-decoded BYTE_ARRAY page exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
+    ))
+}
+
+/// Dictionary entries up to this long are copied as one fixed-size window.
+const SHORT_ENTRY: usize = 16;
+
+/// Appends the binary dictionary entries selected by `indices` in one pass. Each run (a repeat,
+/// or a literal batch of at most 256 indices) is validated and measured, then charged through
+/// [`ByteExpansion::charge`], then copied.
 fn extend_dict_bytes(
     dst: &mut ByteArrayBuffer,
     dict: &ByteArrayBuffer,
@@ -372,46 +428,184 @@ fn extend_dict_bytes(
     encoded_len: usize,
 ) -> Result<(), ParquetError> {
     let oob = |i: u32| dict_oob(i, dict.len());
-    let entry = |i: u32| dict.get(i as usize).ok_or_else(|| oob(i));
-    let entry_len = |i: u32| dict.value_len(i as usize).ok_or_else(|| oob(i));
-    let mut bytes = 0usize;
-    indices.for_each(|run| {
-        let run_bytes = match run {
-            Run::Repeat { value, count } => entry_len(value)?.saturating_mul(count),
-            Run::Literal(batch) => batch.iter().try_fold(0usize, |sum, &i| {
-                Ok::<_, ParquetError>(sum.saturating_add(entry_len(i)?))
-            })?,
-        };
-        bytes = bytes.saturating_add(run_bytes);
-        Ok(())
-    })?;
-    admission.charge_expansion(bytes, encoded_len)?;
-    if bytes > MAX_UNCOMPRESSED_PAGE_BYTES {
-        return Err(ParquetError::LimitExceeded(format!(
-            "Parquet dictionary-decoded BYTE_ARRAY page exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
-        )));
-    }
-    charge_decoded_bytes(
+    let mut charges = ByteExpansion {
+        admission,
         decoded_bytes,
-        bytes.saturating_add(indices.len().saturating_mul(4)),
         max_column_bytes,
-    )?;
-    // The final offset bounds every intermediate one.
-    dst.end_after(bytes)?;
-    dst.data.reserve(bytes);
-    dst.offsets.reserve(indices.len());
+        encoded_len,
+        page_bytes: 0,
+    };
+    // Low-cardinality string dictionaries often hold entries of one length.
+    macro_rules! uniform {
+        ($($n:literal)*) => {
+            match uniform_entry_len(dict, indices.len()) {
+                $(Some($n) => return extend_dict_uniform::<$n>(dst, dict, indices, charges),)*
+                _ => {}
+            }
+        };
+    }
+    uniform!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16);
+    // For a dictionary of short entries, a zero-padded copy lets every entry be read as one
+    // `SHORT_ENTRY`-byte window. It is only made when it is no larger than the page's
+    // short-entry output, so its cost is amortized.
+    let padded = (dict.data.len() <= SHORT_ENTRY.saturating_mul(dict.len())
+        && dict.data.len() <= SHORT_ENTRY.saturating_mul(indices.len()))
+    .then(|| {
+        let mut padded = Vec::with_capacity(dict.data.len() + SHORT_ENTRY);
+        padded.extend_from_slice(&dict.data);
+        padded.resize(dict.data.len() + SHORT_ENTRY, 0);
+        padded
+    });
+    // Offsets are charged per run, so only a bounded number is reserved up front.
+    dst.offsets.reserve(indices.len().min(EAGER_RESERVE_VALUES));
     indices.for_each(|run| {
         match run {
-            Run::Repeat { value, count } => dst.push_repeated(entry(value)?, count),
+            Run::Repeat { count: 0, .. } => {}
+            Run::Repeat { value, count } => {
+                let entry = dict.get(value as usize).ok_or_else(|| oob(value))?;
+                let bytes = entry.len().saturating_mul(count);
+                charges.charge(bytes, count)?;
+                dst.end_after(bytes)?;
+                match &padded {
+                    // Short runs of short values: fixed-size stores beat doubling copies.
+                    Some(padded) if entry.len() <= SHORT_ENTRY && bytes <= 1024 => {
+                        let entries = std::iter::repeat_n(value as usize, count);
+                        push_short_entries(dst, padded, &dict.offsets, entries, bytes);
+                    }
+                    _ => dst.push_repeated(entry, count),
+                }
+            }
             Run::Literal(batch) => {
-                for &i in batch {
-                    dst.data.extend_from_slice(entry(i)?);
-                    dst.offsets.push(dst.data.len() as u32);
+                let (bytes, longest) =
+                    batch.iter().try_fold((0usize, 0usize), |(sum, hi), &i| {
+                        let len = dict.value_len(i as usize).ok_or_else(|| oob(i))?;
+                        Ok::<_, ParquetError>((sum + len, hi.max(len)))
+                    })?;
+                charges.charge(bytes, batch.len())?;
+                // The final offset bounds every intermediate one.
+                dst.end_after(bytes)?;
+                match &padded {
+                    Some(padded) if longest <= SHORT_ENTRY => {
+                        let entries = batch.iter().map(|&i| i as usize);
+                        push_short_entries(dst, padded, &dict.offsets, entries, bytes);
+                    }
+                    _ => {
+                        dst.data.reserve(bytes);
+                        let (data, offsets) = (&dict.data, &dict.offsets);
+                        for &i in batch {
+                            let i = i as usize;
+                            let entry = &data[offsets[i] as usize..offsets[i + 1] as usize];
+                            dst.data.extend_from_slice(entry);
+                            dst.offsets.push(dst.data.len() as u32);
+                        }
+                    }
                 }
             }
         }
         Ok(())
     })
+}
+
+/// The length shared by every entry of a non-empty `dict`, if any. Only checked when the page
+/// selects at least as many values as the dictionary holds, so the scan is amortized.
+fn uniform_entry_len(dict: &ByteArrayBuffer, page_values: usize) -> Option<usize> {
+    let first = dict.value_len(0)?;
+    (dict.len() <= page_values
+        && dict
+            .offsets
+            .windows(2)
+            .all(|w| (w[1] - w[0]) as usize == first))
+    .then_some(first)
+}
+
+/// [`extend_dict_bytes`] for a dictionary whose entries are all `L` bytes: no lengths to
+/// measure, arithmetic offsets, and constant-size copies.
+fn extend_dict_uniform<const L: usize>(
+    dst: &mut ByteArrayBuffer,
+    dict: &ByteArrayBuffer,
+    indices: RleRuns<'_>,
+    mut charges: ByteExpansion<'_, '_>,
+) -> Result<(), ParquetError> {
+    let table = dict.data.as_chunks::<L>().0;
+    let oob = |i: u32| dict_oob(i, table.len());
+    dst.offsets.reserve(indices.len().min(EAGER_RESERVE_VALUES));
+    // Grows the column by `count` entries, returning their (zeroed) storage to fill.
+    fn append<const L: usize>(dst: &mut ByteArrayBuffer, count: usize) -> &mut [[u8; L]] {
+        let base = dst.data.len();
+        dst.offsets
+            .extend((1..=count).map(|k| (base + k * L) as u32));
+        dst.data.resize(base + L * count, 0);
+        dst.data[base..].as_chunks_mut::<L>().0
+    }
+    indices.for_each(|run| {
+        match run {
+            Run::Repeat { count: 0, .. } => {}
+            Run::Repeat { value, count } => {
+                let entry = table.get(value as usize).ok_or_else(|| oob(value))?;
+                let bytes = L * count;
+                charges.charge(bytes, count)?;
+                dst.end_after(bytes)?;
+                if bytes <= 1024 {
+                    append::<L>(dst, count).fill(*entry);
+                } else {
+                    dst.push_repeated(entry, count);
+                }
+            }
+            Run::Literal(batch) => {
+                let highest = batch.iter().copied().max().unwrap_or(0);
+                if highest as usize >= table.len() {
+                    return Err(oob(highest));
+                }
+                let bytes = L * batch.len();
+                charges.charge(bytes, batch.len())?;
+                dst.end_after(bytes)?;
+                for (out, &i) in append::<L>(dst, batch.len()).iter_mut().zip(batch) {
+                    *out = table[i as usize];
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Appends dictionary entries (validated indices into `offsets`, each at most `SHORT_ENTRY`
+/// bytes, `bytes` in total) by copying a fixed `SHORT_ENTRY`-byte window of `padded` per entry
+/// into `SHORT_ENTRY` bytes of slack past the output, which is then truncated away.
+fn push_short_entries(
+    dst: &mut ByteArrayBuffer,
+    padded: &[u8],
+    offsets: &[u32],
+    entries: impl Iterator<Item = usize>,
+    bytes: usize,
+) {
+    let start = dst.data.len();
+    dst.data.resize(start + bytes + SHORT_ENTRY, 0);
+    let out = &mut dst.data[start..];
+    let mut pos = 0;
+    for i in entries {
+        let from = offsets[i] as usize;
+        out[pos..pos + SHORT_ENTRY].copy_from_slice(&padded[from..from + SHORT_ENTRY]);
+        pos += offsets[i + 1] as usize - from;
+        dst.offsets.push((start + pos) as u32);
+    }
+    dst.data.truncate(start + bytes);
+}
+
+/// Moves a binary dictionary into an empty column when the final page selects every entry
+/// exactly once, in order (writers often dictionary-encode unique strings that way). Returns
+/// `Ok(false)` without charging anything when the indices are not the identity.
+fn take_identity_dict(
+    dst: &mut ByteArrayBuffer,
+    dict: &mut ByteArrayBuffer,
+    indices: RleRuns<'_>,
+    mut charges: ByteExpansion<'_, '_>,
+) -> Result<bool, ParquetError> {
+    if !dst.is_empty() || indices.len() != dict.len() || !indices.is_identity()? {
+        return Ok(false);
+    }
+    charges.charge(dict.data.len(), dict.len())?;
+    std::mem::swap(dst, dict);
+    Ok(true)
 }
 
 /// Interpret a legacy INT96 timestamp as Unix nanoseconds. Returns `None` for
@@ -993,6 +1187,13 @@ pub(crate) fn decode_column_chunk(
 
     let mut pos = 0usize;
     let total_target = column_value_count(col_meta.num_values)?;
+    reserve_column(
+        leaf,
+        total_target,
+        [&mut def_levels, &mut rep_levels],
+        &mut values,
+        admission.reserved.min(max_column_bytes as u64),
+    );
 
     let mut out = PageOut {
         def_levels: &mut def_levels,
@@ -1113,6 +1314,7 @@ pub(crate) fn decode_column_chunk(
                 encoding,
             } => {
                 validate_data_page_num_values("data page", num_values, total_target, *out.slots)?;
+                let final_page = *out.slots + num_values == total_target;
                 let mut cur = pages.decompress(
                     col_meta.codec,
                     compressed_slice,
@@ -1131,7 +1333,8 @@ pub(crate) fn decode_column_chunk(
                         def_bytes,
                         val_bytes: cur,
                     },
-                    dict.as_ref(),
+                    dict.as_mut(),
+                    final_page,
                     &mut out,
                 )?;
             }
@@ -1143,6 +1346,7 @@ pub(crate) fn decode_column_chunk(
                 is_compressed,
             } => {
                 validate_data_page_num_values("DataPageV2", num_values, total_target, *out.slots)?;
+                let final_page = *out.slots + num_values == total_target;
                 let lvl_end = rep_levels_byte_len
                     .checked_add(def_levels_byte_len)
                     .filter(|&e| e <= compressed_slice.len())
@@ -1185,7 +1389,8 @@ pub(crate) fn decode_column_chunk(
                         def_bytes,
                         val_bytes: val_raw,
                     },
-                    dict.as_ref(),
+                    dict.as_mut(),
+                    final_page,
                     &mut out,
                 )?;
             }
@@ -1210,6 +1415,40 @@ pub(crate) fn decode_column_chunk(
         })?;
     column.repeated_def_level = leaf.repeated_def_level;
     Ok(column)
+}
+
+/// Sizes the level and fixed-width value vectors for the column's declared `total_target`
+/// slots up front, sparing multi-page columns repeated regrowth, but only when that storage is
+/// within `limit`: the working memory already admitted for the column (and its byte budget).
+/// A footer that over-declares values therefore cannot allocate beyond what was admitted.
+fn reserve_column(
+    leaf: &LeafColumn,
+    total_target: usize,
+    [def, rep]: [&mut Vec<u16>; 2],
+    values: &mut TypedValues,
+    limit: u64,
+) {
+    let levels = usize::from(leaf.max_def_level > 0) + usize::from(leaf.max_rep_level > 0);
+    // Binary columns reserve only their 4-byte offsets.
+    let per_slot = 2 * levels + values.fixed_width().unwrap_or(4);
+    if total_target.saturating_mul(per_slot) as u64 > limit {
+        return;
+    }
+    if leaf.max_def_level > 0 {
+        def.reserve(total_target);
+    }
+    if leaf.max_rep_level > 0 {
+        rep.reserve(total_target);
+    }
+    match values {
+        TypedValues::Boolean(v) => v.reserve(total_target),
+        TypedValues::Int32(v) => v.reserve(total_target),
+        TypedValues::Int64(v) => v.reserve(total_target),
+        TypedValues::Int96(v) => v.reserve(total_target),
+        TypedValues::Float(v) => v.reserve(total_target),
+        TypedValues::Double(v) => v.reserve(total_target),
+        TypedValues::ByteArray(v) => v.offsets.reserve(total_target),
+    }
 }
 
 fn check_page_size(uncompressed_len: usize) -> Result<(), ParquetError> {
@@ -1272,7 +1511,12 @@ impl PageDecompressor {
 /// The first `len` bytes of `scratch`, growing (never shrinking) it as needed. Decoders must
 /// fill the whole slice, so bytes left over from an earlier, larger page are never exposed.
 fn page_buffer(scratch: &mut Vec<u8>, len: usize) -> &mut [u8] {
-    if scratch.len() < len {
+    if scratch.capacity() < len {
+        // Growing past capacity: a fresh zeroed allocation can take demand-zero pages from the
+        // OS instead of eagerly writing zeros the decoder is about to overwrite anyway, and the
+        // old contents need not be copied.
+        *scratch = vec![0; len];
+    } else if scratch.len() < len {
         scratch.resize(len, 0);
     }
     &mut scratch[..len]
@@ -1319,8 +1563,9 @@ fn decode_page_values(
     encoding: Encoding,
     src: &[u8],
     non_null: usize,
-    dict: Option<&TypedValues>,
+    dict: Option<&mut TypedValues>,
     page: &mut PageOut<'_, '_>,
+    final_page: bool,
 ) -> Result<(), ParquetError> {
     let out = &mut *page.values;
     let decoded_bytes = &mut *page.decoded_bytes;
@@ -1370,6 +1615,22 @@ fn decode_page_values(
                 .split_first()
                 .ok_or_else(|| ParquetError::encoding("empty RLE dictionary page".into()))?;
             let indices = RleRuns::new(indices, bit_width, non_null)?;
+            // Nothing reads the dictionary after the column's last page, so it can be moved.
+            if final_page
+                && let (TypedValues::ByteArray(dst), TypedValues::ByteArray(entries)) =
+                    (&mut *page.values, &mut *dict_vals)
+            {
+                let charges = ByteExpansion {
+                    admission: page.admission,
+                    decoded_bytes: page.decoded_bytes,
+                    max_column_bytes: page.max_column_bytes,
+                    encoded_len: src.len(),
+                    page_bytes: 0,
+                };
+                if take_identity_dict(dst, entries, indices, charges)? {
+                    return Ok(());
+                }
+            }
             extend_from_dict(dict_vals, indices, src.len(), page)
         }
         Encoding::Rle => {
@@ -1632,7 +1893,8 @@ fn decode_and_append_data_page(
     encoding: Encoding,
     num_values: usize,
     slices: DataPageSlices<'_>,
-    dict: Option<&TypedValues>,
+    dict: Option<&mut TypedValues>,
+    final_page: bool,
     out: &mut PageOut<'_, '_>,
 ) -> Result<(), ParquetError> {
     let max_non_null = max_encodable_values(
@@ -1657,7 +1919,15 @@ fn decode_and_append_data_page(
     if let Some(levels) = slices.rep_bytes {
         levels.decode_into(leaf.max_rep_level, num_values, None, out.rep_levels)?;
     }
-    decode_page_values(leaf, encoding, slices.val_bytes, non_null, dict, out)?;
+    decode_page_values(
+        leaf,
+        encoding,
+        slices.val_bytes,
+        non_null,
+        dict,
+        out,
+        final_page,
+    )?;
     // All-null delta pages preserve the preceding delta history, if any.
     out.carry_delta = out.legacy_delta
         && encoding == Encoding::DeltaByteArray
@@ -1714,6 +1984,29 @@ fn decode_plain_bytes<'a>(
             }
             let mut cost = min_need;
             check_byte_budget(cost, budget)?;
+            // Every value's bytes come from `src`, so `count` offsets and at most
+            // `src.len() - 4 * count` payload bytes cover the whole page.
+            let payload = (src.len() - min_need).min(budget - cost);
+            out.offsets.reserve(count);
+            out.data.reserve(payload);
+            // When all of `src` fits the budget and the offset range, no prefix of it can
+            // exceed either, so the per-value checks reduce to bounds checks.
+            if src.len() <= budget && out.end_after(src.len()).is_ok() {
+                for _ in 0..count {
+                    let (len_bytes, rest) = src.split_first_chunk::<4>().ok_or_else(|| {
+                        ParquetError::encoding("truncated PLAIN BYTE_ARRAY len".into())
+                    })?;
+                    let (value, rest) = rest
+                        .split_at_checked(u32::from_le_bytes(*len_bytes) as usize)
+                        .ok_or_else(|| {
+                            ParquetError::encoding("truncated PLAIN BYTE_ARRAY body".into())
+                        })?;
+                    out.data.extend_from_slice(value);
+                    out.offsets.push(out.data.len() as u32);
+                    src = rest;
+                }
+                return Ok(src);
+            }
             for _ in 0..count {
                 let Some(len_bytes) = src.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
                     return Err(ParquetError::encoding(

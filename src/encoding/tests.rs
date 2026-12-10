@@ -1068,7 +1068,10 @@ mod page_integrity {
     use crate::test_support::{
         codecs::compress,
         fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder},
-        pages::wrap_data_page_v1,
+        pages::{
+            encode_rle_bits, encode_v1_def_levels, wrap_data_page_v1, wrap_data_page_v2,
+            wrap_dict_page,
+        },
     };
 
     fn single_chunk(
@@ -1239,6 +1242,190 @@ mod page_integrity {
                     );
                 }
             }
+        }
+    }
+
+    /// A PLAIN `BYTE_ARRAY` dictionary page, compressed with `codec`.
+    fn strings_dict_page(entries: &[String], codec: CompressionCodec) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for e in entries {
+            raw.extend((e.len() as u32).to_le_bytes());
+            raw.extend(e.as_bytes());
+        }
+        wrap_dict_page(
+            raw.len(),
+            &compress(&raw, codec),
+            entries.len(),
+            Encoding::Plain,
+        )
+    }
+
+    /// `RLE_DICTIONARY` values: the bit width, then one bit-packed run.
+    fn dict_indices(indices: &[u32], width: usize) -> Vec<u8> {
+        let mut out = vec![width as u8];
+        crate::encoding::rle::tests::packed_run(indices, width, &mut out);
+        out
+    }
+
+    /// An optional-column V1 page: levels and indices compressed together.
+    fn v1_dict_page(present: &[bool], indices: &[u32], codec: CompressionCodec) -> Vec<u8> {
+        let mut raw = encode_v1_def_levels(present);
+        raw.extend(dict_indices(indices, 10));
+        let comp = compress(&raw, codec);
+        wrap_data_page_v1(raw.len(), &comp, present.len(), Encoding::RleDictionary).0
+    }
+
+    /// An optional-column V2 page whose indices are stored compressed or not.
+    fn v2_dict_page(
+        present: &[bool],
+        indices: &[u32],
+        codec: CompressionCodec,
+        is_compressed: bool,
+    ) -> Vec<u8> {
+        let values = dict_indices(indices, 10);
+        let stored = if is_compressed {
+            compress(&values, codec)
+        } else {
+            values.clone()
+        };
+        let nulls = present.iter().filter(|&&p| !p).count();
+        wrap_data_page_v2(
+            present.len(),
+            nulls,
+            present.len(),
+            Encoding::RleDictionary,
+            &encode_rle_bits(present),
+            &stored,
+            values.len(),
+            is_compressed,
+        )
+    }
+
+    fn codecs() -> Vec<CompressionCodec> {
+        vec![
+            CompressionCodec::Uncompressed,
+            #[cfg(feature = "snappy")]
+            CompressionCodec::Snappy,
+            #[cfg(feature = "zstd")]
+            CompressionCodec::Zstd,
+        ]
+    }
+
+    fn decode_strings(bytes: &[u8]) -> Result<Vec<Option<String>>, ParquetError> {
+        let file = ParquetFile::from_slice(bytes)?;
+        file.plan(0, &[0])?
+            .admit(&Unbounded)?
+            .decode_file_bytes(bytes, &DecodeOptions::default())?
+            .take(0)
+            .unwrap()
+            .into_flat_strings()
+    }
+
+    /// Slots of `present`, filled from `indices` into `entries` in order.
+    fn expected(entries: &[String], present: &[bool], indices: &[u32]) -> Vec<Option<String>> {
+        let mut next = indices.iter();
+        present
+            .iter()
+            .map(|&p| p.then(|| entries[*next.next().unwrap() as usize].clone()))
+            .collect()
+    }
+
+    #[test]
+    fn identity_dictionary_pages_decode_like_any_other() {
+        let entries: Vec<String> = (0..600).map(|i| format!("unique text #{i}")).collect();
+        let n = entries.len() as u32;
+        let ident: Vec<u32> = (0..n).collect();
+        let mut swapped = ident.clone();
+        swapped.swap(598, 599);
+        // Every 7th slot is null, so 700 slots hold the 600 values.
+        let present: Vec<bool> = (0..700).map(|i| i % 7 != 3).collect();
+        let all = vec![true; 600];
+        for codec in codecs() {
+            let dict = strings_dict_page(&entries, codec);
+            // (pages after the dictionary, slots, every index in order)
+            type Case = (Vec<Vec<u8>>, Vec<bool>, Vec<u32>);
+            let cases: Vec<Case> = vec![
+                // One final page using each entry once, in order: the dictionary is moved.
+                (
+                    vec![v1_dict_page(&all, &ident, codec)],
+                    all.clone(),
+                    ident.clone(),
+                ),
+                (
+                    vec![v1_dict_page(&present, &ident, codec)],
+                    present.clone(),
+                    ident.clone(),
+                ),
+                (
+                    vec![v2_dict_page(&present, &ident, codec, true)],
+                    present.clone(),
+                    ident.clone(),
+                ),
+                // Out of order by one swap at the end: decoded through the dictionary.
+                (
+                    vec![v1_dict_page(&all, &swapped, codec)],
+                    all.clone(),
+                    swapped.clone(),
+                ),
+                // The identity split over two pages: the last page alone is not the identity
+                // and the column is no longer empty.
+                (
+                    vec![
+                        v1_dict_page(&all[..250], &ident[..250], codec),
+                        v2_dict_page(&all[250..], &ident[250..], codec, false),
+                    ],
+                    all.clone(),
+                    ident.clone(),
+                ),
+            ];
+            for (i, (pages, slots, indices)) in cases.into_iter().enumerate() {
+                let pages: Vec<Vec<u8>> = std::iter::once(dict.clone()).chain(pages).collect();
+                let rows = slots.len();
+                let bytes = single_chunk(&pages, rows, Encoding::RleDictionary, codec, None, true);
+                assert_eq!(
+                    decode_strings(&bytes).unwrap(),
+                    expected(&entries, &slots, &indices),
+                    "{codec} case {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v2_pages_mix_compressed_and_stored_values_through_one_decompressor() {
+        let entries: Vec<String> = (0..40).map(|i| "x".repeat(i * 37 % 300)).collect();
+        // Pages alternate compressed and stored values, growing and shrinking the shared
+        // decompression buffer, with V1 pages in between.
+        let shapes: [(usize, Option<bool>); 6] = [
+            (500, Some(true)),
+            (3, Some(false)),
+            (2000, Some(true)),
+            (1, None),
+            (64, Some(false)),
+            (900, Some(true)),
+        ];
+        for codec in codecs() {
+            let mut pages = vec![strings_dict_page(&entries, codec)];
+            let (mut slots, mut indices) = (Vec::new(), Vec::new());
+            for (k, &(len, v2)) in shapes.iter().enumerate() {
+                let present: Vec<bool> = (0..len).map(|i| (i + k) % 5 != 0).collect();
+                let idx: Vec<u32> = (0..present.iter().filter(|&&p| p).count())
+                    .map(|i| ((i * 13 + k) % entries.len()) as u32)
+                    .collect();
+                pages.push(match v2 {
+                    Some(compressed) => v2_dict_page(&present, &idx, codec, compressed),
+                    None => v1_dict_page(&present, &idx, codec),
+                });
+                slots.extend(present);
+                indices.extend(idx);
+            }
+            let rows = slots.len();
+            let bytes = single_chunk(&pages, rows, Encoding::RleDictionary, codec, None, true);
+            assert_eq!(
+                decode_strings(&bytes).unwrap(),
+                expected(&entries, &slots, &indices),
+                "{codec}"
+            );
         }
     }
 

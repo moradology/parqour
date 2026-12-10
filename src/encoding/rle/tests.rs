@@ -42,13 +42,12 @@ pub(crate) fn repeat_run(value: u32, count: u32, width: usize, out: &mut Vec<u8>
     out.extend(&value.to_le_bytes()[..width.div_ceil(8)]);
 }
 
-/// Decodes through `for_each`, also checking that runs are never empty.
+/// Decodes through `for_each`, also checking that literal batches are never empty.
 fn collect(src: &[u8], width: u8, len: usize) -> Result<Vec<u32>, ParquetError> {
     let mut out = Vec::new();
     RleRuns::new(src, width, len)?.for_each(|run| {
         match run {
             Run::Repeat { value, count } => {
-                assert!(count > 0, "empty repeat run");
                 out.extend(std::iter::repeat_n(value, count));
             }
             Run::Literal(batch) => {
@@ -133,7 +132,7 @@ fn repeat_runs_use_little_endian_value_bytes() {
 }
 
 #[test]
-fn mixed_runs_stop_at_len_and_skip_empty_repeats() {
+fn mixed_runs_stop_at_len_and_expand_empty_repeats_to_nothing() {
     let mut src = Vec::new();
     repeat_run(3, 4, 3, &mut src);
     repeat_run(6, 0, 3, &mut src); // empty run: contributes nothing
@@ -229,4 +228,95 @@ fn level_cap_is_checked_before_a_repeat_is_expanded() {
         decode_levels_into(runs, 1, Some(16), &mut Vec::new()),
         Ok(16)
     );
+}
+
+#[test]
+fn empty_repeat_runs_are_reported_and_range_checked() {
+    // A zero-length repeat run still carries a value; like `main`, level decoding rejects
+    // one above the schema maximum even though it contributes no levels.
+    let mut src = Vec::new();
+    repeat_run(3, 0, 2, &mut src);
+    repeat_run(1, 4, 2, &mut src);
+    let mut seen = Vec::new();
+    RleRuns::new(&src, 2, 4)
+        .unwrap()
+        .for_each(|run| {
+            if let Run::Repeat { value, count } = run {
+                seen.push((value, count));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, [(3, 0), (1, 4)]);
+
+    let runs = RleRuns::new(&src, 2, 4).unwrap();
+    let err = decode_levels_into(runs, 2, None, &mut Vec::new()).unwrap_err();
+    assert!(err.to_string().contains("RLE level 3 exceeds"), "{err}");
+    // Within range it is a no-op.
+    let runs = RleRuns::new(&src, 2, 4).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(decode_levels_into(runs, 3, None, &mut out), Ok(0));
+    assert_eq!(out, [1; 4]);
+}
+
+#[test]
+fn bit_packed_runs_followed_by_more_data_round_trip() {
+    // With bytes after the run, most groups load whole words straight from the source; the
+    // trailing run must not leak into the values. Short `len`s decode only a prefix of the run.
+    for width in 1..=32 {
+        let n = 3 * BATCH + 24;
+        let expected = values(n, width, width as u64 * 77);
+        let mut src = Vec::new();
+        packed_run(&expected, width, &mut src);
+        repeat_run(0, 5, width, &mut src);
+        src.extend([0xff; 40]);
+        let all: Vec<u32> = expected.iter().copied().chain([0; 5]).collect();
+        for len in [1, 9, BATCH - 1, BATCH + 8, n, n + 5] {
+            assert_eq!(
+                collect(&src, width as u8, len).unwrap(),
+                &all[..len],
+                "width {width}, len {len}"
+            );
+        }
+    }
+}
+
+#[test]
+fn identity_detection_stops_at_the_first_mismatch() {
+    let identity =
+        |src: &[u8], width: u8, len: usize| RleRuns::new(src, width, len).unwrap().is_identity();
+    let seq: Vec<u32> = (0..600).collect();
+    let mut src = Vec::new();
+    packed_run(&seq, 10, &mut src);
+    assert_eq!(identity(&src, 10, 600), Ok(true));
+    assert_eq!(identity(&src, 10, 0), Ok(true));
+
+    // Single-value repeat runs in sequence, and empty runs, still count as the identity.
+    let mut src = Vec::new();
+    repeat_run(0, 1, 4, &mut src);
+    repeat_run(9, 0, 4, &mut src);
+    repeat_run(1, 1, 4, &mut src);
+    packed_run(&[2, 3, 4, 5, 6, 7, 8, 9], 4, &mut src);
+    assert_eq!(identity(&src, 4, 10), Ok(true));
+
+    // Out of place: a repeated value, a swapped literal, an offset start.
+    let mut src = Vec::new();
+    repeat_run(0, 2, 4, &mut src);
+    assert_eq!(identity(&src, 4, 2), Ok(false));
+    let mut src = Vec::new();
+    packed_run(&[0, 1, 3, 2], 4, &mut src);
+    assert_eq!(identity(&src, 4, 4), Ok(false));
+    assert_eq!(identity(&[], 0, 2), Ok(false)); // zero width: all zeros
+
+    // The walk stops at the first mismatch, before the truncated remainder is reached.
+    let mut src = Vec::new();
+    repeat_run(5, 1, 4, &mut src);
+    src.push(0x07); // truncated bit-packed run header
+    assert_eq!(identity(&src, 4, 20), Ok(false));
+    // A corrupt stream that is the identity so far is still an error.
+    let mut src = Vec::new();
+    repeat_run(0, 1, 4, &mut src);
+    src.push(0x07);
+    let err = identity(&src, 4, 20).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
 }
