@@ -60,13 +60,9 @@ fn build_single_page_with_levels(
     rep: Encoding,
 ) -> Vec<u8> {
     let SinglePageSpec {
-        rg_num_rows,
-        col_num_values,
         page_num_values,
-        repetition,
-        physical_type,
-        type_length,
         encoding,
+        ..
     } = spec;
     let mut file = Vec::from(*PARQUET_MAGIC);
     let data_off = file.len() as i64;

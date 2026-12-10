@@ -190,6 +190,11 @@ where
     match parse_footer_from_tail(tail, file_size) {
         Ok(FooterParse::Complete(meta)) => Ok(meta),
         Ok(FooterParse::NeedBytes { offset, length }) => {
+            if ByteRange::from_offset_len(offset, length).is_none_or(|r| r.end > file_size) {
+                return Err(map_parquet_err(ParquetError::Format(format!(
+                    "Parquet footer range {offset}..+{length} exceeds file length {file_size}"
+                ))));
+            }
             let meta_bytes = fetch_range(offset, length).await?;
             metadata::check_fetched_footer_len(meta_bytes.as_ref().len(), length)
                 .and_then(|()| parse_file_metadata(meta_bytes.as_ref()))

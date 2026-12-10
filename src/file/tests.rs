@@ -427,3 +427,22 @@ fn cancelled_page_decode_releases_row_group_projection() {
     ));
     assert_eq!(budget.live_bytes(), 0);
 }
+
+#[test]
+fn parse_footer_with_fetch_rejects_footer_range_past_file_len() {
+    let bytes = sample_parquet_bytes();
+    let short_tail = &bytes[bytes.len() - 8..];
+    let mut called = false;
+    // A file length smaller than the real file makes the footer range inconsistent.
+    let err = block_on_ready(crate::parse_footer_with_fetch(
+        short_tail,
+        bytes.len() as u64 / 2,
+        |_, _| {
+            called = true;
+            core::future::ready(Ok::<Vec<u8>, String>(Vec::new()))
+        },
+        |e| e.to_string(),
+    ))
+    .unwrap_err();
+    assert!(!called, "must not fetch an out-of-bounds range: {err}");
+}
