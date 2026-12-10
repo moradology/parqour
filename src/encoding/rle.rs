@@ -269,7 +269,7 @@ fn unpack_groups<const W: usize>(packed: &[u8], groups: usize, out: &mut [u32]) 
         Some(slack) => (slack / W + 1).min(groups),
         None => 0,
     };
-    let mut values = out.chunks_exact_mut(8);
+    let mut values = out.as_chunks_mut::<8>().0.iter_mut();
     for (g, dst) in values.by_ref().take(direct).enumerate() {
         unpack_group::<W>(&packed[g * W..][..need], dst);
     }
