@@ -627,15 +627,45 @@ fn chunk_of<'a>(meta: &FileMetaData, file: &'a [u8]) -> (&'a [u8], ColumnMetaDat
 }
 
 #[test]
-fn remaining_plain_is_enforced_for_every_pool() {
+fn underreported_total_uncompressed_size_decodes_and_grows_reservation() {
     let d = dict_page(&[b"abc".to_vec()]);
     let i = dict_index_page(2);
     let file = dict_file(&[d, i], 2, Some(8));
-    let err = decode_leaves(&file, 0, &[0]).unwrap_err();
-    assert!(
-        err.to_string().contains("exceed declared uncompressed"),
-        "{err}"
-    );
+
+    // Honest writers that under-report `total_uncompressed_size` decode cleanly under Unbounded.
+    let rg = decode_leaves(&file, 0, &[0]).unwrap();
+    assert_eq!(rg.column(0).unwrap().num_slots(), 2);
+
+    // A BoundedPool sized strictly to the under-reported estimate still rejects the excess
+    // before decompression, releasing its reservation on error.
+    let parquet = ParquetFile::from_slice(&file).unwrap();
+    let estimate = parquet
+        .plan(0, &[0])
+        .unwrap()
+        .admit(&Unbounded)
+        .unwrap()
+        .reserved_bytes();
+    let tight = BoundedPool::new(estimate);
+    let err = parquet
+        .plan(0, &[0])
+        .unwrap()
+        .admit(&tight)
+        .unwrap()
+        .decode_file_bytes(&file, &DecodeOptions::default())
+        .unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
+    assert_eq!(tight.live_bytes(), 0);
+
+    // With headroom for the actual page sizes, the reservation grows and decoding succeeds.
+    let generous = BoundedPool::new(estimate + 4096);
+    let rg = parquet
+        .plan(0, &[0])
+        .unwrap()
+        .admit(&generous)
+        .unwrap()
+        .decode_file_bytes(&file, &DecodeOptions::default())
+        .unwrap();
+    assert!(rg.reserved_bytes() > estimate);
 }
 
 #[test]

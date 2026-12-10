@@ -68,6 +68,17 @@ impl Admission<'_> {
         }
         Ok(())
     }
+
+    /// Admit uncompressed page bytes that exceed an under-reported
+    /// `ColumnMetaData.total_uncompressed_size`, growing the reservation before decompression.
+    fn charge_plain_excess(&mut self, excess_plain_bytes: u64) -> Result<(), ParquetError> {
+        let extra = excess_plain_bytes.saturating_mul(2);
+        if extra > 0 {
+            self.reservation.try_grow(extra)?;
+            self.reserved = self.reserved.saturating_add(extra);
+        }
+        Ok(())
+    }
 }
 
 /// Count the top-level rows implied by a repeated column's repetition levels.
@@ -1591,12 +1602,19 @@ pub(crate) fn decode_column_chunk(
             }
         }
 
-        remaining_plain = remaining_plain
-            .checked_sub(hdr.uncompressed_page_size as u64)
-            .ok_or_else(|| {
-                ParquetError::encoding("page sizes exceed declared uncompressed column size".into())
-            })?;
         check_page_size(hdr.uncompressed_page_size)?;
+        // Some real-world writers under-report `ColumnMetaData.total_uncompressed_size`
+        // (e.g. omitting dictionary pages or page header bytes). Grow the reservation for
+        // any excess beyond the declared estimate before decompressing, so honest files
+        // decode cleanly while bounded pools still enforce limits up front.
+        let page_plain = hdr.uncompressed_page_size as u64;
+        if page_plain > remaining_plain {
+            out.admission
+                .charge_plain_excess(page_plain - remaining_plain)?;
+            remaining_plain = 0;
+        } else {
+            remaining_plain -= page_plain;
+        }
 
         match hdr.kind {
             PageHeaderKind::Dictionary {
