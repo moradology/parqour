@@ -6,6 +6,7 @@ fn compression_codec_display_and_from_str_roundtrip() {
         CompressionCodec::Uncompressed,
         CompressionCodec::Snappy,
         CompressionCodec::Gzip,
+        CompressionCodec::Lzo,
         CompressionCodec::Brotli,
         CompressionCodec::Zstd,
         CompressionCodec::Lz4,
@@ -17,7 +18,9 @@ fn compression_codec_display_and_from_str_roundtrip() {
         "none".parse::<CompressionCodec>().unwrap(),
         CompressionCodec::Uncompressed
     );
-    let err = "lzo".parse::<CompressionCodec>().unwrap_err();
+    assert_eq!(i32::from(CompressionCodec::Lzo), 3);
+    assert_eq!(CompressionCodec::from(3), CompressionCodec::Lzo);
+    let err = "unknown-codec".parse::<CompressionCodec>().unwrap_err();
     assert!(err.to_string().contains("zstd"));
 }
 

@@ -24,6 +24,7 @@ snappy = ["dep:snap"]
 gzip = ["dep:flate2"]
 zstd = ["dep:ruzstd"]
 brotli = ["dep:brotli"]
+lzo = []
 lz4 = ["dep:lz4_flex"]
 geoparquet = ["dep:serde_json"]
 writer = []
@@ -44,6 +45,7 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 geo-traits = "0.3.0"
 geo-types = "0.7.21"
 lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-decode", "safe-encode"] }
+lzokay-native = "0.2.1"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 serde_json = "1"
 snap = "1"

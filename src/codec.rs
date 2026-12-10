@@ -187,11 +187,11 @@ fn lz4_block_exact(src: &[u8], expected_len: usize) -> Result<Vec<u8>, ParquetEr
     Ok(out)
 }
 
-#[cfg(feature = "lz4")]
-fn check_lz4_cap(expected_len: usize, max_bytes: usize) -> Result<(), ParquetError> {
+#[cfg(any(feature = "lz4", feature = "lzo"))]
+fn check_block_cap(codec: &str, expected_len: usize, max_bytes: usize) -> Result<(), ParquetError> {
     if expected_len > max_bytes {
         return Err(ParquetError::LimitExceeded(format!(
-            "lz4 page length {expected_len} exceeds cap"
+            "{codec} page length {expected_len} exceeds cap"
         )));
     }
     Ok(())
@@ -204,7 +204,7 @@ pub(crate) fn lz4_raw_decompress(
     expected_len: usize,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ParquetError> {
-    check_lz4_cap(expected_len, max_bytes)?;
+    check_block_cap("lz4", expected_len, max_bytes)?;
     lz4_block_exact(src, expected_len)
 }
 
@@ -217,45 +217,47 @@ pub(crate) fn lz4_raw_decompress(
     Err(disabled("lz4"))
 }
 
-/// Parse Hadoop `Lz4Codec` framing: repeated `[BE u32 frame_len]` followed by sub-blocks
-/// `[BE u32 comp_len][lz4 block]` until `frame_len` bytes are produced. Must consume all of
-/// `src` and produce exactly `expected_len` bytes.
-#[cfg(feature = "lz4")]
-fn lz4_hadoop_frames(src: &[u8], expected_len: usize) -> Result<Vec<u8>, ParquetError> {
-    fn be_u32(src: &[u8], pos: &mut usize) -> Result<usize, ParquetError> {
-        let end = pos.checked_add(4).filter(|&e| e <= src.len());
-        let end = end.ok_or_else(|| ParquetError::codec("lz4 hadoop frame truncated".into()))?;
-        let v = u32::from_be_bytes([src[*pos], src[*pos + 1], src[*pos + 2], src[*pos + 3]]);
-        *pos = end;
-        Ok(v as usize)
+/// Each Hadoop frame declares its total output size. Sub-blocks have independent
+/// dictionaries and declare only their compressed size.
+#[cfg(any(feature = "lz4", feature = "lzo"))]
+fn hadoop_frames(
+    mut src: &[u8],
+    expected_len: usize,
+    decode: impl Fn(&[u8], &mut [u8]) -> Result<usize, ParquetError>,
+) -> Result<Vec<u8>, ParquetError> {
+    fn length(src: &mut &[u8]) -> Result<usize, ParquetError> {
+        let (bytes, rest) = src
+            .split_first_chunk()
+            .ok_or_else(|| ParquetError::codec("truncated Hadoop length".into()))?;
+        *src = rest;
+        Ok(u32::from_be_bytes(*bytes) as usize)
     }
-    let bad = |m: &str| ParquetError::codec(format!("lz4 hadoop frame error: {m}"));
-    let mut out = Vec::with_capacity(expected_len);
-    let mut pos = 0;
-    while out.len() < expected_len {
-        let frame_len = be_u32(src, &mut pos)?;
-        if frame_len == 0 || frame_len > expected_len - out.len() {
-            return Err(bad("frame length is zero or exceeds remaining output"));
-        }
-        let frame_end = out.len() + frame_len;
-        while out.len() < frame_end {
-            let comp_len = be_u32(src, &mut pos)?;
-            let end = pos
-                .checked_add(comp_len)
-                .filter(|&e| e <= src.len())
-                .ok_or_else(|| bad("compressed block exceeds input"))?;
-            let want = frame_end - out.len();
-            let block = lz4_flex::block::decompress(&src[pos..end], want)
-                .map_err(|e| bad(&format!("{e}")))?;
-            if block.is_empty() || block.len() > want {
-                return Err(bad("block produced empty or oversized output"));
-            }
-            out.extend_from_slice(&block);
-            pos = end;
+    let mut out = vec![0; expected_len];
+    let mut remaining = out.as_mut_slice();
+    while !remaining.is_empty() {
+        let frame_len = length(&mut src)?;
+        let mut frame = remaining
+            .split_off_mut(..frame_len)
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| ParquetError::codec("invalid Hadoop frame length".into()))?;
+        while !frame.is_empty() {
+            let compressed = length(&mut src)?;
+            let block = src
+                .split_off(..compressed)
+                .ok_or_else(|| ParquetError::codec("truncated Hadoop sub-block".into()))?;
+            let produced = decode(block, frame)?;
+            frame = frame
+                .get_mut(produced..)
+                .filter(|_| produced != 0)
+                .ok_or_else(|| {
+                    ParquetError::codec("invalid Hadoop sub-block output length".into())
+                })?;
         }
     }
-    if pos != src.len() {
-        return Err(bad("trailing bytes after final frame"));
+    if !src.is_empty() {
+        return Err(ParquetError::codec(
+            "trailing bytes after final Hadoop frame".into(),
+        ));
     }
     Ok(out)
 }
@@ -268,8 +270,11 @@ pub(crate) fn lz4_hadoop_decompress(
     expected_len: usize,
     max_bytes: usize,
 ) -> Result<Vec<u8>, ParquetError> {
-    check_lz4_cap(expected_len, max_bytes)?;
-    match lz4_hadoop_frames(src, expected_len) {
+    check_block_cap("lz4", expected_len, max_bytes)?;
+    match hadoop_frames(src, expected_len, |block, dst| {
+        lz4_flex::block::decompress_into(block, dst)
+            .map_err(|e| ParquetError::codec(format!("lz4 decompress error: {e}")))
+    }) {
         Ok(v) => Ok(v),
         Err(framing_err) => lz4_block_exact(src, expected_len).map_err(|_| framing_err),
     }
@@ -325,6 +330,7 @@ pub(crate) fn compress(
         }
         #[cfg(feature = "lz4")]
         C::Lz4Raw => Ok(lz4_flex::block::compress(raw)),
+        C::Lzo => Err(Unsupported::Codec("Hadoop LZO is read-only".into()).into()),
         C::Lz4 => Err(ParquetError::Unsupported(Unsupported::Codec(
             "LZ4 (legacy Hadoop framing) is read-only; use LZ4_RAW".into(),
         ))),
@@ -338,3 +344,140 @@ pub(crate) fn compress(
         })),
     }
 }
+
+#[cfg(feature = "lzo")]
+pub(crate) fn lzo_hadoop_decompress(
+    src: &[u8],
+    expected_len: usize,
+    max_uncompressed_bytes: usize,
+) -> Result<Vec<u8>, ParquetError> {
+    check_block_cap("lzo", expected_len, max_uncompressed_bytes)?;
+    // Hadoop can finish an empty stream with a single zero length.
+    if expected_len == 0 && src == [0; 4] {
+        return Ok(Vec::new());
+    }
+    hadoop_frames(src, expected_len, lzo1x_block)
+}
+
+#[cfg(not(feature = "lzo"))]
+pub(crate) fn lzo_hadoop_decompress(
+    _src: &[u8],
+    _expected_len: usize,
+    _max_uncompressed_bytes: usize,
+) -> Result<Vec<u8>, ParquetError> {
+    Err(disabled("lzo"))
+}
+
+/// Decode one LZO1X block into at most the remaining frame space.
+#[cfg(feature = "lzo")]
+fn lzo1x_block(mut src: &[u8], dst: &mut [u8]) -> Result<usize, ParquetError> {
+    fn bad(msg: &str) -> ParquetError {
+        ParquetError::codec(format!("lzo decompress error: {msg}"))
+    }
+    fn byte(src: &mut &[u8]) -> Result<usize, ParquetError> {
+        src.split_off_first()
+            .copied()
+            .map(usize::from)
+            .ok_or_else(|| bad("truncated instruction"))
+    }
+    fn length(src: &mut &[u8], op: usize, mask: usize, base: usize) -> Result<usize, ParquetError> {
+        let short = op & mask;
+        if short != 0 {
+            return Ok(base + short);
+        }
+        // Frame lengths are u32 even on a 64-bit host.
+        let mut len = (base + mask) as u32;
+        loop {
+            let b = byte(src)? as u32;
+            len = len
+                .checked_add(if b == 0 { 255 } else { b })
+                .ok_or_else(|| bad("length extension overflow"))?;
+            if b != 0 {
+                return Ok(len as usize);
+            }
+        }
+    }
+    fn literals(
+        src: &mut &[u8],
+        dst: &mut [u8],
+        pos: &mut usize,
+        n: usize,
+    ) -> Result<(), ParquetError> {
+        let input = src
+            .split_off(..n)
+            .ok_or_else(|| bad("truncated literals"))?;
+        let output = dst[*pos..]
+            .get_mut(..n)
+            .ok_or_else(|| bad("literals exceed frame"))?;
+        output.copy_from_slice(input);
+        *pos += n;
+        Ok(())
+    }
+
+    let mut pos = 0;
+    // Opcodes below 16 depend on how many literals preceded them.
+    let mut previous_literals = 0;
+    let mut op = byte(&mut src)?;
+    if op > 17 {
+        previous_literals = op - 17;
+        literals(&mut src, dst, &mut pos, previous_literals)?;
+        op = byte(&mut src)?;
+    }
+    loop {
+        let (dist, len, trailing) = match op {
+            0..=15 if previous_literals == 0 => {
+                previous_literals = length(&mut src, op, 15, 3)?;
+                literals(&mut src, dst, &mut pos, previous_literals)?;
+                op = byte(&mut src)?;
+                continue;
+            }
+            0..=15 => {
+                let offset = (byte(&mut src)? << 2) + (op >> 2);
+                if previous_literals < 4 {
+                    (1 + offset, 2, op & 3)
+                } else {
+                    (2049 + offset, 3, op & 3)
+                }
+            }
+            16..=63 => {
+                let m4 = op < 32;
+                let len = length(&mut src, op, if m4 { 7 } else { 31 }, 2)?;
+                let low = byte(&mut src)?;
+                let offset = (byte(&mut src)? << 6) + (low >> 2);
+                let dist = if m4 {
+                    let offset = ((op & 8) << 11) + offset;
+                    if offset == 0 {
+                        return if op == 17 && low == 0 && src.is_empty() {
+                            Ok(pos)
+                        } else {
+                            Err(bad("invalid end marker or trailing bytes"))
+                        };
+                    }
+                    16384 + offset
+                } else {
+                    1 + offset
+                };
+                (dist, len, low & 3)
+            }
+            _ => (
+                1 + ((op >> 2) & 7) + (byte(&mut src)? << 3),
+                (op >> 5) + 1,
+                op & 3,
+            ),
+        };
+        if dist > pos || len > dst.len() - pos {
+            return Err(bad("match outside block"));
+        }
+        // Forward copying lets an overlapping match repeat its own output.
+        for i in pos..pos + len {
+            dst[i] = dst[i - dist];
+        }
+        pos += len;
+        literals(&mut src, dst, &mut pos, trailing)?;
+        previous_literals = trailing;
+        op = byte(&mut src)?;
+    }
+}
+
+#[cfg(all(test, feature = "lzo"))]
+mod lzo_tests;

@@ -114,6 +114,8 @@ wire_enum! {
         Snappy = 1,
         /// Gzip (DEFLATE with gzip framing); needs the `gzip` feature.
         Gzip = 2,
+        /// Read-only Hadoop-framed LZO1X; needs the opt-in `lzo` feature.
+        Lzo = 3,
         /// Brotli; needs the `brotli` feature.
         Brotli = 4,
         /// Legacy Hadoop-framed LZ4 (wire ID 5; read-only); needs the `lz4` feature.
@@ -139,7 +141,7 @@ impl CompressionCodec {
             Self::Lz4 => "lz4",
             Self::Zstd => "zstd",
             Self::Lz4Raw => "lz4_raw",
-            Self::Unknown(3) => "lzo",
+            Self::Lzo => "lzo",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -156,10 +158,11 @@ impl std::str::FromStr for CompressionCodec {
             "gzip" => Ok(Self::Gzip),
             "brotli" => Ok(Self::Brotli),
             "zstd" => Ok(Self::Zstd),
+            "lzo" => Ok(Self::Lzo),
             "lz4" => Ok(Self::Lz4),
             "lz4_raw" => Ok(Self::Lz4Raw),
             _ => Err(Unsupported::Codec(format!(
-                "'{s}' (expected one of: uncompressed, snappy, gzip, brotli, zstd, lz4, lz4_raw)"
+                "'{s}' (expected one of: uncompressed, snappy, gzip, lzo, brotli, zstd, lz4, lz4_raw)"
             ))
             .into()),
         }

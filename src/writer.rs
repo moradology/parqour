@@ -1,7 +1,7 @@
 //! Pure-Rust Apache Parquet and GeoParquet writer.
 //!
 //! Emits spec-compliant Parquet files (`PAR1` magic, `DataPage` v1 with `PLAIN` values and
-//! `RLE` definition levels, any enabled compression codec, v2 `min_value`/`max_value`
+//! `RLE` definition levels, any enabled writable compression codec, v2 `min_value`/`max_value`
 //! statistics on ordered leaves, nested `bbox` structs, GeoParquet 1.1 JSON, and native
 //! geometry/geography annotations with per-row-group spatial statistics).
 
@@ -20,7 +20,7 @@ use crate::metadata::{
 pub struct WriterOptions {
     /// Page compression codec (defaults to [`CompressionCodec::Snappy`]). A codec whose Cargo
     /// feature is disabled fails with [`crate::Unsupported::FeatureDisabled`]. `Zstd` always
-    /// uses the pure-Rust encoder's fastest level.
+    /// uses the pure-Rust encoder's fastest level. Hadoop LZO and legacy LZ4 are read-only.
     pub compression: CompressionCodec,
     /// Maximum rows per row group (defaults to 65 536).
     pub row_group_size: NonZeroUsize,

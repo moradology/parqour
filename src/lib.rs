@@ -8,7 +8,7 @@
 //! Avoids the heavy `arrow` / `parquet` / `thrift` crate trees while supporting:
 //! - Ranged footer open (`PAR1` + 4-byte metadata length) via a speculative suffix read
 //! - Row-group column byte-range planning and statistics-based pruning
-//! - `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `BROTLI`, `ZSTD`, `LZ4_RAW` (and read-only legacy `LZ4`) pages (`DataPage` v1, `DataPageV2`,
+//! - `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `BROTLI`, `ZSTD`, `LZ4_RAW` (and read-only Hadoop `LZO` and legacy `LZ4`) pages (`DataPage` v1, `DataPageV2`,
 //!   `DictionaryPage`)
 //! - `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`, `BYTE_STREAM_SPLIT`, and `DELTA_*` encodings
 //! - Flat scalar columns, nested `STRUCT`s (`bbox.{xmin,ymin,xmax,ymax}`), `LIST`s and `MAP`s
@@ -54,6 +54,7 @@
 //! | Feature | Default | Enables |
 //! |---|---|---|
 //! | `snappy`, `gzip`, `zstd`, `brotli`, `lz4` | yes | that page codec (`lz4`: `LZ4_RAW` plus read-only legacy `LZ4`); without it, pages using it fail with [`Unsupported::FeatureDisabled`] |
+//! | `lzo` | no | read-only Hadoop-framed LZO1X (wire ID 3), implemented in safe Rust without additional dependencies |
 //! | `geoparquet` | yes | the `geoparquet` module (pulls in `serde_json`) |
 //! | `writer` | yes | the `writer` module |
 

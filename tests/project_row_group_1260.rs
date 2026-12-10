@@ -298,7 +298,16 @@ fn mixed_fixture(
         ("sibling", pt, codec, encoding),
     ] {
         let payload = [7, 0, 0, 0, 8, 0, 0, 0];
-        let (page, _, comp) = common::pages::wrap_data_page_v1(8, &payload, 2, encoding);
+        // A single literal run containing two little-endian INT32 values, then EOF.
+        let framed_lzo = [
+            0, 0, 0, 8, 0, 0, 0, 12, 25, 7, 0, 0, 0, 8, 0, 0, 0, 17, 0, 0,
+        ];
+        let compressed = if codec == CompressionCodec::Lzo {
+            &framed_lzo[..]
+        } else {
+            &payload
+        };
+        let (page, _, comp) = common::pages::wrap_data_page_v1(8, compressed, 2, encoding);
         let offset = builder.write_page_bytes(&page);
         chunks.push(FixtureChunk {
             pt,
@@ -306,7 +315,7 @@ fn mixed_fixture(
             codec,
             encoding,
             offset,
-            uncomp: comp,
+            uncomp: comp - compressed.len() + payload.len(),
             comp,
             num_values: 2,
             min_value: None,
@@ -340,12 +349,8 @@ fn unsupported_wire_ids_are_local_to_the_selected_leaf_or_page() {
             E::Plain,
             U::Codec("unknown (id 99)".into()),
         ),
-        (
-            P::Int32,
-            C::Unknown(3),
-            E::Plain,
-            U::Codec("lzo (id 3)".into()),
-        ),
+        #[cfg(not(feature = "lzo"))]
+        (P::Int32, C::Lzo, E::Plain, U::FeatureDisabled("lzo")),
         (
             P::Unknown(99),
             C::Uncompressed,
@@ -373,6 +378,26 @@ fn unsupported_wire_ids_are_local_to_the_selected_leaf_or_page() {
             "{err}"
         );
     }
+}
+
+#[cfg(feature = "lzo")]
+#[test]
+fn projects_hadoop_lzo_page() {
+    use mini_parquet::{CompressionCodec, Encoding, PhysicalType};
+    let (bytes, _) =
+        mixed_fixture(PhysicalType::Int32, CompressionCodec::Lzo, Encoding::Plain).finish();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    assert_eq!(
+        file.metadata().row_groups()[0].column(1).unwrap().codec(),
+        CompressionCodec::Lzo
+    );
+    assert_eq!(
+        common::decode_path(&bytes, 0, &["sibling"])
+            .unwrap()
+            .into_flat_i64()
+            .unwrap(),
+        [Some(7), Some(8)]
+    );
 }
 
 #[test]
