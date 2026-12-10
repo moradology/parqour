@@ -77,7 +77,9 @@ pub mod wkb;
 #[cfg_attr(docsrs, doc(cfg(feature = "writer")))]
 pub mod writer;
 
-pub use encoding::{DecodedColumn, Levels, TypedValues, int96_to_unix_nanos};
+pub use encoding::{
+    ByteArrayBuffer, ByteArrayIter, DecodedColumn, Levels, TypedValues, int96_to_unix_nanos,
+};
 pub use error::{ErrorKind, ParquetError, ReadError, Stage, Unsupported};
 pub use file::{
     AdmittedRowGroup, DecodeOptions, DecodedRowGroup, FooterRequest, Open, ParquetFile,

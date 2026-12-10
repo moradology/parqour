@@ -62,10 +62,6 @@ impl Admission<'_> {
     }
 }
 
-/// Retained bytes per dictionary entry beyond its payload: the `Vec<u8>` descriptor plus a
-/// conservative allocator-overhead allowance for the entry's separate heap block.
-const DICT_ENTRY_OVERHEAD_BYTES: u64 = 24 + 24;
-
 /// Count the top-level rows implied by a repeated column's repetition levels.
 ///
 /// Every row begins with a `rep_level == 0` entry, so a non-empty column whose first
@@ -111,6 +107,127 @@ pub(crate) fn bits_required(max_val: u16) -> u8 {
     }
 }
 
+/// Packed binary values with one more offset than values, starting at zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ByteArrayBuffer {
+    data: Vec<u8>,
+    offsets: Vec<u32>,
+}
+
+impl Default for ByteArrayBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ByteArrayBuffer {
+    /// Creates an empty buffer.
+    pub fn new() -> Self {
+        Self::with_capacity(0, 0)
+    }
+    /// Reserves space for values and their concatenated payload.
+    pub fn with_capacity(values: usize, data_bytes: usize) -> Self {
+        let mut offsets = Vec::with_capacity(values.saturating_add(1));
+        offsets.push(0);
+        Self {
+            data: Vec::with_capacity(data_bytes),
+            offsets,
+        }
+    }
+    /// Number of values, including empty slices.
+    pub fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+    /// Whether there are no values.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Concatenated payload.
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+    /// Boundaries of each value within the payload.
+    pub fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+    fn end_after(&self, bytes: usize) -> Result<u32, ParquetError> {
+        self.data
+            .len()
+            .checked_add(bytes)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| {
+                ParquetError::LimitExceeded("byte array exceeds u32 offset range".into())
+            })
+    }
+    /// Appends one value, returning an error if the payload exceeds the offset range.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), ParquetError> {
+        let end = self.end_after(bytes.len())?;
+        self.data.extend_from_slice(bytes);
+        self.offsets.push(end);
+        Ok(())
+    }
+    /// Borrows one value by index.
+    pub fn get(&self, index: usize) -> Option<&[u8]> {
+        let bounds = self.offsets.get(index..)?.get(..2)?;
+        Some(&self.data[bounds[0] as usize..bounds[1] as usize])
+    }
+    /// Iterates over borrowed values.
+    pub fn iter(&self) -> ByteArrayIter<'_> {
+        ByteArrayIter {
+            data: &self.data,
+            bounds: self.offsets.windows(2),
+        }
+    }
+    /// Copies the values into independently owned byte vectors.
+    pub fn to_vecs(&self) -> Vec<Vec<u8>> {
+        self.iter().map(<[u8]>::to_vec).collect()
+    }
+    /// Packs slices into one buffer, checking that every offset fits.
+    pub fn from_slices<I: IntoIterator<Item = B>, B: AsRef<[u8]>>(
+        values: I,
+    ) -> Result<Self, ParquetError> {
+        let mut out = Self::new();
+        for value in values {
+            out.push(value.as_ref())?;
+        }
+        Ok(out)
+    }
+}
+
+impl std::ops::Index<usize> for ByteArrayBuffer {
+    type Output = [u8];
+    fn index(&self, index: usize) -> &[u8] {
+        let bounds = &self.offsets[index..][..2];
+        &self.data[bounds[0] as usize..bounds[1] as usize]
+    }
+}
+
+/// Iterator over slices in a packed byte array.
+#[derive(Clone, Debug)]
+pub struct ByteArrayIter<'a> {
+    data: &'a [u8],
+    bounds: std::slice::Windows<'a, u32>,
+}
+impl<'a> Iterator for ByteArrayIter<'a> {
+    type Item = &'a [u8];
+    fn next(&mut self) -> Option<Self::Item> {
+        self.bounds
+            .next()
+            .map(|b| &self.data[b[0] as usize..b[1] as usize])
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.bounds.size_hint()
+    }
+}
+impl DoubleEndedIterator for ByteArrayIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.bounds
+            .next_back()
+            .map(|b| &self.data[b[0] as usize..b[1] as usize])
+    }
+}
+impl ExactSizeIterator for ByteArrayIter<'_> {}
+
 /// Decoded typed value sequence across all non-null entries of a column chunk.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -127,8 +244,8 @@ pub enum TypedValues {
     Float(Vec<f32>),
     /// `DOUBLE` values.
     Double(Vec<f64>),
-    /// `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY` values, one buffer per value.
-    ByteArray(Vec<Vec<u8>>),
+    /// `BYTE_ARRAY` or `FIXED_LEN_BYTE_ARRAY` values, packed into contiguous storage.
+    ByteArray(ByteArrayBuffer),
 }
 
 fn charge_decoded_bytes(
@@ -211,7 +328,7 @@ impl TypedValues {
             PhysicalType::Float => Ok(Self::Float(Vec::new())),
             PhysicalType::Double => Ok(Self::Double(Vec::new())),
             PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => {
-                Ok(Self::ByteArray(Vec::new()))
+                Ok(Self::ByteArray(ByteArrayBuffer::new()))
             }
             PhysicalType::Int96 => Ok(Self::Int96(Vec::new())),
             PhysicalType::Unknown(id) => {
@@ -260,10 +377,10 @@ impl TypedValues {
                         })?;
                     charge_decoded_bytes(
                         decoded_bytes,
-                        entry.len().saturating_add(std::mem::size_of::<Vec<u8>>()),
+                        entry.len().saturating_add(4),
                         max_column_bytes,
                     )?;
-                    dst.push(entry.clone());
+                    dst.push(entry)?;
                 }
             }
             _ => return Err(ParquetError::encoding("dictionary type mismatch".into())),
@@ -279,9 +396,10 @@ impl TypedValues {
             Self::Int96(v) => v.len().saturating_mul(12),
             Self::Float(v) => v.len().saturating_mul(4),
             Self::Double(v) => v.len().saturating_mul(8),
-            Self::ByteArray(v) => v.iter().fold(0usize, |acc, b| {
-                acc.saturating_add(b.len().saturating_add(std::mem::size_of::<Vec<u8>>()))
-            }),
+            Self::ByteArray(v) => v
+                .data
+                .len()
+                .saturating_add(v.offsets.len().saturating_mul(4)),
         }
     }
 
@@ -299,7 +417,6 @@ impl TypedValues {
             (Self::Int96(a), Self::Int96(mut b)) => a.append(&mut b),
             (Self::Float(a), Self::Float(mut b)) => a.append(&mut b),
             (Self::Double(a), Self::Double(mut b)) => a.append(&mut b),
-            (Self::ByteArray(a), Self::ByteArray(mut b)) => a.append(&mut b),
             _ => return Err(ParquetError::encoding("column page type mismatch".into())),
         }
         Ok(())
@@ -527,20 +644,39 @@ impl DecodedColumn {
         let TypedValues::ByteArray(raw) = self.values else {
             return Err(bad_input("expected BYTE_ARRAY column for strings".into()));
         };
-        Self::scatter_flat(&self.levels, raw, |b| {
-            String::from_utf8(b)
+        Self::scatter_flat(&self.levels, raw.iter(), |b| {
+            std::str::from_utf8(b)
+                .map(str::to_owned)
                 .map_err(|e| ParquetError::encoding(format!("invalid UTF-8 value: {e}")))
         })
     }
 
-    /// Consume a `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` column chunk, moving each value buffer out
-    /// without cloning.
-    pub fn into_flat_bytes(self) -> Result<Vec<Option<Vec<u8>>>, ParquetError> {
-        self.ensure_scalar("into_flat_bytes")?;
-        let TypedValues::ByteArray(raw) = self.values else {
+    /// Borrows scalar binary values in row order, preserving nulls.
+    pub fn iter_flat_bytes(
+        &self,
+    ) -> Result<impl ExactSizeIterator<Item = Option<&[u8]>> + '_, ParquetError> {
+        self.ensure_scalar("iter_flat_bytes")?;
+        let TypedValues::ByteArray(raw) = &self.values else {
             return Err(bad_input("expected BYTE_ARRAY column".into()));
         };
-        Self::scatter_flat(&self.levels, raw, Ok)
+        let def = self.levels.def_levels();
+        let max = self.levels.max_def_level();
+        let mut values = raw.iter();
+        Ok((0..def.map_or(raw.len(), <[_]>::len)).map(move |i| {
+            if def.is_none_or(|d| d[i] == max) {
+                values.next()
+            } else {
+                None
+            }
+        }))
+    }
+
+    /// Copies scalar binary values into owned, row-aligned buffers.
+    pub fn into_flat_bytes(self) -> Result<Vec<Option<Vec<u8>>>, ParquetError> {
+        Ok(self
+            .iter_flat_bytes()?
+            .map(|v| v.map(<[u8]>::to_vec))
+            .collect())
     }
 
     /// Consume a `BOOLEAN` column chunk into a flat row-aligned `Vec<Option<bool>>`.
@@ -770,6 +906,7 @@ pub(crate) fn decode_column_chunk(
     let mut slots = 0usize;
     let mut values = TypedValues::empty_for(leaf.physical_type)?;
     let mut decoded_bytes = 0usize;
+    charge_decoded_bytes(&mut decoded_bytes, values.payload_bytes(), max_column_bytes)?;
     let mut remaining_plain = col_meta.total_uncompressed_size;
 
     let mut pos = 0usize;
@@ -833,27 +970,42 @@ pub(crate) fn decode_column_chunk(
                         "Parquet dictionary page num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
                     )));
                 }
-                // The estimate sizes descriptors from the data-value count, but the dictionary
-                // page carries its own entry count and each byte-array entry is a separate
-                // allocation. Admit that storage before materializing the entries.
+                // Dictionary offsets use the dictionary page count, independent of data rows.
                 if matches!(
                     leaf.physical_type,
                     PhysicalType::ByteArray | PhysicalType::FixedLenByteArray
                 ) {
-                    out.admission.charge_extra(
-                        (num_values as u64).saturating_mul(DICT_ENTRY_OVERHEAD_BYTES),
-                    )?;
+                    out.admission.charge_extra((num_values as u64 + 1) * 4)?;
                 }
                 let raw =
                     decompress_page(col_meta.codec, compressed_slice, hdr.uncompressed_page_size)?;
                 match encoding {
                     Encoding::Plain | Encoding::PlainDictionary => {
-                        let (parsed, _) = decode_plain_values(
+                        let parsed = if matches!(
                             leaf.physical_type,
-                            leaf.type_length,
-                            &raw,
-                            num_values,
-                        )?;
+                            PhysicalType::ByteArray | PhysicalType::FixedLenByteArray
+                        ) {
+                            let budget = out.max_column_bytes - *out.decoded_bytes;
+                            check_byte_budget(4, budget)?;
+                            let mut dst = ByteArrayBuffer::new();
+                            decode_plain_bytes(
+                                leaf.physical_type,
+                                leaf.type_length,
+                                &raw,
+                                num_values,
+                                &mut dst,
+                                budget - 4,
+                            )?;
+                            TypedValues::ByteArray(dst)
+                        } else {
+                            decode_plain_values(
+                                leaf.physical_type,
+                                leaf.type_length,
+                                &raw,
+                                num_values,
+                            )?
+                            .0
+                        };
                         charge_decoded_bytes(
                             out.decoded_bytes,
                             parsed.payload_bytes(),
@@ -1050,6 +1202,19 @@ fn decode_page_values(
     }
     match encoding {
         Encoding::Plain => {
+            if let TypedValues::ByteArray(dst) = out {
+                let before = dst.data.len();
+                decode_plain_bytes(
+                    leaf.physical_type,
+                    leaf.type_length,
+                    src,
+                    non_null,
+                    dst,
+                    max_column_bytes - *decoded_bytes,
+                )?;
+                *decoded_bytes += dst.data.len() - before + 4 * non_null;
+                return Ok(());
+            }
             let (vals, _) =
                 decode_plain_values(leaf.physical_type, leaf.type_length, src, non_null)?;
             out.append(vals, decoded_bytes, max_column_bytes)
@@ -1120,12 +1285,19 @@ fn decode_page_values(
             )))),
         },
         Encoding::DeltaLengthByteArray => {
-            let vals = decode_delta_length_byte_array(src, non_null)?;
-            out.append(
-                TypedValues::ByteArray(vals),
-                decoded_bytes,
-                max_column_bytes,
-            )
+            let TypedValues::ByteArray(dst) = out else {
+                unreachable!()
+            };
+            let (lengths, data) = delta_lengths(src, non_null)?;
+            charge_decoded_bytes(decoded_bytes, data.len() + 4 * non_null, max_column_bytes)?;
+            dst.end_after(data.len())?;
+            let mut end = dst.data.len() as u32;
+            dst.data.extend_from_slice(data);
+            dst.offsets.extend(lengths.into_iter().map(|len| {
+                end += len as u32;
+                end
+            }));
+            Ok(())
         }
         Encoding::DeltaByteArray => {
             let width = match leaf.physical_type {
@@ -1137,24 +1309,20 @@ fn decode_page_values(
                     );
                 }
             };
-            let vals = decode_delta_byte_array(
+            let TypedValues::ByteArray(dst) = out else {
+                unreachable!()
+            };
+            let bytes = decode_delta_byte_array(
                 src,
                 non_null,
                 width,
-                match out {
-                    TypedValues::ByteArray(values) if page.carry_delta => {
-                        values.last().map(Vec::as_slice)
-                    }
-                    _ => None,
-                },
-                max_column_bytes.saturating_sub(*decoded_bytes),
+                dst,
+                page.carry_delta,
+                max_column_bytes - *decoded_bytes,
                 page.admission,
             )?;
-            out.append(
-                TypedValues::ByteArray(vals),
-                decoded_bytes,
-                max_column_bytes,
-            )
+            *decoded_bytes += bytes;
+            Ok(())
         }
         other => Err(ParquetError::from(Unsupported::Encoding(format!(
             "value encoding {other:?}"
@@ -1560,10 +1728,89 @@ fn decode_plain_fixed<'a, T, const N: usize>(
     Ok((out, &src[need..]))
 }
 
+fn check_byte_budget(cost: usize, budget: usize) -> Result<(), ParquetError> {
+    if cost > budget {
+        return Err(MemoryError::too_large(cost as u64, budget as u64).into());
+    }
+    Ok(())
+}
+
+fn decode_plain_bytes<'a>(
+    ptype: PhysicalType,
+    type_length: Option<i32>,
+    mut src: &'a [u8],
+    count: usize,
+    out: &mut ByteArrayBuffer,
+    budget: usize,
+) -> Result<&'a [u8], ParquetError> {
+    match ptype {
+        PhysicalType::ByteArray => {
+            // Every PLAIN BYTE_ARRAY entry carries a 4-byte length prefix.
+            let min_need = count
+                .checked_mul(4)
+                .ok_or_else(|| ParquetError::encoding("PLAIN BYTE_ARRAY count overflow".into()))?;
+            if src.len() < min_need {
+                return Err(ParquetError::encoding(
+                    "truncated PLAIN BYTE_ARRAY len".into(),
+                ));
+            }
+            let mut cost = min_need;
+            check_byte_budget(cost, budget)?;
+            for _ in 0..count {
+                let Some(len_bytes) = src.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+                    return Err(ParquetError::encoding(
+                        "truncated PLAIN BYTE_ARRAY len".into(),
+                    ));
+                };
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                src = &src[4..];
+                if src.len() < len {
+                    return Err(ParquetError::encoding(
+                        "truncated PLAIN BYTE_ARRAY body".into(),
+                    ));
+                }
+                cost = cost.saturating_add(len);
+                check_byte_budget(cost, budget)?;
+                out.push(&src[..len])?;
+                src = &src[len..];
+            }
+            Ok(src)
+        }
+        PhysicalType::FixedLenByteArray => {
+            let flen = usize::try_from(type_length.unwrap_or(0))
+                .map_err(|_| ParquetError::encoding("negative type_length".into()))?;
+            if flen == 0 {
+                if count == 0 {
+                    return Ok(src);
+                }
+                return Err(ParquetError::encoding(
+                    "FIXED_LEN_BYTE_ARRAY requires positive type_length".into(),
+                ));
+            }
+            let need = count.checked_mul(flen).ok_or_else(|| {
+                ParquetError::encoding("FIXED_LEN_BYTE_ARRAY count overflow".into())
+            })?;
+            if src.len() < need {
+                return Err(ParquetError::encoding(
+                    "truncated FIXED_LEN_BYTE_ARRAY".into(),
+                ));
+            }
+            check_byte_budget(need.saturating_add(count.saturating_mul(4)), budget)?;
+            let base = out.data.len();
+            out.end_after(need)?;
+            out.data.extend_from_slice(&src[..need]);
+            out.offsets
+                .extend((1..=count).map(|i| (base + i * flen) as u32));
+            Ok(&src[need..])
+        }
+        _ => unreachable!(),
+    }
+}
+
 fn decode_plain_values(
     ptype: PhysicalType,
     type_length: Option<i32>,
-    mut src: &[u8],
+    src: &[u8],
     count: usize,
 ) -> Result<(TypedValues, &[u8]), ParquetError> {
     match ptype {
@@ -1594,59 +1841,10 @@ fn decode_plain_values(
             let (out, rest) = decode_plain_fixed(src, count, "DOUBLE", f64::from_le_bytes)?;
             Ok((TypedValues::Double(out), rest))
         }
-        PhysicalType::ByteArray => {
-            // Every PLAIN BYTE_ARRAY entry carries a 4-byte length prefix.
-            let min_need = count
-                .checked_mul(4)
-                .ok_or_else(|| ParquetError::encoding("PLAIN BYTE_ARRAY count overflow".into()))?;
-            if src.len() < min_need {
-                return Err(ParquetError::encoding(
-                    "truncated PLAIN BYTE_ARRAY len".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(count.min(4096));
-            for _ in 0..count {
-                let Some(len_bytes) = src.get(..4).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
-                    return Err(ParquetError::encoding(
-                        "truncated PLAIN BYTE_ARRAY len".into(),
-                    ));
-                };
-                let len = u32::from_le_bytes(len_bytes) as usize;
-                src = &src[4..];
-                if src.len() < len {
-                    return Err(ParquetError::encoding(
-                        "truncated PLAIN BYTE_ARRAY body".into(),
-                    ));
-                }
-                out.push(src[..len].to_vec());
-                src = &src[len..];
-            }
-            Ok((TypedValues::ByteArray(out), src))
-        }
-        PhysicalType::FixedLenByteArray => {
-            let flen = usize::try_from(type_length.unwrap_or(0))
-                .map_err(|_| ParquetError::encoding("negative type_length".into()))?;
-            if flen == 0 {
-                if count == 0 {
-                    return Ok((TypedValues::ByteArray(Vec::new()), src));
-                }
-                return Err(ParquetError::encoding(
-                    "FIXED_LEN_BYTE_ARRAY requires positive type_length".into(),
-                ));
-            }
-            let need = count.checked_mul(flen).ok_or_else(|| {
-                ParquetError::encoding("FIXED_LEN_BYTE_ARRAY count overflow".into())
-            })?;
-            if src.len() < need {
-                return Err(ParquetError::encoding(
-                    "truncated FIXED_LEN_BYTE_ARRAY".into(),
-                ));
-            }
-            let mut out = Vec::with_capacity(count.min(4096));
-            for i in 0..count {
-                out.push(src[i * flen..(i + 1) * flen].to_vec());
-            }
-            Ok((TypedValues::ByteArray(out), &src[need..]))
+        PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => {
+            let mut out = ByteArrayBuffer::new();
+            let rest = decode_plain_bytes(ptype, type_length, src, count, &mut out, usize::MAX)?;
+            Ok((TypedValues::ByteArray(out), rest))
         }
         PhysicalType::Int96 => {
             let (out, rest) = decode_plain_fixed(src, count, "INT96", std::convert::identity)?;
@@ -1690,7 +1888,7 @@ fn decode_byte_stream_split(
         )));
     }
     let descriptors = if leaf.physical_type == PhysicalType::FixedLenByteArray {
-        count.saturating_mul(std::mem::size_of::<Vec<u8>>())
+        count.saturating_mul(4)
     } else {
         0
     };
@@ -1710,7 +1908,13 @@ fn decode_byte_stream_split(
         TypedValues::Float(v) => v.extend(gather(src, count).map(f32::from_le_bytes)),
         TypedValues::Double(v) => v.extend(gather(src, count).map(f64::from_le_bytes)),
         TypedValues::ByteArray(v) => {
-            v.extend((0..count).map(|i| (0..width).map(|lane| src[lane * count + i]).collect()))
+            v.end_after(src.len())?;
+            v.data.reserve(src.len());
+            v.offsets.reserve(count);
+            for i in 0..count {
+                v.data.extend((0..width).map(|lane| src[lane * count + i]));
+                v.offsets.push(v.data.len() as u32);
+            }
         }
         _ => unreachable!(),
     }
@@ -1793,86 +1997,76 @@ fn decode_delta_binary_packed(
     Ok((out, r.pos()))
 }
 
-fn decode_delta_length_byte_array(src: &[u8], count: usize) -> Result<Vec<Vec<u8>>, ParquetError> {
-    let (lens, used) = decode_delta_binary_packed(src, count)?;
-    let mut data = &src[used..];
-    let mut out = Vec::with_capacity(count.min(4096));
-    for l in lens {
-        let u = usize::try_from(l)
-            .map_err(|_| ParquetError::encoding("negative DELTA_LENGTH_BYTE_ARRAY len".into()))?;
-        if data.len() < u {
-            return Err(ParquetError::encoding(
-                "truncated DELTA_LENGTH_BYTE_ARRAY payload".into(),
-            ));
-        }
-        out.push(data[..u].to_vec());
-        data = &data[u..];
+// Validate all lengths before using them as slice boundaries or allocating payload storage.
+fn delta_lengths(src: &[u8], count: usize) -> Result<(Vec<i64>, &[u8]), ParquetError> {
+    let (lengths, used) = decode_delta_binary_packed(src, count)?;
+    let data = &src[used..];
+    let mut total = 0usize;
+    for &len in &lengths {
+        let len = usize::try_from(len)
+            .map_err(|_| ParquetError::encoding("invalid DELTA_LENGTH_BYTE_ARRAY len".into()))?;
+        total = total
+            .checked_add(len)
+            .filter(|&n| n <= data.len())
+            .ok_or_else(|| {
+                ParquetError::encoding("truncated DELTA_LENGTH_BYTE_ARRAY payload".into())
+            })?;
     }
-    Ok(out)
+    Ok((lengths, &data[..total]))
 }
 
 fn decode_delta_byte_array(
     src: &[u8],
     count: usize,
     width: Option<usize>,
-    previous_page: Option<&[u8]>,
+    out: &mut ByteArrayBuffer,
+    carry: bool,
     remaining_column_bytes: usize,
     admission: &mut Admission<'_>,
-) -> Result<Vec<Vec<u8>>, ParquetError> {
-    let (prefixes, used_p) = decode_delta_binary_packed(src, count)?;
-    let suffixes = decode_delta_length_byte_array(&src[used_p..], count)?;
-    {
-        let bytes = prefixes
-            .iter()
-            .zip(&suffixes)
-            .try_fold(0usize, |sum, (&prefix, suffix)| {
-                let prefix = usize::try_from(prefix).map_err(|_| {
-                    ParquetError::encoding("negative DELTA_BYTE_ARRAY prefix".into())
-                })?;
-                let len = prefix.saturating_add(suffix.len());
-                if width.is_some_and(|w| w != len) {
-                    return Err(ParquetError::encoding(
-                        "DELTA_BYTE_ARRAY value length disagrees with type_length".into(),
-                    ));
-                }
-                Ok::<_, ParquetError>(sum.saturating_add(len))
-            })?;
-        // Enforce the caller's column budget before growing the reservation or building output.
-        if bytes > remaining_column_bytes {
-            return Err(MemoryError::too_large(bytes as u64, remaining_column_bytes as u64).into());
-        }
-        admission.charge_expansion(bytes, src.len())?;
-    }
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(suffixes.len());
-    let mut total_bytes = 0usize;
-    for (p, suf) in prefixes.into_iter().zip(suffixes) {
-        let plen = usize::try_from(p)
-            .map_err(|_| ParquetError::encoding("negative DELTA_BYTE_ARRAY prefix".into()))?;
-        let previous = out
-            .last()
-            .map(Vec::as_slice)
-            .or(previous_page)
-            .unwrap_or_default();
-        let prefix = previous
-            .get(..plen)
+) -> Result<usize, ParquetError> {
+    let (prefixes, used) = decode_delta_binary_packed(src, count)?;
+    let (lengths, mut suffixes) = delta_lengths(&src[used..], count)?;
+    let mut prev = if carry {
+        out.iter().next_back().map_or(0, <[_]>::len)
+    } else {
+        0
+    };
+    let mut bytes = 0usize;
+    for (&p, &len) in prefixes.iter().zip(&lengths) {
+        let prefix = usize::try_from(p)
+            .ok()
+            .filter(|&n| n <= prev)
             .ok_or_else(|| ParquetError::encoding("DELTA_BYTE_ARRAY prefix overflow".into()))?;
-        let entry_len = plen
-            .checked_add(suf.len())
-            .ok_or_else(|| ParquetError::encoding("DELTA_BYTE_ARRAY length overflow".into()))?;
-        total_bytes = total_bytes
-            .checked_add(entry_len)
-            .filter(|&n| n <= MAX_UNCOMPRESSED_PAGE_BYTES)
-            .ok_or_else(|| {
-                ParquetError::LimitExceeded(format!(
-                    "DELTA_BYTE_ARRAY decoded size exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
-                ))
-            })?;
-        let mut cur = Vec::with_capacity(entry_len);
-        cur.extend_from_slice(prefix);
-        cur.extend_from_slice(&suf);
-        out.push(cur);
+        prev = prefix.saturating_add(len as usize);
+        if width.is_some_and(|w| w != prev) {
+            return Err(ParquetError::encoding(
+                "DELTA_BYTE_ARRAY value length disagrees with type_length".into(),
+            ));
+        }
+        bytes = bytes.saturating_add(prev);
+        if bytes > MAX_UNCOMPRESSED_PAGE_BYTES {
+            return Err(ParquetError::LimitExceeded(format!(
+                "DELTA_BYTE_ARRAY decoded size exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
+            )));
+        }
     }
-    Ok(out)
+    let cost = bytes + count * 4;
+    check_byte_budget(cost, remaining_column_bytes)?;
+    out.end_after(bytes)?;
+    admission.charge_expansion(bytes, src.len())?;
+    out.data.reserve(bytes);
+    out.offsets.reserve(count);
+    for (prefix, len) in prefixes.into_iter().zip(lengths) {
+        if prefix != 0 {
+            let start = out.offsets[out.len() - 1] as usize;
+            out.data.extend_from_within(start..start + prefix as usize);
+        }
+        let (value, rest) = suffixes.split_at(len as usize);
+        out.data.extend_from_slice(value);
+        out.offsets.push(out.data.len() as u32);
+        suffixes = rest;
+    }
+    Ok(cost)
 }
 
 #[cfg(test)]

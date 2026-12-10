@@ -279,10 +279,17 @@ impl<'f> RowGroupPlan<'f> {
         let mut retained = 0u64;
         let mut scratch = 0u64;
         for chunk in &self.chunks {
-            let (_, cm) = self.file.leaf_and_meta(self.rg, chunk.leaf);
+            let (leaf, cm) = self.file.leaf_and_meta(self.rg, chunk.leaf);
             let plain = cm.total_uncompressed_size;
             let count = cm.num_values;
-            let values = plain.saturating_add(count.saturating_mul(32));
+            // Even an empty binary column retains its initial offset.
+            let initial_offset = match leaf.physical_type {
+                crate::PhysicalType::ByteArray | crate::PhysicalType::FixedLenByteArray => 4,
+                _ => 0,
+            };
+            let values = plain
+                .saturating_add(count.saturating_mul(32))
+                .saturating_add(initial_offset);
             retained = retained
                 .saturating_add(chunk.range.len())
                 .saturating_add(values.saturating_mul(2));

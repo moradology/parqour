@@ -157,7 +157,9 @@ fn scalar_conversions_reject_repeated_schema_even_when_all_observed_rep_levels_a
             .into_flat_bool()
             .is_err()
     );
-    let str_col = col(TypedValues::ByteArray(vec![b"a".to_vec(), b"b".to_vec()]));
+    let str_col = col(TypedValues::ByteArray(
+        mini_parquet::ByteArrayBuffer::from_slices([b"a", b"b"]).unwrap(),
+    ));
     assert!(str_col.clone().into_flat_strings().is_err());
     assert!(str_col.into_flat_bytes().is_err());
 }
@@ -580,7 +582,7 @@ mod repeated_strings {
     fn manually_assembled_column_needs_a_threshold_only_for_ambiguous_slots() {
         let manual = |def| {
             DecodedColumn::new(
-                TypedValues::ByteArray(vec![b"a".to_vec()]),
+                TypedValues::ByteArray(mini_parquet::ByteArrayBuffer::from_slices([b"a"]).unwrap()),
                 Levels::Repeated {
                     max_def: 2,
                     max_rep: 1,

@@ -446,7 +446,8 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
         &buf,
         2,
         None,
-        None,
+        &mut ByteArrayBuffer::new(),
+        false,
         usize::MAX,
         &mut admission(&mut unbounded()),
     )
@@ -483,10 +484,10 @@ fn rejects_plain_byte_array_and_fixed_len_oversized_counts() {
 
 #[test]
 fn cumulative_dict_byte_array_cap_and_uncompressed_len_check_1688() {
-    let dict = TypedValues::ByteArray(vec![b"abcdefgh".to_vec()]);
-    let mut out = TypedValues::ByteArray(Vec::new());
+    let dict = TypedValues::ByteArray(ByteArrayBuffer::from_slices([b"abcdefgh"]).unwrap());
+    let mut out = TypedValues::ByteArray(ByteArrayBuffer::new());
     let mut decoded_bytes = 0usize;
-    let entry_cost = 8 + std::mem::size_of::<Vec<u8>>();
+    let entry_cost = 8 + 4;
     let cap = entry_cost + 4;
     // First page fits within cap.
     out.extend_from_dict(&dict, &[0], &mut decoded_bytes, cap)
@@ -786,20 +787,36 @@ fn delta_byte_array_enforces_column_budget_before_growing_reservation() {
 
     let pool = BoundedPool::new(1 << 20);
     let mut reservation = Reservation::reserve(&pool, 10).unwrap();
-    let err = decode_delta_byte_array(&buf, 2, None, None, 4, &mut admission(&mut reservation))
-        .unwrap_err();
+    let mut ok = ByteArrayBuffer::new();
+    let err = decode_delta_byte_array(
+        &buf,
+        2,
+        None,
+        &mut ok,
+        false,
+        12,
+        &mut admission(&mut reservation),
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
     assert_eq!(reservation.bytes(), 10, "reservation must not have grown");
-
-    let ok =
-        decode_delta_byte_array(&buf, 2, None, None, 5, &mut admission(&mut reservation)).unwrap();
-    assert_eq!(ok, vec![b"a".to_vec(), b"abcd".to_vec()]);
+    decode_delta_byte_array(
+        &buf,
+        2,
+        None,
+        &mut ok,
+        false,
+        13,
+        &mut admission(&mut reservation),
+    )
+    .unwrap();
+    assert_eq!(ok.to_vecs(), vec![b"a".to_vec(), b"abcd".to_vec()]);
 }
 
 #[test]
-fn dictionary_entry_storage_is_admitted_from_the_dictionary_page_count() {
+fn packed_dictionary_fits_estimated_headroom() {
     // One data row referencing a dictionary of many one-byte entries: the data-value count
-    // (1) says nothing about the dictionary's per-entry `Vec<u8>` descriptors and allocations.
+    // (1) says nothing about the dictionary's offset count.
     let entries = vec![vec![7u8]; 2000];
     let file = dict_file(&[dict_page(&entries), dict_index_page(1)], 1, None);
     let parquet = ParquetFile::from_slice(&file).unwrap();
@@ -810,20 +827,8 @@ fn dictionary_entry_storage_is_admitted_from_the_dictionary_page_count() {
         .unwrap()
         .reserved_bytes();
 
-    // A pool sized to the estimate cannot also hold the dictionary's retained entries.
+    // The dictionary offsets now fit inside the estimated expansion headroom.
     let pool = BoundedPool::new(estimate);
-    let err = parquet
-        .plan(0, &[0])
-        .unwrap()
-        .admit(&pool)
-        .unwrap()
-        .decode_file_bytes(&file, &DecodeOptions::default())
-        .unwrap_err();
-    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
-    assert_eq!(pool.live_bytes(), 0);
-
-    // With headroom for the dictionary storage it decodes, and the reservation grew for it.
-    let pool = BoundedPool::new(estimate + 2000 * 48);
     let rg = parquet
         .plan(0, &[0])
         .unwrap()
@@ -831,7 +836,11 @@ fn dictionary_entry_storage_is_admitted_from_the_dictionary_page_count() {
         .unwrap()
         .decode_file_bytes(&file, &DecodeOptions::default())
         .unwrap();
-    assert!(rg.reserved_bytes() > estimate);
+    assert_eq!(rg.reserved_bytes(), estimate);
+    assert_eq!(
+        rg.column(0).unwrap().iter_flat_bytes().unwrap().next(),
+        Some(Some(&[7][..]))
+    );
 }
 
 #[cfg(all(feature = "writer", feature = "lz4"))]
@@ -1210,7 +1219,7 @@ mod page_integrity {
                     let cols = decode(&changed, ranged, &opts.with_verify_crc(false)).unwrap();
                     assert_eq!(
                         cols.column(0).unwrap().values(),
-                        &TypedValues::ByteArray(vec![vec![b'b']; 2])
+                        &TypedValues::ByteArray(ByteArrayBuffer::from_slices([b"b"; 2]).unwrap())
                     );
                 }
             }
