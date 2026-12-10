@@ -19,11 +19,12 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["snappy", "gzip", "zstd", "brotli", "geoparquet", "writer"]
+default = ["snappy", "gzip", "zstd", "brotli", "lz4", "geoparquet", "writer"]
 snappy = ["dep:snap"]
 gzip = ["dep:flate2"]
 zstd = ["dep:ruzstd"]
 brotli = ["dep:brotli"]
+lz4 = ["dep:lz4_flex"]
 geoparquet = ["dep:serde_json"]
 writer = []
 
@@ -31,6 +32,7 @@ writer = []
 brotli = { version = "8", default-features = false, features = ["std"], optional = true }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
 ruzstd = { version = "0.9", default-features = false, features = ["std"], optional = true }
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-decode", "safe-encode"], optional = true }
 serde_json = { version = "1", optional = true }
 snap = { version = "1", optional = true }
 thiserror = "2"
@@ -41,6 +43,7 @@ brotli = { version = "8", default-features = false, features = ["std"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 geo-traits = "0.3.0"
 geo-types = "0.7.21"
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-decode", "safe-encode"] }
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 serde_json = "1"
 snap = "1"

@@ -797,3 +797,195 @@ fn dictionary_entry_storage_is_admitted_from_the_dictionary_page_count() {
         .unwrap();
     assert!(rg.reserved_bytes() > estimate);
 }
+
+#[cfg(all(feature = "writer", feature = "lz4"))]
+mod lz4_compat {
+    use super::*;
+    use crate::codec::{compress, lz4_hadoop_decompress};
+
+    fn sample(n: usize) -> Vec<u8> {
+        (0..n).map(|i| ((i * 7) % 13) as u8).collect()
+    }
+
+    fn be(n: usize) -> [u8; 4] {
+        (n as u32).to_be_bytes()
+    }
+
+    /// One Hadoop frame holding the given sub-blocks (each compressed independently).
+    fn hadoop_frame(blocks: &[&[u8]]) -> Vec<u8> {
+        let total: usize = blocks.iter().map(|b| b.len()).sum();
+        let mut out = be(total).to_vec();
+        for b in blocks {
+            let c = lz4_flex::block::compress(b);
+            out.extend_from_slice(&be(c.len()));
+            out.extend_from_slice(&c);
+        }
+        out
+    }
+
+    fn all_codecs() -> Vec<CompressionCodec> {
+        let mut v = vec![CompressionCodec::Uncompressed];
+        #[cfg(feature = "snappy")]
+        v.push(CompressionCodec::Snappy);
+        #[cfg(feature = "gzip")]
+        v.push(CompressionCodec::Gzip);
+        #[cfg(feature = "zstd")]
+        v.push(CompressionCodec::Zstd);
+        #[cfg(feature = "brotli")]
+        v.push(CompressionCodec::Brotli);
+        v.push(CompressionCodec::Lz4Raw);
+        v
+    }
+
+    #[test]
+    fn exact_length_enforced_for_every_codec() {
+        for codec in all_codecs() {
+            for n in [1usize, 5, 1000, 70_000] {
+                let raw = sample(n);
+                let comp = compress(&raw, codec).unwrap();
+                assert_eq!(decompress_page(codec, &comp, n).unwrap(), raw, "{codec} n={n}");
+                assert!(decompress_page(codec, &comp, n - 1).is_err(), "{codec} n-1 n={n}");
+                assert!(decompress_page(codec, &comp, n + 1).is_err(), "{codec} n+1 n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_output_frames() {
+        for codec in all_codecs() {
+            let comp = compress(&[], codec).unwrap();
+            assert_eq!(
+                decompress_page(codec, &comp, 0).unwrap(),
+                Vec::<u8>::new(),
+                "{codec}"
+            );
+            assert!(decompress_page(codec, &comp, 1).is_err(), "{codec}");
+        }
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn multi_member_gzip() {
+        let a = sample(300);
+        let b = sample(500);
+        let mut comp = compress(&a, CompressionCodec::Gzip).unwrap();
+        comp.extend(compress(&b, CompressionCodec::Gzip).unwrap());
+        let mut want = a.clone();
+        want.extend(&b);
+        assert_eq!(
+            decompress_page(CompressionCodec::Gzip, &comp, want.len()).unwrap(),
+            want
+        );
+        assert!(decompress_page(CompressionCodec::Gzip, &comp, want.len() - 1).is_err());
+        assert!(decompress_page(CompressionCodec::Gzip, &comp, want.len() + 1).is_err());
+        // Zero-output member followed by a data member.
+        let mut comp = compress(&[], CompressionCodec::Gzip).unwrap();
+        comp.extend(compress(&a, CompressionCodec::Gzip).unwrap());
+        assert_eq!(
+            decompress_page(CompressionCodec::Gzip, &comp, a.len()).unwrap(),
+            a
+        );
+    }
+
+    #[test]
+    fn hadoop_single_and_multi_frame() {
+        let raw = sample(5000);
+        let single = hadoop_frame(&[&raw]);
+        assert_eq!(
+            decompress_page(CompressionCodec::Lz4, &single, raw.len()).unwrap(),
+            raw
+        );
+        // One frame, several sub-blocks.
+        let multi_block = hadoop_frame(&[&raw[..1000], &raw[1000..3000], &raw[3000..]]);
+        assert_eq!(
+            decompress_page(CompressionCodec::Lz4, &multi_block, raw.len()).unwrap(),
+            raw
+        );
+        // Several frames.
+        let mut multi_frame = hadoop_frame(&[&raw[..2000]]);
+        multi_frame.extend(hadoop_frame(&[&raw[2000..2500], &raw[2500..]]));
+        assert_eq!(
+            decompress_page(CompressionCodec::Lz4, &multi_frame, raw.len()).unwrap(),
+            raw
+        );
+        // Wrong declared page length.
+        assert!(decompress_page(CompressionCodec::Lz4, &single, raw.len() - 1).is_err());
+        assert!(decompress_page(CompressionCodec::Lz4, &single, raw.len() + 1).is_err());
+    }
+
+    #[test]
+    fn legacy_raw_block_fallback() {
+        let raw = sample(4000);
+        let block = lz4_flex::block::compress(&raw);
+        assert_eq!(
+            decompress_page(CompressionCodec::Lz4, &block, raw.len()).unwrap(),
+            raw
+        );
+        // Fallback still demands the exact length.
+        assert!(decompress_page(CompressionCodec::Lz4, &block, raw.len() - 1).is_err());
+        assert!(decompress_page(CompressionCodec::Lz4, &block, raw.len() + 1).is_err());
+    }
+
+    #[test]
+    fn malformed_hadoop_frames_rejected() {
+        let raw = sample(3000);
+        let good = hadoop_frame(&[&raw]);
+        let n = raw.len();
+        // Truncations at every interesting boundary.
+        for cut in [0, 2, 4, 6, 8, good.len() / 2, good.len() - 1] {
+            assert!(
+                decompress_page(CompressionCodec::Lz4, &good[..cut], n).is_err(),
+                "cut {cut}"
+            );
+        }
+        // Trailing garbage.
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(&[0, 0, 0, 1]);
+        assert!(decompress_page(CompressionCodec::Lz4, &trailing, n).is_err());
+        // Oversized frame length header (must not allocate or be trusted).
+        let mut huge = good.clone();
+        huge[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decompress_page(CompressionCodec::Lz4, &huge, n).is_err());
+        // Oversized block length.
+        let mut huge_block = good.clone();
+        huge_block[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(decompress_page(CompressionCodec::Lz4, &huge_block, n).is_err());
+        // Zero-length frame.
+        let mut zero = vec![0u8; 8];
+        zero.extend_from_slice(&good);
+        assert!(decompress_page(CompressionCodec::Lz4, &zero, n).is_err());
+        // Garbage.
+        assert!(decompress_page(CompressionCodec::Lz4, &[0xff; 32], n).is_err());
+        assert!(lz4_hadoop_decompress(&good, n, n - 1).is_err());
+    }
+
+    #[test]
+    fn lz4_and_lz4_raw_are_distinct() {
+        assert_eq!(i32::from(CompressionCodec::Lz4), 5);
+        assert_eq!(i32::from(CompressionCodec::Lz4Raw), 7);
+        assert_ne!(CompressionCodec::Lz4, CompressionCodec::Lz4Raw);
+        assert_eq!(CompressionCodec::Lz4.as_str(), "lz4");
+        assert_eq!(CompressionCodec::Lz4Raw.as_str(), "lz4_raw");
+        let raw = sample(2000);
+        let framed = hadoop_frame(&[&raw]);
+        let block = lz4_flex::block::compress(&raw);
+        // Raw codec does not accept Hadoop framing, and vice versa for the primary path.
+        assert!(decompress_page(CompressionCodec::Lz4Raw, &framed, raw.len()).is_err());
+        assert_eq!(
+            decompress_page(CompressionCodec::Lz4Raw, &block, raw.len()).unwrap(),
+            raw
+        );
+        // Writer produces LZ4_RAW only.
+        assert!(compress(&raw, CompressionCodec::Lz4).is_err());
+    }
+}
+
+#[cfg(not(feature = "lz4"))]
+#[test]
+fn lz4_pages_report_feature_disabled_only_when_decompressed() {
+    for codec in [CompressionCodec::Lz4, CompressionCodec::Lz4Raw] {
+        let err = decompress_page(codec, &[0], 1).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("lz4"));
+    }
+}

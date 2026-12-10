@@ -868,9 +868,21 @@ fn decompress_page(
         CompressionCodec::Snappy => {
             crate::codec::snappy_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
         }
-        CompressionCodec::Gzip => crate::codec::gzip_decompress(src, uncompressed_len),
-        CompressionCodec::Zstd => crate::codec::zstd_decompress(src, uncompressed_len),
-        CompressionCodec::Brotli => crate::codec::brotli_decompress(src, uncompressed_len),
+        CompressionCodec::Gzip => {
+            crate::codec::gzip_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
+        }
+        CompressionCodec::Zstd => {
+            crate::codec::zstd_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
+        }
+        CompressionCodec::Brotli => {
+            crate::codec::brotli_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
+        }
+        CompressionCodec::Lz4Raw => {
+            crate::codec::lz4_raw_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
+        }
+        CompressionCodec::Lz4 => {
+            crate::codec::lz4_hadoop_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
+        }
     }
 }
 

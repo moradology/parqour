@@ -340,9 +340,9 @@ fn unsupported_wire_ids_are_local_to_the_selected_leaf_or_page() {
         ),
         (
             P::Int32,
-            C::Unknown(7),
+            C::Unknown(99),
             E::Plain,
-            U::Codec("lz4_raw (id 7)".into()),
+            U::Codec("unknown (id 99)".into()),
         ),
         (
             P::Int32,

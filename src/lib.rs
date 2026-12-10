@@ -8,7 +8,7 @@
 //! Avoids the heavy `arrow` / `parquet` / `thrift` crate trees while supporting:
 //! - Ranged footer open (`PAR1` + 4-byte metadata length) via a speculative suffix read
 //! - Row-group column byte-range planning and statistics-based pruning
-//! - `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `BROTLI`, `ZSTD` pages (`DataPage` v1, `DataPageV2`,
+//! - `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `BROTLI`, `ZSTD`, `LZ4_RAW` (and read-only legacy `LZ4`) pages (`DataPage` v1, `DataPageV2`,
 //!   `DictionaryPage`)
 //! - `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`, and `DELTA_*` encodings
 //! - Flat scalar columns, nested `STRUCT`s (`bbox.{xmin,ymin,xmax,ymax}`), `LIST`s and `MAP`s
@@ -53,7 +53,7 @@
 //!
 //! | Feature | Default | Enables |
 //! |---|---|---|
-//! | `snappy`, `gzip`, `zstd`, `brotli` | yes | that page codec; without it, pages using it fail with [`Unsupported::FeatureDisabled`] |
+//! | `snappy`, `gzip`, `zstd`, `brotli`, `lz4` | yes | that page codec (`lz4`: `LZ4_RAW` plus read-only legacy `LZ4`); without it, pages using it fail with [`Unsupported::FeatureDisabled`] |
 //! | `geoparquet` | yes | the `geoparquet` module (pulls in `serde_json`) |
 //! | `writer` | yes | the `writer` module |
 

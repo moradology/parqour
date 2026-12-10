@@ -8,6 +8,8 @@ fn compression_codec_display_and_from_str_roundtrip() {
         CompressionCodec::Gzip,
         CompressionCodec::Brotli,
         CompressionCodec::Zstd,
+        CompressionCodec::Lz4,
+        CompressionCodec::Lz4Raw,
     ] {
         assert_eq!(c.to_string().parse::<CompressionCodec>().unwrap(), c);
     }
@@ -15,7 +17,7 @@ fn compression_codec_display_and_from_str_roundtrip() {
         "none".parse::<CompressionCodec>().unwrap(),
         CompressionCodec::Uncompressed
     );
-    let err = "lz4".parse::<CompressionCodec>().unwrap_err();
+    let err = "lzo".parse::<CompressionCodec>().unwrap_err();
     assert!(err.to_string().contains("zstd"));
 }
 
