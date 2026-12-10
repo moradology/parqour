@@ -41,6 +41,8 @@ impl fmt::Display for Stage {
 pub enum Unsupported {
     /// Encrypted Parquet footer (PARE magic).
     EncryptedFooter,
+    /// Column chunk protected by Parquet modular encryption.
+    EncryptedColumn,
     /// Column data lives in another file, as in an external metadata summary.
     ExternalColumnChunk(String),
     /// A compression codec, by name or Thrift id (e.g. `LZ4`).
@@ -57,6 +59,7 @@ impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EncryptedFooter => f.write_str("encrypted footer (PARE)"),
+            Self::EncryptedColumn => f.write_str("encrypted column chunk"),
             Self::ExternalColumnChunk(path) => {
                 write!(f, "column chunk stored in external file '{path}'")
             }

@@ -192,6 +192,7 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
 
     let make_col =
         |lo: f64, hi: f64, null_count: Option<u64>, is_legacy: bool| ColumnChunkMetaData {
+            encrypted: false,
             file_path: None,
             meta_data: Some(ColumnMetaData {
                 physical_type: PhysicalType::Double,

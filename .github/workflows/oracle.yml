@@ -20,6 +20,14 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: cargo build --example parquet_oracle_dump --example writer_interop_emit --example geo_oracle_probe
       - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
+      - name: Check out pinned Apache corpus
+        run: |
+          pin=$(python3 -c 'import json; print(json.load(open("tests/oracle/apache_corpus_manifest.json"))["commit"])')
+          git init "$RUNNER_TEMP/parquet-testing"
+          git -C "$RUNNER_TEMP/parquet-testing" fetch --depth=1 https://github.com/apache/parquet-testing.git "$pin"
+          git -C "$RUNNER_TEMP/parquet-testing" checkout --detach "$pin"
+      - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/apache_corpus_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
+      - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/hadoop_provenance_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
       - run: uv run --no-project --with shapely --with duckdb python tests/oracle/wkb_oracle.py
       - run: uv run --no-project --with pyarrow==26.0.1 --with duckdb python tests/oracle/writer_interop_oracle.py
       - run: uv run --no-project --with datafusion --with pyarrow python tests/oracle/datafusion_oracle.py
