@@ -30,7 +30,7 @@ geoparquet = ["dep:serde_json"]
 writer = []
 
 [dependencies]
-blosc-decode = { git = "https://github.com/moradology/blosc-decode", rev = "ed091e0", default-features = false, features = ["zstd"], optional = true }
+blosc-decode = { git = "https://github.com/moradology/blosc-decode", rev = "c94294d", default-features = false, features = ["zstd"], optional = true }
 brotli = { version = "8", default-features = false, features = ["std"], optional = true }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
 ruzstd = { version = "0.9", default-features = false, features = ["std"], optional = true }
