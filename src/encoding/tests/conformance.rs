@@ -62,7 +62,7 @@ fn byte_stream_split_fixed_widths_and_column_budget() {
         let file = build_single_page_parquet(spec, &payload);
         let meta = parse(&file);
         let (chunk, cm) = chunk_of(&meta, &file);
-        let cap = payload.len() + 2 * std::mem::size_of::<Vec<u8>>();
+        let cap = payload.len() + 3 * 4;
         let decode = |limit| decode_with_cap(&meta.leaves[0], &cm, chunk, limit);
         let expected = [
             Some((0..width as u8).collect()),
@@ -347,5 +347,103 @@ fn delta_array_type_and_reconstructed_width() {
             ),
             Err(ParquetError::Unsupported(_))
         ));
+    }
+}
+
+#[test]
+fn packed_bytes_and_borrowed_null_rows() {
+    let mut buf = ByteArrayBuffer::default();
+    assert!(buf.is_empty());
+    assert_eq!(buf.offsets(), &[0]);
+    for s in [b"ab".as_slice(), b"", b"c"] {
+        buf.push(s).unwrap();
+    }
+    assert_eq!(buf.len(), 3);
+    assert_eq!(buf.data(), b"abc");
+    assert_eq!(buf.offsets(), &[0, 2, 2, 3]);
+    assert_eq!(&buf[1], b"");
+    assert_eq!(buf.get(usize::MAX), None);
+    let mut it = buf.iter();
+    assert_eq!(it.next_back(), Some(b"c".as_slice()));
+    assert_eq!(it.next(), Some(b"ab".as_slice()));
+    assert_eq!(it.len(), 1);
+    assert_eq!(
+        buf.end_after(usize::MAX).unwrap_err().kind(),
+        crate::ErrorKind::LimitExceeded
+    );
+    let data = buf.data().as_ptr();
+    let col = DecodedColumn::new(
+        TypedValues::ByteArray(buf),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![0, 1, 1, 0, 1],
+        },
+    )
+    .unwrap();
+    let mut rows = col.iter_flat_bytes().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows.next(), Some(None));
+    assert_eq!(rows.next().unwrap().unwrap().as_ptr(), data);
+    assert_eq!(
+        rows.collect::<Vec<_>>(),
+        [Some(b"".as_slice()), None, Some(b"c".as_slice())]
+    );
+    let nulls = DecodedColumn::new(
+        TypedValues::ByteArray(ByteArrayBuffer::new()),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![0, 0],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        nulls.iter_flat_bytes().unwrap().collect::<Vec<_>>(),
+        [None, None]
+    );
+}
+
+#[test]
+fn packed_layout_across_encodings() {
+    use Encoding::{ByteStreamSplit, DeltaByteArray, DeltaLengthByteArray, Plain};
+    use PhysicalType::{ByteArray, FixedLenByteArray};
+    let lengths = [128, 1, 4, 2, 4, 0, 0, 0, 0, 0]; // [2, 2]
+    let prefixes = [128, 1, 4, 2, 0, 4, 0, 0, 0, 0]; // [0, 2]
+    let suffix_lengths = [128, 1, 4, 2, 4, 3, 0, 0, 0, 0]; // [2, 0]
+    let file = dict_file(&[dict_page(&[b"ab".to_vec()]), dict_index_page(2)], 2, None);
+    let check = |col: &DecodedColumn| {
+        let TypedValues::ByteArray(buf) = col.values() else {
+            panic!()
+        };
+        assert_eq!(buf.offsets(), &[0, 2, 4]);
+        assert_eq!(buf.data(), b"abab");
+        assert_eq!(buf.to_vecs(), [b"ab", b"ab"]);
+    };
+    let meta = parse(&file);
+    let (chunk, cm) = chunk_of(&meta, &file);
+    // Dictionary: two payload bytes and two offsets. Output: four bytes and three offsets.
+    let cap = (2 + 2 * 4) + (4 + 3 * 4);
+    assert!(decode_with_cap(&meta.leaves[0], &cm, chunk, cap - 1).is_err());
+    check(&decode_with_cap(&meta.leaves[0], &cm, chunk, cap).unwrap());
+    check(decode_leaves(&file, 0, &[0]).unwrap().column(0).unwrap());
+    for (pt, enc, payload) in [
+        (ByteArray, Plain, b"\x02\0\0\0ab\x02\0\0\0ab".to_vec()),
+        (FixedLenByteArray, Plain, b"abab".to_vec()),
+        (FixedLenByteArray, ByteStreamSplit, b"aabb".to_vec()),
+        (
+            ByteArray,
+            DeltaLengthByteArray,
+            [&lengths[..], b"abab"].concat(),
+        ),
+        (
+            ByteArray,
+            DeltaByteArray,
+            [&prefixes[..], &suffix_lengths, b"ab"].concat(),
+        ),
+    ] {
+        let page = SinglePageSpec {
+            type_length: (pt == FixedLenByteArray).then_some(2),
+            ..spec(2, pt, enc)
+        };
+        check(&decode_page(page, &payload).unwrap());
     }
 }

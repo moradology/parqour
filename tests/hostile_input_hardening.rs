@@ -21,7 +21,7 @@ fn map_column(
     values: &[&str],
 ) -> Result<DecodedColumn, ParquetError> {
     DecodedColumn::new(
-        TypedValues::ByteArray(values.iter().map(|v| v.as_bytes().to_vec()).collect()),
+        TypedValues::ByteArray(mini_parquet::ByteArrayBuffer::from_slices(values).unwrap()),
         Levels::Repeated {
             max_def: 2,
             max_rep: 1,

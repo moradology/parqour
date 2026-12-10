@@ -94,6 +94,20 @@ pub fn assert_decoded_invariants(leaf: &LeafColumn, dc: &DecodedColumn, num_rows
         dc.values().len(),
         "non-null slots != decoded values"
     );
+    if let mini_parquet::TypedValues::ByteArray(values) = dc.values() {
+        assert_eq!(values.offsets().first(), Some(&0));
+        assert_eq!(values.offsets().len(), non_null + 1);
+        assert!(values.offsets().windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(
+            values.offsets().last().copied().unwrap() as usize,
+            values.data().len()
+        );
+        if !leaf.is_repeated() {
+            let rows = dc.iter_flat_bytes().unwrap();
+            assert_eq!(rows.len(), dc.num_slots());
+            assert!(rows.flatten().eq(values.iter()));
+        }
+    }
     if !leaf.is_repeated() {
         assert!(levels.rep_levels().is_none());
         assert_eq!(dc.num_slots() as u64, num_rows, "scalar cardinality");
