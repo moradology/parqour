@@ -8,7 +8,7 @@ fn disabled(feature: &'static str) -> ParquetError {
 }
 
 /// Read `reader` to EOF, requiring exactly `expected_len` bytes (and never more than `max_bytes`).
-#[cfg(any(feature = "gzip", feature = "brotli"))]
+#[cfg(feature = "brotli")]
 fn read_exact_len(
     reader: &mut dyn std::io::Read,
     expected_len: usize,
@@ -35,7 +35,7 @@ fn read_exact_len(
 /// Fills an 8 KiB stack buffer before pre-allocating `init_cap.min(max_bytes)`, so
 /// high-ratio pages allocate once without repeated growth while hostile truncated streams
 /// never trigger a large up-front allocation.
-#[cfg(any(feature = "gzip", feature = "brotli"))]
+#[cfg(feature = "brotli")]
 fn read_capped(
     reader: &mut dyn std::io::Read,
     init_cap: usize,
@@ -102,31 +102,47 @@ pub(crate) fn snappy_decompress_into(_src: &[u8], _dst: &mut [u8]) -> Result<(),
     Err(disabled("snappy"))
 }
 
+/// GZIP (RFC 1952) decoder workspace kept across pages so its Huffman tables are allocated once
+/// (lazily on first GZIP page, keeping `PageDecompressor` small on the stack).
+#[derive(Default)]
+pub(crate) struct GzipDecoder {
+    #[cfg(feature = "gzip")]
+    scratch: Option<Box<blosc_decode::zlib::ZlibScratch>>,
+}
+
+/// Decompress one or more concatenated RFC 1952 GZIP members into exactly `dst.len()` bytes.
 #[cfg(feature = "gzip")]
-pub(crate) fn gzip_decompress(
+pub(crate) fn gzip_decompress_into(
+    decoder: &mut GzipDecoder,
     src: &[u8],
-    expected_len: usize,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ParquetError> {
-    if src.len() < 18 || src[0] != 0x1f || src[1] != 0x8b {
-        return Err(ParquetError::codec(
-            "gzip decompress error: invalid or truncated gzip header".into(),
-        ));
+    dst: &mut [u8],
+) -> Result<(), ParquetError> {
+    let scratch = decoder
+        .scratch
+        .get_or_insert_with(|| Box::new(blosc_decode::zlib::ZlibScratch::new()));
+    let produced =
+        blosc_decode::zlib::decompress_gzip_into(src, dst, scratch).map_err(|e| match e {
+            blosc_decode::zlib::Error::OutputTooSmall => ParquetError::codec(format!(
+                "gzip decompress error: output exceeds {} bytes",
+                dst.len()
+            )),
+            other => ParquetError::codec(format!("gzip decompress error: {other}")),
+        })?;
+    if produced != dst.len() {
+        return Err(ParquetError::codec(format!(
+            "gzip decompress error: produced {produced} bytes, page header declares {}",
+            dst.len()
+        )));
     }
-    read_exact_len(
-        &mut flate2::read::MultiGzDecoder::new(src),
-        expected_len,
-        max_bytes,
-        "gzip",
-    )
+    Ok(())
 }
 
 #[cfg(not(feature = "gzip"))]
-pub(crate) fn gzip_decompress(
+pub(crate) fn gzip_decompress_into(
+    _decoder: &mut GzipDecoder,
     _src: &[u8],
-    _expected_len: usize,
-    _max_bytes: usize,
-) -> Result<Vec<u8>, ParquetError> {
+    _dst: &mut [u8],
+) -> Result<(), ParquetError> {
     Err(disabled("gzip"))
 }
 
@@ -204,17 +220,30 @@ pub(crate) fn brotli_decompress(
     Err(disabled("brotli"))
 }
 
-/// Decompress a bare LZ4 block into exactly `expected_len` bytes.
+/// `LZ4_RAW` (wire ID 7): one bare LZ4 block decoded into exactly `dst.len()` bytes.
 #[cfg(feature = "lz4")]
-fn lz4_block_exact(src: &[u8], expected_len: usize) -> Result<Vec<u8>, ParquetError> {
-    let out = lz4_flex::block::decompress(src, expected_len)
+pub(crate) fn lz4_raw_decompress_into(src: &[u8], dst: &mut [u8]) -> Result<(), ParquetError> {
+    let produced = blosc_decode::lz4::decompress_into(src, dst)
         .map_err(|e| ParquetError::codec(format!("lz4 decompress error: {e}")))?;
-    if out.len() != expected_len {
+    if produced != dst.len() {
         return Err(ParquetError::codec(format!(
-            "lz4 decompress error: produced {} bytes, expected {expected_len}",
-            out.len()
+            "lz4 decompress error: produced {produced} bytes, expected {}",
+            dst.len()
         )));
     }
+    Ok(())
+}
+
+#[cfg(not(feature = "lz4"))]
+pub(crate) fn lz4_raw_decompress_into(_src: &[u8], _dst: &mut [u8]) -> Result<(), ParquetError> {
+    Err(disabled("lz4"))
+}
+
+/// Decompress a bare LZ4 block into a newly allocated buffer of exactly `expected_len` bytes.
+#[cfg(feature = "lz4")]
+fn lz4_block_exact(src: &[u8], expected_len: usize) -> Result<Vec<u8>, ParquetError> {
+    let mut out = vec![0u8; expected_len];
+    lz4_raw_decompress_into(src, &mut out)?;
     Ok(out)
 }
 
@@ -226,26 +255,6 @@ fn check_block_cap(codec: &str, expected_len: usize, max_bytes: usize) -> Result
         )));
     }
     Ok(())
-}
-
-/// `LZ4_RAW` (wire ID 7): one bare LZ4 block.
-#[cfg(feature = "lz4")]
-pub(crate) fn lz4_raw_decompress(
-    src: &[u8],
-    expected_len: usize,
-    max_bytes: usize,
-) -> Result<Vec<u8>, ParquetError> {
-    check_block_cap("lz4", expected_len, max_bytes)?;
-    lz4_block_exact(src, expected_len)
-}
-
-#[cfg(not(feature = "lz4"))]
-pub(crate) fn lz4_raw_decompress(
-    _src: &[u8],
-    _expected_len: usize,
-    _max_bytes: usize,
-) -> Result<Vec<u8>, ParquetError> {
-    Err(disabled("lz4"))
 }
 
 /// Each Hadoop frame declares its total output size. Sub-blocks have independent
@@ -303,7 +312,7 @@ pub(crate) fn lz4_hadoop_decompress(
 ) -> Result<Vec<u8>, ParquetError> {
     check_block_cap("lz4", expected_len, max_bytes)?;
     match hadoop_frames(src, expected_len, |block, dst| {
-        lz4_flex::block::decompress_into(block, dst)
+        blosc_decode::lz4::decompress_into(block, dst)
             .map_err(|e| ParquetError::codec(format!("lz4 decompress error: {e}")))
     }) {
         Ok(v) => Ok(v),

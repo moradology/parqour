@@ -1839,10 +1839,11 @@ fn check_page_size(uncompressed_len: usize) -> Result<(), ParquetError> {
 
 /// Page decompression state reused across the pages and column chunks of a row group: an
 /// output buffer that grows to the largest page seen (covered by the plan's per-column scratch
-/// estimate) and the Zstandard decoder's window and entropy tables.
+/// estimate) and reusable Zstandard/GZIP decoder workspaces.
 #[derive(Default)]
 pub(crate) struct PageDecompressor {
     scratch: Vec<u8>,
+    gzip: crate::codec::GzipDecoder,
     zstd: crate::codec::ZstdDecoder,
 }
 
@@ -1872,9 +1873,19 @@ impl PageDecompressor {
                 crate::codec::snappy_decompress_into(src, out)?;
                 Ok(out)
             }
+            CompressionCodec::Gzip => {
+                let out = page_buffer(&mut self.scratch, uncompressed_len);
+                crate::codec::gzip_decompress_into(&mut self.gzip, src, out)?;
+                Ok(out)
+            }
             CompressionCodec::Zstd => {
                 let out = page_buffer(&mut self.scratch, uncompressed_len);
                 crate::codec::zstd_decompress_into(&mut self.zstd, src, out)?;
+                Ok(out)
+            }
+            CompressionCodec::Lz4Raw => {
+                let out = page_buffer(&mut self.scratch, uncompressed_len);
+                crate::codec::lz4_raw_decompress_into(src, out)?;
                 Ok(out)
             }
             _ => {
@@ -1907,9 +1918,7 @@ fn decompress_owned(
 ) -> Result<Vec<u8>, ParquetError> {
     let max = MAX_UNCOMPRESSED_PAGE_BYTES;
     let decoded = match codec {
-        CompressionCodec::Gzip => crate::codec::gzip_decompress(src, uncompressed_len, max),
         CompressionCodec::Brotli => crate::codec::brotli_decompress(src, uncompressed_len, max),
-        CompressionCodec::Lz4Raw => crate::codec::lz4_raw_decompress(src, uncompressed_len, max),
         CompressionCodec::Lzo => crate::codec::lzo_hadoop_decompress(src, uncompressed_len, max),
         CompressionCodec::Lz4 => crate::codec::lz4_hadoop_decompress(src, uncompressed_len, max),
         _ => Err(Unsupported::Codec(codec.to_string()).into()),
