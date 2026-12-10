@@ -139,22 +139,26 @@ pub trait MemoryGrant: Send + Sync + fmt::Debug {
 
 /// Shared, lock-free transient working-memory budget.
 #[derive(Debug)]
-pub struct WorkingMemoryBudget {
-    limit_bytes: u64,
-    live_bytes: AtomicU64,
-    peak_bytes: AtomicU64,
-    backend: Option<Arc<dyn MemoryBackend>>,
+pub struct WorkingMemoryBudget(BudgetInner);
+
+#[derive(Debug)]
+enum BudgetInner {
+    Counter {
+        limit_bytes: u64,
+        live_bytes: AtomicU64,
+        peak_bytes: AtomicU64,
+    },
+    Backend(Arc<dyn MemoryBackend>),
 }
 
 impl WorkingMemoryBudget {
     /// Create a budget enforcing a hard ceiling of `limit_bytes`.
     pub fn new(limit_bytes: u64) -> Self {
-        Self {
+        Self(BudgetInner::Counter {
             limit_bytes,
             live_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
-            backend: None,
-        }
+        })
     }
 
     /// A budget whose admission is delegated to a host [`MemoryBackend`].
@@ -162,10 +166,7 @@ impl WorkingMemoryBudget {
     /// The built-in counters are unused: [`Self::limit_bytes`] reports `u64::MAX` and
     /// [`Self::live_bytes`] / [`Self::peak_bytes`] stay `0`; the backend owns the accounting.
     pub fn from_backend(backend: Arc<dyn MemoryBackend>) -> Self {
-        Self {
-            backend: Some(backend),
-            ..Self::unlimited()
-        }
+        Self(BudgetInner::Backend(backend))
     }
 
     /// A budget that never rejects.
@@ -175,65 +176,78 @@ impl WorkingMemoryBudget {
 
     /// Configured ceiling in bytes.
     pub fn limit_bytes(&self) -> u64 {
-        self.limit_bytes
+        match &self.0 {
+            BudgetInner::Counter { limit_bytes, .. } => *limit_bytes,
+            BudgetInner::Backend(_) => u64::MAX,
+        }
     }
 
     /// Bytes currently reserved.
     pub fn live_bytes(&self) -> u64 {
-        self.live_bytes.load(Ordering::Acquire)
+        match &self.0 {
+            BudgetInner::Counter { live_bytes, .. } => live_bytes.load(Ordering::Acquire),
+            BudgetInner::Backend(_) => 0,
+        }
     }
 
     /// High-water mark of reserved bytes.
     pub fn peak_bytes(&self) -> u64 {
-        self.peak_bytes.load(Ordering::Relaxed)
+        match &self.0 {
+            BudgetInner::Counter { peak_bytes, .. } => peak_bytes.load(Ordering::Relaxed),
+            BudgetInner::Backend(_) => 0,
+        }
     }
 
     /// Fail-fast reservation of `bytes`, returning an RAII lease.
     pub fn try_acquire(self: &Arc<Self>, bytes: u64) -> Result<WorkingMemoryLease, WorkError> {
-        if let Some(backend) = &self.backend {
-            return Ok(WorkingMemoryLease {
-                budget: None,
-                grant: Some(backend.try_acquire(bytes)?),
+        match &self.0 {
+            BudgetInner::Backend(backend) => Ok(WorkingMemoryLease {
+                inner: LeaseInner::Grant(backend.try_acquire(bytes)?),
                 bytes,
-            });
+            }),
+            BudgetInner::Counter { .. } => {
+                if bytes != 0 {
+                    self.reserve(bytes, bytes)?;
+                }
+                Ok(WorkingMemoryLease {
+                    inner: LeaseInner::Counter(Arc::clone(self)),
+                    bytes,
+                })
+            }
         }
-        if bytes != 0 {
-            self.reserve(bytes, bytes)?;
-        }
-        Ok(WorkingMemoryLease {
-            budget: Some(Arc::clone(self)),
-            grant: None,
-            bytes,
-        })
     }
 
     fn reserve(&self, delta: u64, total_needed: u64) -> Result<(), WorkError> {
-        if total_needed > self.limit_bytes {
+        let BudgetInner::Counter {
+            limit_bytes,
+            live_bytes,
+            peak_bytes,
+        } = &self.0
+        else {
+            return Ok(());
+        };
+        let limit_bytes = *limit_bytes;
+        if total_needed > limit_bytes {
             return Err(WorkError::TooLarge {
                 needed: total_needed,
-                limit: self.limit_bytes,
+                limit: limit_bytes,
             });
         }
-        let mut cur = self.live_bytes.load(Ordering::Acquire);
+        let mut cur = live_bytes.load(Ordering::Acquire);
         loop {
             let next = match cur.checked_add(delta) {
-                Some(n) if n <= self.limit_bytes => n,
+                Some(n) if n <= limit_bytes => n,
                 _ => {
                     return Err(WorkError::Busy {
                         needed: total_needed,
-                        available: self.limit_bytes.saturating_sub(cur),
-                        limit: self.limit_bytes,
+                        available: limit_bytes.saturating_sub(cur),
+                        limit: limit_bytes,
                     });
                 }
             };
-            match self.live_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
+            match live_bytes.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
                 Ok(_) => {
-                    self.peak_bytes.fetch_max(next, Ordering::Relaxed);
+                    peak_bytes.fetch_max(next, Ordering::Relaxed);
                     return Ok(());
                 }
                 Err(observed) => cur = observed,
@@ -242,8 +256,10 @@ impl WorkingMemoryBudget {
     }
 
     fn release(&self, bytes: u64) {
-        if bytes != 0 {
-            self.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        if let BudgetInner::Counter { live_bytes, .. } = &self.0
+            && bytes != 0
+        {
+            live_bytes.fetch_sub(bytes, Ordering::AcqRel);
         }
     }
 }
@@ -251,17 +267,22 @@ impl WorkingMemoryBudget {
 /// Movable RAII lease over bytes reserved from a [`WorkingMemoryBudget`].
 #[derive(Debug)]
 pub struct WorkingMemoryLease {
-    budget: Option<Arc<WorkingMemoryBudget>>,
-    grant: Option<Box<dyn MemoryGrant>>,
+    inner: LeaseInner,
     bytes: u64,
+}
+
+#[derive(Debug)]
+enum LeaseInner {
+    Inert,
+    Counter(Arc<WorkingMemoryBudget>),
+    Grant(Box<dyn MemoryGrant>),
 }
 
 impl WorkingMemoryLease {
     /// Inert zero-byte lease with no backing budget.
     pub const fn inert() -> Self {
         Self {
-            budget: None,
-            grant: None,
+            inner: LeaseInner::Inert,
             bytes: 0,
         }
     }
@@ -271,15 +292,18 @@ impl WorkingMemoryLease {
         self.bytes
     }
 
-    /// Grow to `target_bytes`, reserving only the delta. No-op if already at least that large.
+    /// Grow to `target_bytes`, reserving only the delta. No-op if already at least that large,
+    /// and always a no-op on an inert lease.
     pub fn try_grow_to(&mut self, target_bytes: u64) -> Result<(), WorkError> {
         if target_bytes <= self.bytes {
             return Ok(());
         }
-        if let Some(grant) = &mut self.grant {
-            grant.try_grow_to(target_bytes)?;
-        } else if let Some(budget) = &self.budget {
-            budget.reserve(target_bytes - self.bytes, target_bytes)?;
+        match &mut self.inner {
+            LeaseInner::Inert => return Ok(()),
+            LeaseInner::Grant(grant) => grant.try_grow_to(target_bytes)?,
+            LeaseInner::Counter(budget) => {
+                budget.reserve(target_bytes - self.bytes, target_bytes)?
+            }
         }
         self.bytes = target_bytes;
         Ok(())
@@ -288,7 +312,7 @@ impl WorkingMemoryLease {
 
 impl Drop for WorkingMemoryLease {
     fn drop(&mut self) {
-        if let Some(budget) = &self.budget {
+        if let LeaseInner::Counter(budget) = &self.inner {
             budget.release(self.bytes);
         }
     }
@@ -364,6 +388,13 @@ mod tests {
         fn drop(&mut self) {
             *self.live.lock().unwrap() -= self.held;
         }
+    }
+
+    #[test]
+    fn inert_lease_growth_is_a_noop() {
+        let mut lease = WorkingMemoryLease::inert();
+        lease.try_grow_to(1 << 20).unwrap();
+        assert_eq!(lease.bytes(), 0);
     }
 
     #[test]
