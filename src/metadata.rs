@@ -380,6 +380,8 @@ pub struct SchemaElement {
     pub(crate) repetition: Option<Repetition>,
     pub(crate) num_children: Option<i32>,
     pub(crate) converted_type: Option<i32>,
+    scale: Option<i32>,
+    precision: Option<i32>,
     pub(crate) logical_type: Option<LogicalType>,
 }
 
@@ -414,6 +416,17 @@ impl SchemaElement {
         self.converted_type
     }
 
+    /// Decimal precision and scale, preferring the modern annotation when present.
+    pub fn decimal_params(&self) -> Option<(i32, i32)> {
+        match self.logical_type {
+            Some(LogicalType::Decimal { precision, scale }) => Some((precision, scale)),
+            None if self.converted_type == Some(5) => {
+                Some((self.precision?, self.scale.unwrap_or(0)))
+            }
+            _ => None,
+        }
+    }
+
     /// Logical type annotation, if any.
     pub fn logical_type(&self) -> Option<LogicalType> {
         self.logical_type.clone()
@@ -431,6 +444,7 @@ pub struct LeafColumn {
     pub(crate) max_def_level: u16,
     pub(crate) max_rep_level: u16,
     pub(crate) converted_type: Option<i32>,
+    pub(crate) decimal_params: Option<(i32, i32)>,
     pub(crate) logical_type: Option<LogicalType>,
 }
 
@@ -484,33 +498,60 @@ impl LeafColumn {
         self.path.len() == path.len() && self.path.iter().zip(path).all(|(a, b)| a == b)
     }
 
-    /// Returns `(TimeUnit, is_adjusted_to_utc)` when this column is a Parquet `TIMESTAMP`.
-    pub fn timestamp_unit(&self) -> Option<(TimeUnit, bool)> {
-        if let Some(LogicalType::Timestamp {
-            is_adjusted_to_utc,
-            unit,
-        }) = self.logical_type
-        {
-            return Some((unit, is_adjusted_to_utc));
-        }
-        match self.converted_type {
-            Some(9) => Some((TimeUnit::Millis, true)),
-            Some(10) => Some((TimeUnit::Micros, true)),
+    /// Decimal precision and scale from the modern or converted annotation.
+    pub fn decimal_params(&self) -> Option<(i32, i32)> {
+        self.decimal_params
+    }
+
+    /// Returns `(unit, is_adjusted_to_utc)` for a modern or converted Parquet TIME.
+    pub fn time_unit(&self) -> Option<(TimeUnit, bool)> {
+        match (&self.logical_type, self.converted_type) {
+            (
+                Some(LogicalType::Time {
+                    unit,
+                    is_adjusted_to_utc,
+                }),
+                _,
+            ) => Some((*unit, *is_adjusted_to_utc)),
+            (None, Some(7)) => Some((TimeUnit::Millis, true)),
+            (None, Some(8)) => Some((TimeUnit::Micros, true)),
             _ => None,
         }
     }
 
-    /// Returns `true` when this column is a Parquet `DATE` (`INT32` days since 1970-01-01).
+    /// Returns `(unit, is_adjusted_to_utc)` for a modern or converted Parquet TIMESTAMP.
+    pub fn timestamp_unit(&self) -> Option<(TimeUnit, bool)> {
+        match (&self.logical_type, self.converted_type) {
+            (
+                Some(LogicalType::Timestamp {
+                    unit,
+                    is_adjusted_to_utc,
+                }),
+                _,
+            ) => Some((*unit, *is_adjusted_to_utc)),
+            (None, Some(9)) => Some((TimeUnit::Millis, true)),
+            (None, Some(10)) => Some((TimeUnit::Micros, true)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for a modern or converted DATE (days since 1970-01-01).
     pub fn is_date(&self) -> bool {
-        self.logical_type == Some(LogicalType::Date) || self.converted_type == Some(6)
+        matches!(
+            (&self.logical_type, self.converted_type),
+            (Some(LogicalType::Date), _) | (None, Some(6))
+        )
     }
 
     /// Returns `true` when this column represents UTF-8 text (`STRING` / `UTF8` / `ENUM` / `JSON`).
     pub fn is_string(&self) -> bool {
         matches!(
-            self.logical_type,
-            Some(LogicalType::String | LogicalType::Enum | LogicalType::Json)
-        ) || matches!(self.converted_type, Some(0 | 4 | 19))
+            (&self.logical_type, self.converted_type),
+            (
+                Some(LogicalType::String | LogicalType::Enum | LogicalType::Json),
+                _
+            ) | (None, Some(0 | 4 | 19))
+        )
     }
 
     /// Returns `true` when this column has an explicit unsigned integer logical/converted type.
@@ -544,7 +585,15 @@ pub enum Bounds<'a> {
         /// Plain-encoded maximum.
         max: &'a [u8],
     },
-    /// `Statistics.min_value`/`max_value` (fields 6/5).
+    /// Modern bounds with at least one endpoint explicitly marked inexact.
+    Enclosing {
+        /// Plain-encoded lower bound.
+        min: &'a [u8],
+        /// Plain-encoded upper bound.
+        max: &'a [u8],
+    },
+    /// Modern min/max pair with neither endpoint explicitly marked inexact.
+    /// Inspect the exactness accessors on [`ColumnStats`] to distinguish omitted flags.
     Exact {
         /// Plain-encoded minimum.
         min: &'a [u8],
@@ -558,13 +607,15 @@ pub(crate) enum StoredBounds {
     #[default]
     Missing,
     Legacy(Vec<u8>, Vec<u8>),
-    Exact(Vec<u8>, Vec<u8>),
+    Modern(Vec<u8>, Vec<u8>),
 }
 
 /// Column-chunk statistics from Thrift `Statistics`.
 #[derive(Debug, Clone, Default)]
 pub struct ColumnStats {
     pub(crate) bounds: StoredBounds,
+    pub(crate) is_min_value_exact: Option<bool>,
+    pub(crate) is_max_value_exact: Option<bool>,
     pub(crate) null_count: Option<u64>,
     pub(crate) nan_count: Option<u64>,
 }
@@ -575,8 +626,24 @@ impl ColumnStats {
         match &self.bounds {
             StoredBounds::Missing => Bounds::Missing,
             StoredBounds::Legacy(min, max) => Bounds::Legacy { min, max },
-            StoredBounds::Exact(min, max) => Bounds::Exact { min, max },
+            StoredBounds::Modern(min, max)
+                if self.is_min_value_exact == Some(false)
+                    || self.is_max_value_exact == Some(false) =>
+            {
+                Bounds::Enclosing { min, max }
+            }
+            StoredBounds::Modern(min, max) => Bounds::Exact { min, max },
         }
+    }
+
+    /// Writer-reported exactness of the modern lower bound, when specified.
+    pub fn is_min_value_exact(&self) -> Option<bool> {
+        self.is_min_value_exact
+    }
+
+    /// Writer-reported exactness of the modern upper bound, when specified.
+    pub fn is_max_value_exact(&self) -> Option<bool> {
+        self.is_max_value_exact
     }
 
     /// Number of null values, when recorded (negative counts are treated as unrecorded).
@@ -649,7 +716,7 @@ impl ColumnStats {
     /// Decode UTF-8 string bounds (`BYTE_ARRAY`) only when exact bounds and explicit
     /// `ColumnOrder::TypeDefinedOrder` guarantee valid UTF-8 lexicographic ordering.
     pub fn min_max_str(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(&str, &str)> {
-        if leaf.physical_type != PhysicalType::ByteArray {
+        if leaf.physical_type != PhysicalType::ByteArray || !leaf.is_string() {
             return None;
         }
         let (min_b, max_b) = self.exact(order)?;
@@ -835,6 +902,13 @@ pub struct ColumnChunkMetaData {
 }
 
 impl ColumnChunkMetaData {
+    pub(crate) fn check_inline(&self) -> Result<(), ParquetError> {
+        if let Some(path) = &self.file_path {
+            return Err(Unsupported::ExternalColumnChunk(path.clone()).into());
+        }
+        Ok(())
+    }
+
     /// External file holding the chunk; `None` means this file.
     pub fn file_path(&self) -> Option<&str> {
         self.file_path.as_deref()
@@ -952,34 +1026,21 @@ impl FileMetaData {
     }
 
     /// Resolve effective [`ColumnOrder`] for `leaf_index`, honoring the footer `column_orders`
-    /// when present and conservatively treating `BYTE_ARRAY`/`INT96`/`FIXED_LEN_BYTE_ARRAY` as
-    /// `Undefined` when the writer omitted them.
+    /// when present. Without a declared order, modern statistics have undefined ordering.
     pub fn column_order(&self, leaf_index: usize) -> ColumnOrder {
-        if self.leaves.get(leaf_index).is_some_and(|l| {
-            matches!(
-                l.logical_type,
-                Some(LogicalType::Geometry { .. } | LogicalType::Geography { .. })
-            )
-        }) {
+        let Some(leaf) = self.leaves.get(leaf_index) else {
+            return ColumnOrder::Undefined;
+        };
+        if matches!(
+            leaf.logical_type,
+            Some(LogicalType::Geometry { .. } | LogicalType::Geography { .. })
+        ) {
             return ColumnOrder::Undefined;
         }
-        if !self.column_orders.is_empty() {
-            return self
-                .column_orders
-                .get(leaf_index)
-                .copied()
-                .unwrap_or(ColumnOrder::Undefined);
-        }
-        match self.leaves.get(leaf_index).map(|l| l.physical_type) {
-            Some(
-                PhysicalType::Boolean
-                | PhysicalType::Int32
-                | PhysicalType::Int64
-                | PhysicalType::Float
-                | PhysicalType::Double,
-            ) => ColumnOrder::TypeDefinedOrder,
-            _ => ColumnOrder::Undefined,
-        }
+        self.column_orders
+            .get(leaf_index)
+            .copied()
+            .unwrap_or(ColumnOrder::Undefined)
     }
 }
 
@@ -1035,6 +1096,15 @@ pub(crate) fn parse_footer_from_tail(
     else {
         return Err(ParquetError::footer("Parquet tail buffer < 8 bytes".into()));
     };
+    let full_file = tail.len() as u64 == file_len;
+    if magic == b"PARE" || (full_file && tail.starts_with(b"PARE")) {
+        return Err(Unsupported::EncryptedFooter.into());
+    }
+    if full_file && !tail.starts_with(PARQUET_MAGIC) {
+        return Err(ParquetError::footer(
+            "missing leading PAR1 magic bytes".into(),
+        ));
+    }
     if magic != PARQUET_MAGIC {
         return Err(ParquetError::footer(
             "missing trailing PAR1 magic bytes".into(),
@@ -1145,7 +1215,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
     }
 
     let leaves = build_leaves(&schema)?;
-    validate_chunks_match_leaves(&row_groups, &leaves)?;
+    validate_row_groups(&row_groups, &leaves, num_rows)?;
     Ok(FileMetaData {
         version,
         schema,
@@ -1158,14 +1228,27 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
     })
 }
 
-/// Reject inline column metadata whose path or physical type disagrees with the schema leaf at
-/// the same ordinal, so a reordered chunk list cannot surface one column's values as another's.
-fn validate_chunks_match_leaves(
+/// Check the file row total and match each inline column chunk to its schema leaf by ordinal.
+fn validate_row_groups(
     row_groups: &[RowGroupMetaData],
     leaves: &[LeafColumn],
+    file_rows: i64,
 ) -> Result<(), ParquetError> {
+    let mut rows = 0i64;
     for (rg_idx, rg) in row_groups.iter().enumerate() {
+        if rg.columns.len() != leaves.len() {
+            return Err(ParquetError::footer(format!(
+                "row group {rg_idx} has {} column chunks for {} schema leaves",
+                rg.columns.len(),
+                leaves.len()
+            )));
+        }
+        // Each row count was read from a nonnegative Thrift i64.
+        rows = rows
+            .checked_add(rg.num_rows as i64)
+            .ok_or_else(|| ParquetError::footer("row group num_rows sum overflows i64".into()))?;
         for (chunk, leaf) in rg.columns.iter().zip(leaves) {
+            chunk.check_inline()?;
             let Some(cm) = &chunk.meta_data else { continue };
             if cm.path_in_schema != leaf.path || cm.physical_type != leaf.physical_type {
                 return Err(ParquetError::footer(format!(
@@ -1178,6 +1261,11 @@ fn validate_chunks_match_leaves(
                 )));
             }
         }
+    }
+    if rows != file_rows {
+        return Err(ParquetError::footer(format!(
+            "file num_rows {file_rows} differs from row group sum {rows}"
+        )));
     }
     Ok(())
 }
@@ -1205,6 +1293,8 @@ fn read_schema_element(r: &mut CompactReader<'_>) -> Result<SchemaElement, Parqu
     let mut repetition = None;
     let mut num_children = None;
     let mut converted_type = None;
+    let mut scale = None;
+    let mut precision = None;
     let mut logical_type = None;
 
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
@@ -1215,6 +1305,8 @@ fn read_schema_element(r: &mut CompactReader<'_>) -> Result<SchemaElement, Parqu
             (4, CompactType::Binary) => name = r.read_string()?,
             (5, CompactType::I32) => num_children = Some(r.read_i32()?),
             (6, CompactType::I32) => converted_type = Some(r.read_i32()?),
+            (7, CompactType::I32) => scale = Some(r.read_i32()?),
+            (8, CompactType::I32) => precision = Some(r.read_i32()?),
             (10, CompactType::Struct) => logical_type = Some(read_logical_type(r)?),
             (_, w) => r.skip_value(w)?,
         }
@@ -1227,6 +1319,8 @@ fn read_schema_element(r: &mut CompactReader<'_>) -> Result<SchemaElement, Parqu
         repetition,
         num_children,
         converted_type,
+        scale,
+        precision,
         logical_type,
     })
 }
@@ -1269,18 +1363,18 @@ fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetEr
                 r.skip_value(wire)?;
                 out = LogicalType::Date;
             }
-            (7, CompactType::Struct) => {
+            (7 | 8, CompactType::Struct) => {
                 let (is_adjusted_to_utc, unit) = read_time_or_timestamp_type(r)?;
-                out = LogicalType::Time {
-                    is_adjusted_to_utc,
-                    unit,
-                };
-            }
-            (8, CompactType::Struct) => {
-                let (is_adjusted_to_utc, unit) = read_time_or_timestamp_type(r)?;
-                out = LogicalType::Timestamp {
-                    is_adjusted_to_utc,
-                    unit,
+                out = match unit {
+                    Some(unit) if fid == 7 => LogicalType::Time {
+                        is_adjusted_to_utc,
+                        unit,
+                    },
+                    Some(unit) => LogicalType::Timestamp {
+                        is_adjusted_to_utc,
+                        unit,
+                    },
+                    None => LogicalType::Other,
                 };
             }
             (10, CompactType::Struct) => {
@@ -1347,10 +1441,10 @@ fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetEr
 
 fn read_time_or_timestamp_type(
     r: &mut CompactReader<'_>,
-) -> Result<(bool, TimeUnit), ParquetError> {
+) -> Result<(bool, Option<TimeUnit>), ParquetError> {
     let mut last = 0i16;
     let mut is_adjusted_to_utc = false;
-    let mut unit = TimeUnit::Millis;
+    let mut unit = None;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::BoolTrue) => is_adjusted_to_utc = true,
@@ -1358,21 +1452,13 @@ fn read_time_or_timestamp_type(
             (2, CompactType::Struct) => {
                 let mut ul = 0i16;
                 while let Some((ufid, uwire)) = r.read_field_header(&mut ul)? {
-                    match (ufid, uwire) {
-                        (1, CompactType::Struct) => {
-                            r.skip_value(uwire)?;
-                            unit = TimeUnit::Millis;
-                        }
-                        (2, CompactType::Struct) => {
-                            r.skip_value(uwire)?;
-                            unit = TimeUnit::Micros;
-                        }
-                        (3, CompactType::Struct) => {
-                            r.skip_value(uwire)?;
-                            unit = TimeUnit::Nanos;
-                        }
-                        (_, w) => r.skip_value(w)?,
-                    }
+                    r.skip_value(uwire)?;
+                    unit = match (ufid, uwire) {
+                        (1, CompactType::Struct) => Some(TimeUnit::Millis),
+                        (2, CompactType::Struct) => Some(TimeUnit::Micros),
+                        (3, CompactType::Struct) => Some(TimeUnit::Nanos),
+                        _ => None,
+                    };
                 }
             }
             (_, w) => r.skip_value(w)?,
@@ -1581,6 +1667,8 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
     let mut min_value = None;
     let mut null_count = None;
     let mut nan_count = None;
+    let mut is_max_value_exact = None;
+    let mut is_min_value_exact = None;
 
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
@@ -1589,6 +1677,12 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
             (3, CompactType::I64) => null_count = Some(r.read_i64()?),
             (5, CompactType::Binary) => max_value = Some(r.read_binary()?.to_vec()),
             (6, CompactType::Binary) => min_value = Some(r.read_binary()?.to_vec()),
+            (7, CompactType::BoolTrue | CompactType::BoolFalse) => {
+                is_max_value_exact = Some(wire == CompactType::BoolTrue)
+            }
+            (8, CompactType::BoolTrue | CompactType::BoolFalse) => {
+                is_min_value_exact = Some(wire == CompactType::BoolTrue)
+            }
             (9, CompactType::I64) => nan_count = Some(r.read_i64()?),
             (_, w) => r.skip_value(w)?,
         }
@@ -1599,7 +1693,7 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
     // either half carries no usable bounds.
     let bounds = if min_value.is_some() || max_value.is_some() {
         match (min_value, max_value) {
-            (Some(min), Some(max)) => StoredBounds::Exact(min, max),
+            (Some(min), Some(max)) => StoredBounds::Modern(min, max),
             _ => StoredBounds::Missing,
         }
     } else {
@@ -1610,6 +1704,8 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
     };
     Ok(ColumnStats {
         bounds,
+        is_max_value_exact,
+        is_min_value_exact,
         null_count: null_count.and_then(|n| u64::try_from(n).ok()),
         nan_count: nan_count.and_then(|n| u64::try_from(n).ok()),
     })
@@ -1641,9 +1737,6 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
     }
 
     let root_children = schema[0].num_children.unwrap_or(0) as usize;
-    if root_children == 0 {
-        return Ok(Vec::new());
-    }
 
     struct SchemaFrame {
         remaining_children: usize,
@@ -1741,12 +1834,19 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                 max_def_level: d,
                 max_rep_level: r,
                 converted_type: elem.converted_type,
+                decimal_params: elem.decimal_params(),
                 logical_type: elem.logical_type.clone(),
             });
             path.pop();
         }
     }
 
+    if idx != schema.len() {
+        return Err(ParquetError::footer(format!(
+            "schema tree consumed {idx} of {} elements",
+            schema.len()
+        )));
+    }
     Ok(leaves)
 }
 

@@ -224,7 +224,7 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
     fmd.write_str_field(&mut sl, 4, "flag");
     fmd.write_stop();
 
-    fmd.write_i64_field(&mut fl, 3, 2); // num_rows
+    fmd.write_i64_field(&mut fl, 3, 0); // no row groups
 
     // column_orders (field 7): [TypeDefinedOrder, TypeDefinedOrder, TypeDefinedOrder, TypeDefinedOrder, Undefined]
     fmd.write_field_hdr(&mut fl, 7, CompactType::List);
@@ -265,12 +265,13 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // Negative pre-1970 INT64 bounds decode cleanly with signed i64::from_le_bytes
     let st_ts = ColumnStats {
-        bounds: StoredBounds::Exact(
+        bounds: StoredBounds::Modern(
             (-86_400_000_000_000i64).to_le_bytes().to_vec(),
             1_000_000_000i64.to_le_bytes().to_vec(),
         ),
         null_count: Some(0),
         nan_count: None,
+        ..Default::default()
     };
     assert_eq!(
         st_ts.min_max_i64(&meta.leaves[0], meta.column_order(0)),
@@ -292,9 +293,10 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // BYTE_ARRAY string stats require TypeDefinedOrder and valid UTF-8
     let st_str = ColumnStats {
-        bounds: StoredBounds::Exact(b"sentinel-2a".to_vec(), b"sentinel-2b".to_vec()),
+        bounds: StoredBounds::Modern(b"sentinel-2a".to_vec(), b"sentinel-2b".to_vec()),
         null_count: Some(0),
         nan_count: None,
+        ..Default::default()
     };
     assert_eq!(
         st_str.min_max_str(&meta.leaves[2], ColumnOrder::TypeDefinedOrder),
@@ -307,12 +309,13 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // NaN float/double bounds must return None
     let st_nan = ColumnStats {
-        bounds: StoredBounds::Exact(
+        bounds: StoredBounds::Modern(
             f64::NAN.to_le_bytes().to_vec(),
             15.0f64.to_le_bytes().to_vec(),
         ),
         null_count: Some(0),
         nan_count: Some(1),
+        ..Default::default()
     };
     assert_eq!(
         st_nan.min_max_f64(&meta.leaves[3], meta.column_order(3)),
@@ -321,9 +324,10 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // ColumnOrder::Undefined rejects bool stats
     let st_bool = ColumnStats {
-        bounds: StoredBounds::Exact(vec![0], vec![1]),
+        bounds: StoredBounds::Modern(vec![0], vec![1]),
         null_count: Some(0),
         nan_count: None,
+        ..Default::default()
     };
     assert_eq!(
         st_bool.min_max_bool(&meta.leaves[4], meta.column_order(4)),
@@ -434,4 +438,118 @@ fn parquet_error_kind_classifies_every_variant() {
         Some(Stage::PageHeader)
     );
     assert_eq!(ParquetError::Cancelled.stage(), None);
+}
+
+fn annotated_leaf(
+    pt: PhysicalType,
+    converted: i32,
+    annotate: impl FnOnce(&mut CompactWriter, &mut i16),
+) -> FileMetaData {
+    let mut w = CompactWriter::new();
+    let mut file = 0;
+    w.write_field_hdr(&mut file, 2, CompactType::List);
+    w.write_list_header(CompactType::Struct, 2);
+    let mut root = 0;
+    w.write_str_field(&mut root, 4, "schema");
+    w.write_i32_field(&mut root, 5, 1);
+    w.write_stop();
+    let mut leaf = 0;
+    w.write_i32_field(&mut leaf, 1, pt.into());
+    if pt == PhysicalType::FixedLenByteArray {
+        w.write_i32_field(&mut leaf, 2, 8);
+    }
+    w.write_i32_field(&mut leaf, 3, Repetition::Required as i32);
+    w.write_str_field(&mut leaf, 4, "value");
+    w.write_i32_field(&mut leaf, 6, converted);
+    annotate(&mut w, &mut leaf);
+    w.write_stop();
+    w.write_stop();
+    parse_file_metadata(&w.buf).unwrap()
+}
+
+#[test]
+fn decimal_params_survive_on_schema_and_leaf_for_all_carriers() {
+    use PhysicalType::*;
+    for pt in [Int32, Int64, ByteArray, FixedLenByteArray] {
+        for modern in [false, true] {
+            let meta = annotated_leaf(pt, 5, |w, l| {
+                w.write_i32_field(l, 7, 2);
+                w.write_i32_field(l, 8, 9);
+                if modern {
+                    w.write_field_hdr(l, 10, CompactType::Struct);
+                    w.write_field_hdr(&mut 0, 5, CompactType::Struct);
+                    let mut decimal = 0;
+                    w.write_i32_field(&mut decimal, 1, 3);
+                    w.write_i32_field(&mut decimal, 2, 8);
+                    w.write_stop();
+                    w.write_stop();
+                }
+            });
+            let expected = Some(if modern { (8, 3) } else { (9, 2) });
+            assert_eq!(meta.schema()[1].decimal_params(), expected);
+            assert_eq!(meta.leaves()[0].decimal_params(), expected);
+        }
+    }
+}
+
+#[test]
+fn converted_decimal_defaults_omitted_scale_and_requires_precision() {
+    for precision in [None, Some(9)] {
+        let meta = annotated_leaf(PhysicalType::Int32, 5, |w, l| {
+            if let Some(p) = precision {
+                w.write_i32_field(l, 8, p);
+            }
+        });
+        let expected = precision.map(|p| (p, 0));
+        assert_eq!(meta.schema()[1].decimal_params(), expected);
+        assert_eq!(meta.leaves()[0].decimal_params(), expected);
+    }
+}
+
+#[test]
+fn converted_temporal_annotations_preserve_kind_unit_and_utc_semantics() {
+    use PhysicalType::{Int32, Int64};
+    use TimeUnit::{Micros, Millis};
+    for (converted, pt, time, timestamp) in [
+        (6, Int32, None, None),
+        (7, Int32, Some(Millis), None),
+        (8, Int64, Some(Micros), None),
+        (9, Int64, None, Some(Millis)),
+        (10, Int64, None, Some(Micros)),
+    ] {
+        let meta = annotated_leaf(pt, converted, |_, _| {});
+        let leaf = &meta.leaves()[0];
+        assert_eq!(leaf.is_date(), converted == 6);
+        assert_eq!(leaf.time_unit(), time.map(|u| (u, true)));
+        assert_eq!(leaf.timestamp_unit(), timestamp.map(|u| (u, true)));
+    }
+}
+
+#[test]
+fn modern_temporal_unit_takes_precedence_over_converted_millis() {
+    for (kind, converted) in [(7, 7), (8, 9)] {
+        for unit in [2, 42] {
+            let meta = annotated_leaf(PhysicalType::Int64, converted, |w, l| {
+                w.write_field_hdr(l, 10, CompactType::Struct);
+                w.write_field_hdr(&mut 0, kind, CompactType::Struct);
+                let mut temporal = 0;
+                w.write_field_hdr(&mut temporal, 1, CompactType::BoolFalse);
+                w.write_field_hdr(&mut temporal, 2, CompactType::Struct);
+                w.write_field_hdr(&mut 0, unit, CompactType::Struct);
+                for _ in 0..4 {
+                    w.write_stop();
+                }
+            });
+            let leaf = &meta.leaves()[0];
+            let resolved = if kind == 7 {
+                leaf.time_unit()
+            } else {
+                leaf.timestamp_unit()
+            };
+            assert_eq!(resolved, (unit == 2).then_some((TimeUnit::Micros, false)));
+            if unit == 42 {
+                assert_eq!(leaf.logical_type(), Some(LogicalType::Other));
+            }
+        }
+    }
 }

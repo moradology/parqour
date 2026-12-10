@@ -39,6 +39,10 @@ impl fmt::Display for Stage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unsupported {
+    /// Encrypted Parquet footer (PARE magic).
+    EncryptedFooter,
+    /// Column data lives in another file, as in an external metadata summary.
+    ExternalColumnChunk(String),
     /// A compression codec, by name or Thrift id (e.g. `LZ4`).
     Codec(String),
     /// A value or level encoding in the position it appeared.
@@ -52,6 +56,10 @@ pub enum Unsupported {
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EncryptedFooter => f.write_str("encrypted footer (PARE)"),
+            Self::ExternalColumnChunk(path) => {
+                write!(f, "column chunk stored in external file '{path}'")
+            }
             Self::Codec(c) => write!(f, "compression codec {c}"),
             Self::Encoding(e) => write!(f, "encoding {e}"),
             Self::Type(t) => write!(f, "type {t}"),
