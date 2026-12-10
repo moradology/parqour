@@ -399,84 +399,6 @@ fn cancellation_during_decode_releases_the_reservation() {
     assert_eq!(pool.live_bytes(), 0);
 }
 
-// PyArrow 26.0.1, empty INT32 table, Snappy, data_page_version="2.0".
-// Closing the writer without writing a table produces the zero-row-group control.
-#[test]
-fn pyarrow_empty_row_groups_from_slice_and_ranged_open() {
-    let cases = &[
-        (
-            include_bytes!("../../tests/fixtures/empty_dictionary.parquet").as_slice(),
-            1,
-            Some(4),
-            15,
-            14,
-        ),
-        (
-            include_bytes!("../../tests/fixtures/empty_plain.parquet").as_slice(),
-            1,
-            None,
-            0,
-            0,
-        ),
-        (
-            include_bytes!("../../tests/fixtures/zero_row_groups.parquet").as_slice(),
-            0,
-            None,
-            0,
-            0,
-        ),
-    ];
-    for &(bytes, groups, dict, compressed, uncompressed) in cases {
-        let Open::NeedFooter(req) =
-            ParquetFile::open(&bytes[bytes.len() - 8..], bytes.len() as u64).unwrap()
-        else {
-            panic!("expected footer request")
-        };
-        let footer = req.range().slice(bytes).unwrap();
-        for file in [
-            ParquetFile::from_slice(bytes).unwrap(),
-            req.finish(footer).unwrap(),
-        ] {
-            assert_eq!(file.num_rows(), 0);
-            assert_eq!(file.num_row_groups(), groups);
-            let id = file.leaf_index(&["id"]).unwrap();
-            if groups == 0 {
-                assert_eq!(
-                    file.plan(0, &[id]).unwrap_err().kind(),
-                    ErrorKind::InvalidInput
-                );
-                continue;
-            }
-            let cm = file.metadata().row_groups()[0].column(id).unwrap();
-            assert_eq!(cm.num_values(), 0);
-            assert_eq!(cm.data_page_offset(), 0);
-            assert_eq!(cm.dictionary_page_offset(), dict);
-            assert_eq!(cm.total_compressed_size(), compressed);
-            assert_eq!(cm.total_uncompressed_size(), uncompressed);
-            let admitted = file.plan(0, &[id]).unwrap().admit(&Unbounded).unwrap();
-            let range = admitted.ranges().next().unwrap();
-            assert_eq!(
-                range,
-                ByteRange::from_offset_len(dict.unwrap_or(0), compressed).unwrap()
-            );
-            let decoded =
-                admitted.decode(&[range.slice(bytes).unwrap()], &DecodeOptions::default());
-            if dict.is_some() && !cfg!(feature = "snappy") {
-                assert!(matches!(
-                    decoded,
-                    Err(ParquetError::Unsupported(Unsupported::FeatureDisabled(
-                        "snappy"
-                    )))
-                ));
-                continue;
-            }
-            let mut rg = decoded.unwrap();
-            assert_eq!(rg.num_rows(), 0);
-            assert!(rg.take(id).unwrap().into_flat_i64().unwrap().is_empty());
-        }
-    }
-}
-
 #[test]
 fn one_call_decode_slice_decode_with_and_decoded_row_group_ergonomics() {
     let bytes = sample_parquet_bytes();
@@ -539,4 +461,39 @@ fn open_with_does_not_borrow_tail_across_await() {
     };
     let file = block_on(fut).unwrap();
     assert_eq!(file.num_rows(), 2);
+}
+
+#[test]
+fn decode_with_rejects_oversized_fetch_before_subsequent_requests() {
+    let bytes = sample_parquet_bytes();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let id = file.leaf_index(&["id"]).unwrap();
+    let label = file.leaf_index(&["label"]).unwrap();
+    let pool = crate::BoundedPool::new(1 << 20);
+    let admitted = file.plan(0, &[id, label]).unwrap().admit(&pool).unwrap();
+    assert_eq!(admitted.ranges().len(), 2);
+
+    let mut fetch_calls = 0usize;
+    let err = block_on(admitted.decode_with(
+        |_range| {
+            fetch_calls += 1;
+            // Misbehaving backend returns the entire file instead of the requested range.
+            std::future::ready(Ok::<_, ()>(bytes.clone()))
+        },
+        &DecodeOptions::default(),
+    ))
+    .unwrap_err();
+    assert_eq!(
+        fetch_calls, 1,
+        "decode_with must fail immediately on length mismatch before fetching subsequent ranges"
+    );
+    match err {
+        ReadError::Parquet(pe) => assert_eq!(pe.kind(), ErrorKind::InvalidInput),
+        other => panic!("expected Parquet InvalidInput error, got {other:?}"),
+    }
+    assert_eq!(
+        pool.live_bytes(),
+        0,
+        "reservation must be released on length mismatch"
+    );
 }

@@ -406,14 +406,7 @@ impl AdmittedRowGroup<'_> {
         let mut pages = encoding::PageDecompressor::default();
         for (planned, raw) in plan.chunks.iter().zip(chunks) {
             let raw = raw.as_ref();
-            if raw.len() as u64 != planned.range.len() {
-                return Err(ParquetError::invalid(format!(
-                    "fetched {} bytes for {}, expected exactly {}",
-                    raw.len(),
-                    planned.range,
-                    planned.range.len()
-                )));
-            }
+            check_fetched_len(raw.len(), planned.range)?;
             let (leaf, cm) = plan.file.leaf_and_meta(plan.rg, planned.leaf);
             let dc = encoding::decode_column_chunk(
                 leaf,
@@ -474,10 +467,22 @@ impl AdmittedRowGroup<'_> {
         for range in self.ranges() {
             check_cancel(opts.cancel)?;
             let bytes = fetch(range).await.map_err(ReadError::Fetch)?;
+            check_fetched_len(bytes.as_ref().len(), range)?;
             chunks.push(bytes);
         }
         Ok(self.decode(&chunks, opts)?)
     }
+}
+
+#[inline]
+fn check_fetched_len(actual: usize, range: ByteRange) -> Result<(), ParquetError> {
+    if actual as u64 != range.len() {
+        return Err(ParquetError::invalid(format!(
+            "fetched {actual} bytes for {range}, expected exactly {}",
+            range.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Decoded columns of one row group, holding the memory reservation until dropped.

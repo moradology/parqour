@@ -83,7 +83,7 @@ impl SpatialBoundEvidence {
         self.known_outer_bound().map(Bbox2D::from_xy_array)
     }
 
-    /// Test disjointness in WGS84 longitude/latitude degrees. West may exceed east
+    /// Test disjointness in geographic longitude/latitude degrees. West may exceed east
     /// on either side of the comparison for an arc crossing the antimeridian.
     #[inline]
     pub fn can_prune_geographic(self, query: impl Into<Bbox2D>) -> bool {
@@ -125,6 +125,18 @@ impl SpatialBoundEvidence {
                 || query[2] < bound[0]
                 || bound[3] < query[1]
                 || query[3] < bound[1])
+    }
+
+    /// Test disjointness on the Y axis only, declining X/longitude-based pruning when
+    /// coordinate wrap semantics are unresolved.
+    #[inline]
+    fn can_prune_y_only(self, query: impl Into<Bbox2D>) -> bool {
+        let query = query.into().to_xy_array();
+        let Self::KnownOuterBound(bound) = self else {
+            return self == Self::Empty;
+        };
+        let valid = |b: [f64; 4]| b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3];
+        valid(bound) && valid(query) && (bound[3] < query[1] || query[3] < bound[1])
     }
 
     /// Combine geographic bounds using the complement of the largest uncovered
@@ -266,6 +278,26 @@ impl GeoCrsState {
             Self::Declared(crs) => crs.is_wgs84(),
         }
     }
+
+    #[inline]
+    fn pruning_semantics(&self) -> CrsSemantics {
+        match self {
+            Self::DefaultCrs84 => CrsSemantics::GeographicDegrees,
+            Self::Unknown => CrsSemantics::Unresolved,
+            Self::Declared(crs) => crs.pruning_semantics(0),
+        }
+    }
+}
+
+/// Coordinate semantics for spatial bound aggregation and pruning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrsSemantics {
+    /// Recognized geographic longitude/latitude coordinates in degrees.
+    GeographicDegrees,
+    /// Recognized planar / projected / engineering CRS where X does not wrap.
+    Planar,
+    /// Coordinate semantics are unknown or cannot be safely classified.
+    Unresolved,
 }
 
 /// Parsed GeoParquet `columns.<col>.crs` value (PROJJSON object or string identifier).
@@ -424,6 +456,213 @@ impl GeoCrs {
             )
         })
     }
+
+    fn pruning_semantics(&self, depth: u8) -> CrsSemantics {
+        if depth >= 4 {
+            return CrsSemantics::Unresolved;
+        }
+        if let Some(crs_type) = self.crs_type.as_deref() {
+            if crs_type.eq_ignore_ascii_case("ProjectedCRS")
+                || crs_type.eq_ignore_ascii_case("DerivedProjectedCRS")
+                || crs_type.eq_ignore_ascii_case("EngineeringCRS")
+            {
+                return CrsSemantics::Planar;
+            }
+            if crs_type.eq_ignore_ascii_case("CompoundCRS") {
+                return self
+                    .raw
+                    .get("components")
+                    .and_then(Value::as_array)
+                    .and_then(|c| c.first())
+                    .and_then(GeoCrs::from_json)
+                    .map_or(CrsSemantics::Unresolved, |c| c.pruning_semantics(depth + 1));
+            }
+            if crs_type.eq_ignore_ascii_case("BoundCRS") {
+                return self
+                    .raw
+                    .get("source_crs")
+                    .and_then(GeoCrs::from_json)
+                    .map_or(CrsSemantics::Unresolved, |c| c.pruning_semantics(depth + 1));
+            }
+            if crs_type.eq_ignore_ascii_case("GeographicCRS") {
+                if let Some(is_deg) = projjson_geographic_degrees(&self.raw) {
+                    return if is_deg {
+                        CrsSemantics::GeographicDegrees
+                    } else {
+                        CrsSemantics::Unresolved
+                    };
+                }
+                return if self.is_recognized_geographic_degrees() {
+                    CrsSemantics::GeographicDegrees
+                } else {
+                    CrsSemantics::Unresolved
+                };
+            }
+            if crs_type.eq_ignore_ascii_case("GeodeticCRS") {
+                if let Some(subtype) = self
+                    .raw
+                    .get("coordinate_system")
+                    .and_then(|cs| cs.get("subtype"))
+                    .and_then(Value::as_str)
+                {
+                    if subtype.eq_ignore_ascii_case("Cartesian") {
+                        return CrsSemantics::Planar;
+                    }
+                    if subtype.eq_ignore_ascii_case("ellipsoidal") {
+                        return if projjson_geographic_degrees(&self.raw) == Some(true) {
+                            CrsSemantics::GeographicDegrees
+                        } else {
+                            CrsSemantics::Unresolved
+                        };
+                    }
+                }
+                return CrsSemantics::Unresolved;
+            }
+        }
+        if let Value::String(raw) = &self.raw {
+            let trimmed = raw.trim_start();
+            let prefix = trimmed.get(..8).unwrap_or(trimmed);
+            if prefix
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("PROJCRS["))
+                || prefix
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("PROJCS["))
+                || prefix
+                    .get(..7)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("ENGCRS["))
+            {
+                return CrsSemantics::Planar;
+            }
+        }
+        if self.is_recognized_geographic_degrees() {
+            return CrsSemantics::GeographicDegrees;
+        }
+        if self.is_recognized_projected() {
+            return CrsSemantics::Planar;
+        }
+        CrsSemantics::Unresolved
+    }
+
+    fn is_recognized_geographic_degrees(&self) -> bool {
+        if self.is_wgs84() {
+            return true;
+        }
+        let Some(auth) = self.authority.as_deref() else {
+            return false;
+        };
+        if auth.eq_ignore_ascii_case("OGC") {
+            return self.code_str.as_deref().is_some_and(|c| {
+                c.eq_ignore_ascii_case("CRS84")
+                    || c.eq_ignore_ascii_case("CRS84h")
+                    || c.eq_ignore_ascii_case("CRS83")
+                    || c.eq_ignore_ascii_case("CRS27")
+            });
+        }
+        if auth.eq_ignore_ascii_case("CRS") {
+            return matches!(self.code, Some(84 | 83 | 27));
+        }
+        if auth.eq_ignore_ascii_case("EPSG") {
+            return matches!(
+                self.code,
+                Some(
+                    4152 // NAD83(HARN)
+                        | 4167 // NZGD2000
+                        | 4171 // RGF93
+                        | 4230 // ED50
+                        | 4258 // ETRS89
+                        | 4267 // NAD27
+                        | 4269 // NAD83
+                        | 4277 // OSGB36
+                        | 4283 // GDA94
+                        | 4314 // DHDN
+                        | 4326 // WGS 84
+                        | 4490 // CGCS2000
+                        | 4612 // JGD2000
+                        | 4674 // SIRGAS 2000
+                        | 4937 // ETRS89 3D
+                        | 4959 // NAD83 3D
+                        | 4979 // WGS 84 3D
+                        | 6318 // NAD83(2011)
+                        | 6319 // NAD83(2011) 3D
+                        | 6668 // JGD2011
+                        | 7843 // GDA2020 3D
+                        | 7844 // GDA2020
+                )
+            );
+        }
+        false
+    }
+
+    fn is_recognized_projected(&self) -> bool {
+        let Some(auth) = self.authority.as_deref() else {
+            return false;
+        };
+        if auth.eq_ignore_ascii_case("EPSG") {
+            return matches!(
+                self.code,
+                Some(
+                    2154 // RGF93 / Lambert-93
+                        | 3031 // Antarctic Polar Stereographic
+                        | 3035 // ETRS89-extended / LAEA Europe
+                        | 3395 // WGS 84 / World Mercator
+                        | 3413 // WGS 84 / NSIDC Sea Ice Polar Stereographic North
+                        | 3857 // WGS 84 / Pseudo-Mercator
+                        | 4087 // WGS 84 / World Equidistant Cylindrical
+                        | 5070 // NAD83 / Conus Albers
+                        | 25828..=25838 // ETRS89 / UTM zones 28N-38N
+                        | 26901..=26923 // NAD83 / UTM zones 1N-23N
+                        | 27700 // OSGB36 / British National Grid
+                        | 28992 // Amersfoort / RD New
+                        | 32601..=32660 // WGS 84 / UTM zones 1N-60N
+                        | 32701..=32760 // WGS 84 / UTM zones 1S-60S
+                )
+            );
+        }
+        false
+    }
+}
+
+fn is_degree_unit(unit: &Value) -> bool {
+    match unit {
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "degree" | "degrees" | "deg"
+        ),
+        Value::Object(map) => {
+            if let Some(name) = map.get("name").and_then(Value::as_str)
+                && matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "degree" | "degrees" | "deg"
+                )
+            {
+                return true;
+            }
+            if let Some(cf) = map.get("conversion_factor").and_then(Value::as_f64) {
+                return (cf - std::f64::consts::PI / 180.0).abs() < 1e-12;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn projjson_geographic_degrees(raw: &Value) -> Option<bool> {
+    let cs = raw.get("coordinate_system")?;
+    if let Some(subtype) = cs.get("subtype").and_then(Value::as_str)
+        && !subtype.eq_ignore_ascii_case("ellipsoidal")
+    {
+        return Some(false);
+    }
+    let axes = cs.get("axis").and_then(Value::as_array)?;
+    if axes.len() < 2 {
+        return Some(false);
+    }
+    Some(
+        axes[..2]
+            .iter()
+            .all(|ax| ax.get("unit").is_some_and(is_degree_unit)),
+    )
 }
 
 /// Geometry edge interpolation (`columns.<col>.edges`).
@@ -1044,9 +1283,12 @@ impl GeoParquetSpatialIndex {
                 extract_rg_bbox_evidence(rg, bbox_cols, meta)
             })
             .collect();
+        let crs_semantics = column
+            .map(|c| c.crs_state.pruning_semantics())
+            .unwrap_or(CrsSemantics::Unresolved);
         let file_bounds = match column.and_then(GeoColumnMeta::bbox) {
             Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
-            None if column.is_some_and(|c| c.crs_state.is_wgs84()) => {
+            None if crs_semantics == CrsSemantics::GeographicDegrees => {
                 rg_bounds.iter().copied().fold(
                     SpatialBoundEvidence::Empty,
                     SpatialBoundEvidence::merge_geographic,
@@ -1127,11 +1369,17 @@ impl GeoParquetSpatialIndex {
     }
 
     #[inline]
+    fn crs_semantics(&self) -> CrsSemantics {
+        self.crs_state()
+            .map_or(CrsSemantics::Unresolved, GeoCrsState::pruning_semantics)
+    }
+
+    #[inline]
     fn can_prune(&self, bound: SpatialBoundEvidence, query: Bbox2D) -> bool {
-        if self.crs_state().is_some_and(GeoCrsState::is_wgs84) {
-            bound.can_prune_geographic(query)
-        } else {
-            bound.can_prune_planar(query)
+        match self.crs_semantics() {
+            CrsSemantics::GeographicDegrees => bound.can_prune_geographic(query),
+            CrsSemantics::Planar => bound.can_prune_planar(query),
+            CrsSemantics::Unresolved => bound.can_prune_y_only(query),
         }
     }
 

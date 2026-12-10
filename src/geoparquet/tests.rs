@@ -524,7 +524,7 @@ fn only_selected_geometry_owns_its_covering() {
         .into_metadata();
     let mut geo: Value = serde_json::from_str(&meta.key_value_metadata["geo"]).unwrap();
     geo["primary_column"] = "geometry".into();
-    geo["columns"]["geometry"] = serde_json::json!({"encoding":"WKB","crs":null});
+    geo["columns"]["geometry"] = serde_json::json!({"encoding":"WKB"});
     let other = geo["columns"]
         .as_object_mut()
         .unwrap()
@@ -716,4 +716,161 @@ fn geographic_bounds_share_poles_and_dateline_endpoints() {
         wide.merge_geographic(wrapped).known_outer_bound(),
         Some([-180., 0., 180., 1.])
     );
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn non_wgs84_geographic_and_unresolved_crs_pruning_semantics() {
+    use crate::writer::*;
+
+    // Point on the +180° meridian at latitude 10°.
+    let bytes = write_geoparquet(
+        &[Column::binary(
+            "geometry",
+            vec![encode_wkb_point(180., 10.)],
+        )],
+        &GeoParquetSpec::new().with_mode(GeoParquetWriteMode::Dual1_1And2_0),
+        &WriterOptions::default().with_compression(CompressionCodec::Uncompressed),
+    )
+    .unwrap();
+    let mut meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+
+    let same_meridian = [-180., 10., -180., 10.];
+    let disjoint_lon = [0., 10., 10., 10.];
+    let disjoint_lat = [180., 30., 180., 40.];
+
+    // Recognized non-WGS84 geographic CRSs in degrees (string, PROJJSON, CompoundCRS):
+    // +180° and -180° at the same latitude MUST NOT be pruned; disjoint lon/lat CAN be pruned.
+    let nad83_projjson = serde_json::json!({
+        "type": "GeographicCRS",
+        "name": "NAD83",
+        "coordinate_system": {
+            "subtype": "ellipsoidal",
+            "axis": [
+                {"name": "Geodetic longitude", "direction": "east", "unit": "degree"},
+                {"name": "Geodetic latitude", "direction": "north", "unit": "degree"}
+            ]
+        },
+        "id": {"authority": "EPSG", "code": 4269}
+    });
+    let custom_deg_projjson = serde_json::json!({
+        "type": "GeographicCRS",
+        "name": "Custom Ellipsoid",
+        "coordinate_system": {
+            "subtype": "ellipsoidal",
+            "axis": [
+                {"name": "Lon", "direction": "east", "unit": {"type": "AngularUnit", "name": "degree", "conversion_factor": 0.017453292519943295}},
+                {"name": "Lat", "direction": "north", "unit": "degree"}
+            ]
+        }
+    });
+    let compound_nad83 = serde_json::json!({
+        "type": "CompoundCRS",
+        "name": "NAD83 + NAVD88",
+        "components": [nad83_projjson, {"type": "VerticalCRS", "name": "NAVD88"}]
+    });
+    for crs in [
+        serde_json::json!("EPSG:4269"),
+        serde_json::json!("EPSG:4258"),
+        serde_json::json!("OGC:CRS83"),
+        nad83_projjson,
+        custom_deg_projjson,
+        compound_nad83,
+    ] {
+        set_geo_kv(
+            &mut meta,
+            serde_json::json!({
+                "primary_column": "geometry",
+                "columns": {"geometry": {"encoding": "WKB", "crs": crs, "bbox": [180., 10., 180., 10.]}}
+            })
+            .to_string(),
+        );
+        let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+        assert!(
+            !index.can_prune_row_group(0, same_meridian),
+            "geographic CRS {crs} must not prune +180 vs -180 row group"
+        );
+        assert!(
+            !index.can_prune_file(same_meridian),
+            "geographic CRS {crs} must not prune +180 vs -180 file"
+        );
+        assert!(
+            index.can_prune_row_group(0, disjoint_lon),
+            "geographic CRS {crs} should prune disjoint longitude"
+        );
+        assert!(index.can_prune_file(disjoint_lon));
+        assert!(index.can_prune_row_group(0, disjoint_lat));
+        assert!(index.can_prune_file(disjoint_lat));
+    }
+
+    // Unresolved CRSs (null, unrecognized authority code, non-degree GeographicCRS):
+    // decline longitude/X-based pruning, while still allowing Y-based pruning.
+    let grad_geog = serde_json::json!({
+        "type": "GeographicCRS",
+        "name": "NTF (Paris)",
+        "coordinate_system": {
+            "subtype": "ellipsoidal",
+            "axis": [
+                {"name": "Lon", "direction": "east", "unit": "grad"},
+                {"name": "Lat", "direction": "north", "unit": "grad"}
+            ]
+        },
+        "id": {"authority": "EPSG", "code": 4807}
+    });
+    for crs in [
+        Value::Null,
+        serde_json::json!("EPSG:99999"),
+        serde_json::json!("EPSG:4807"),
+        grad_geog,
+    ] {
+        set_geo_kv(
+            &mut meta,
+            serde_json::json!({
+                "primary_column": "geometry",
+                "columns": {"geometry": {"encoding": "WKB", "crs": crs, "bbox": [180., 10., 180., 10.]}}
+            })
+            .to_string(),
+        );
+        let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+        assert!(
+            !index.can_prune_row_group(0, same_meridian),
+            "unresolved CRS {crs} must not prune +180 vs -180 row group"
+        );
+        assert!(
+            !index.can_prune_file(same_meridian),
+            "unresolved CRS {crs} must not prune +180 vs -180 file"
+        );
+        assert!(
+            !index.can_prune_row_group(0, disjoint_lon),
+            "unresolved CRS {crs} must decline longitude-only pruning"
+        );
+        assert!(!index.can_prune_file(disjoint_lon));
+        assert!(
+            index.can_prune_row_group(0, disjoint_lat),
+            "unresolved CRS {crs} may still prune disjoint latitude/Y"
+        );
+        assert!(index.can_prune_file(disjoint_lat));
+    }
+
+    // Recognized projected/planar CRS can prune on X as well as Y.
+    for crs in [
+        serde_json::json!("EPSG:3857"),
+        serde_json::json!({"type": "ProjectedCRS", "name": "Custom Projected"}),
+    ] {
+        set_geo_kv(
+            &mut meta,
+            serde_json::json!({
+                "primary_column": "geometry",
+                "columns": {"geometry": {"encoding": "WKB", "crs": crs, "bbox": [180., 10., 180., 10.]}}
+            })
+            .to_string(),
+        );
+        let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+        assert!(index.can_prune_row_group(0, same_meridian));
+        assert!(index.can_prune_file(same_meridian));
+        assert!(index.can_prune_row_group(0, disjoint_lon));
+        assert!(index.can_prune_row_group(0, disjoint_lat));
+    }
 }
