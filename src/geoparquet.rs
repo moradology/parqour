@@ -1,22 +1,11 @@
-//! Pure-Rust GeoParquet 1.0 & 1.1 `"geo"` metadata parser and spatial bbox helpers.
-//!
-//! Shared between the serverless STAC-GeoParquet catalog (`#716`) and `zones_url=` GeoParquet
-//! zonal statistics streaming (`#784`).
+//! GeoParquet 1.0 & 1.1 `"geo"` metadata parser and row-group bbox pruning helpers.
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::ParquetError;
-use crate::metadata::{ColumnOrder, FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData};
-
-/// Return `true` when `uri` has a `.parquet`, `.geoparquet`, or `.parq` extension (ignoring
-/// query strings and fragments).
-pub fn is_geoparquet_path(uri: &str) -> bool {
-    let base = uri.split(['?', '#']).next().unwrap_or(uri).trim();
-    let lower = base.to_ascii_lowercase();
-    lower.ends_with(".parquet") || lower.ends_with(".geoparquet") || lower.ends_with(".parq")
-}
+use crate::metadata::{FileMetaData, PhysicalType, RowGroupMetaData};
+use crate::{ParquetError, Stage};
 
 /// Leaf column indices of a GeoParquet 1.1 `covering.bbox` or conventional `bbox.{xmin,ymin,xmax,ymax}` struct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,19 +18,6 @@ pub struct BboxCols {
     pub xmax: usize,
     /// Leaf index of the `ymax` column.
     pub ymax: usize,
-}
-
-/// Per-RowGroup spatial bounds extracted from `bbox` column chunk statistics.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RowGroupBboxStat {
-    /// Minimum of the `xmin` column.
-    pub xmin: f64,
-    /// Minimum of the `ymin` column.
-    pub ymin: f64,
-    /// Maximum of the `xmax` column.
-    pub xmax: f64,
-    /// Maximum of the `ymax` column.
-    pub ymax: f64,
 }
 
 /// Explicit spatial pruning evidence for a row group, file, or partition.
@@ -197,21 +173,47 @@ impl GeoCrsState {
 /// Parsed GeoParquet `columns.<col>.crs` value (PROJJSON object or string identifier).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeoCrs {
-    /// Authority name (e.g. `EPSG`, `OGC`) from PROJJSON `id.authority` or the `AUTH:` prefix of a string CRS.
-    pub authority: Option<String>,
-    /// Numeric authority code, when the code parses as an integer.
-    pub code: Option<i64>,
-    /// Authority code as a string (e.g. `4326`, `CRS84`); for a string CRS without `:`, the whole string.
-    pub code_str: Option<String>,
-    /// PROJJSON `name`, or the trimmed CRS string.
-    pub name: Option<String>,
-    /// PROJJSON `type` (e.g. `GeographicCRS`, `ProjectedCRS`).
-    pub crs_type: Option<String>,
-    /// The original JSON value.
-    pub raw: Value,
+    authority: Option<String>,
+    code: Option<i64>,
+    code_str: Option<String>,
+    name: Option<String>,
+    crs_type: Option<String>,
+    raw: Value,
 }
 
 impl GeoCrs {
+    /// Authority name (e.g. `EPSG`, `OGC`) from PROJJSON `id.authority` or the `AUTH:` prefix
+    /// of a string CRS.
+    pub fn authority(&self) -> Option<&str> {
+        self.authority.as_deref()
+    }
+
+    /// Numeric authority code, when the code parses as an integer.
+    pub fn code(&self) -> Option<i64> {
+        self.code
+    }
+
+    /// Authority code as a string (e.g. `4326`, `CRS84`); for a string CRS without `:`, the
+    /// whole string.
+    pub fn code_str(&self) -> Option<&str> {
+        self.code_str.as_deref()
+    }
+
+    /// PROJJSON `name`, or the trimmed CRS string.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// PROJJSON `type` (e.g. `GeographicCRS`, `ProjectedCRS`).
+    pub fn crs_type(&self) -> Option<&str> {
+        self.crs_type.as_deref()
+    }
+
+    /// The original JSON value.
+    pub fn raw(&self) -> &Value {
+        &self.raw
+    }
+
     /// Parse a declared GeoParquet `crs` JSON value (non-null PROJJSON object or non-empty string).
     fn parse_declared(val: &Value) -> Result<Self, &'static str> {
         match val {
@@ -279,11 +281,10 @@ impl GeoCrs {
         }
     }
 
-    /// Parse a GeoParquet `crs` JSON value.
+    /// Parse a declared GeoParquet `crs` JSON value (a non-empty PROJJSON object or CRS string).
     ///
-    /// Returns `None` for JSON `null` (unknown CRS in GeoParquet 1.1) or invalid CRS JSON values.
-    /// Prefer [`GeoColumnMeta::crs_state`] to distinguish omitted `"crs"` ([`GeoCrsState::DefaultCrs84`])
-    /// from explicit `"crs": null` ([`GeoCrsState::Unknown`]).
+    /// Returns `None` for JSON `null` (an unknown CRS, [`GeoCrsState::Unknown`]) and for values
+    /// that are not a valid CRS declaration.
     pub fn from_json(val: &Value) -> Option<Self> {
         Self::parse_declared(val).ok()
     }
@@ -334,47 +335,88 @@ impl GeoCrs {
     }
 }
 
+/// Geometry edge interpolation (`columns.<col>.edges`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Edges {
+    /// Straight lines in the coordinate space (the default when `edges` is omitted).
+    #[default]
+    Planar,
+    /// Shortest paths on the sphere.
+    Spherical,
+}
+
 /// Parsed per-column entry in GeoParquet `"geo"` `columns.<name>`.
 #[derive(Debug, Clone)]
 pub struct GeoColumnMeta {
-    /// Geometry encoding (e.g. `WKB`).
-    pub encoding: String,
-    /// Declared geometry types (e.g. `Polygon`); empty means any.
-    pub geometry_types: Vec<String>,
-    /// `true` when `edges` is `"spherical"`.
-    pub spherical_edges: bool,
-    /// Declared CRS when explicitly present and non-null.
-    ///
-    /// Prefer [`Self::crs_state`] to distinguish omitted `"crs"` ([`GeoCrsState::DefaultCrs84`])
-    /// from explicit `"crs": null` ([`GeoCrsState::Unknown`]).
-    pub crs: Option<GeoCrs>,
-    /// Full GeoParquet 1.1 CRS state (`DefaultCrs84`, `Unknown`, or `Declared`).
-    pub crs_state: GeoCrsState,
-    /// Column-level `[xmin, ymin, xmax, ymax]` bounds, if declared.
-    pub bbox: Option<[f64; 4]>,
-    /// GeoParquet 1.1 `covering.bbox` column paths, if declared.
-    pub covering_bbox: Option<BboxCovering>,
+    encoding: String,
+    geometry_types: Vec<String>,
+    edges: Edges,
+    crs_state: GeoCrsState,
+    bbox: Option<[f64; 4]>,
+    covering_bbox: Option<BboxCovering>,
 }
 
 impl GeoColumnMeta {
-    /// Return the GeoParquet 1.1 CRS state for this geometry column.
+    /// Geometry encoding (e.g. `WKB`).
+    pub fn encoding(&self) -> &str {
+        &self.encoding
+    }
+
+    /// Declared geometry types (e.g. `Polygon`); empty means any.
+    pub fn geometry_types(&self) -> &[String] {
+        &self.geometry_types
+    }
+
+    /// Edge interpolation.
+    pub fn edges(&self) -> Edges {
+        self.edges
+    }
+
+    /// GeoParquet 1.1 CRS state (`DefaultCrs84`, `Unknown`, or `Declared`).
     pub fn crs_state(&self) -> &GeoCrsState {
         &self.crs_state
+    }
+
+    /// Column-level `[xmin, ymin, xmax, ymax]` bounds, if declared.
+    pub fn bbox(&self) -> Option<[f64; 4]> {
+        self.bbox
+    }
+
+    /// GeoParquet 1.1 `covering.bbox` column paths, if declared.
+    pub fn covering_bbox(&self) -> Option<&BboxCovering> {
+        self.covering_bbox.as_ref()
     }
 }
 
 /// Parsed GeoParquet `"geo"` file-level key-value metadata.
 #[derive(Debug, Clone)]
 pub struct GeoParquetMeta {
-    /// GeoParquet specification version string.
-    pub version: Option<String>,
-    /// Name of the primary geometry column.
-    pub primary_column: String,
-    /// Per-geometry-column metadata keyed by column name.
-    pub columns: HashMap<String, GeoColumnMeta>,
+    version: Option<String>,
+    primary_column: String,
+    columns: HashMap<String, GeoColumnMeta>,
 }
 
 impl GeoParquetMeta {
+    /// GeoParquet specification version string.
+    pub fn version(&self) -> Option<&str> {
+        self.version.as_deref()
+    }
+
+    /// Name of the primary geometry column (`"geometry"` when not declared).
+    pub fn primary_column(&self) -> &str {
+        &self.primary_column
+    }
+
+    /// Per-geometry-column metadata keyed by column name.
+    pub fn columns(&self) -> &HashMap<String, GeoColumnMeta> {
+        &self.columns
+    }
+
+    /// Metadata for geometry column `name`.
+    pub fn column(&self, name: &str) -> Option<&GeoColumnMeta> {
+        self.columns.get(name)
+    }
+
     /// Metadata for [`Self::primary_column`], if present in [`Self::columns`].
     pub fn primary(&self) -> Option<&GeoColumnMeta> {
         self.columns.get(&self.primary_column)
@@ -383,7 +425,7 @@ impl GeoParquetMeta {
 
 /// Parse a 2D (`[xmin, ymin, xmax, ymax]`) or 3D (`[xmin, ymin, zmin, xmax, ymax, zmax]`) JSON
 /// bbox array into finite 2D `[xmin, ymin, xmax, ymax]` coordinates.
-pub fn parse_bbox_json(v: &Value) -> Option<[f64; 4]> {
+fn parse_bbox_json(v: &Value) -> Option<[f64; 4]> {
     let coords = v.as_array()?;
     let (xmin, ymin, xmax, ymax) = match coords.as_slice() {
         [xmin, ymin, xmax, ymax] | [xmin, ymin, _, xmax, ymax, _] => (xmin, ymin, xmax, ymax),
@@ -400,13 +442,17 @@ pub fn parse_bbox_json(v: &Value) -> Option<[f64; 4]> {
 
 /// Parse the Parquet `"geo"` key-value metadata JSON, if present.
 ///
-/// Returns `Ok(None)` when no `"geo"` key exists in `FileMetaData.key_value_metadata`.
+/// Returns `Ok(None)` when the footer has no `"geo"` key, and
+/// [`ParquetError::Corrupt`] at [`Stage::GeoMetadata`] when it is not valid GeoParquet JSON.
 pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>, ParquetError> {
     let Some(geo_raw) = meta.key_value_metadata.get("geo") else {
         return Ok(None);
     };
     let val: Value = serde_json::from_str(geo_raw).map_err(|e| {
-        ParquetError::Format(format!("invalid GeoParquet 'geo' metadata JSON: {e}"))
+        ParquetError::corrupt(
+            Stage::GeoMetadata,
+            format!("invalid GeoParquet 'geo' metadata JSON: {e}"),
+        )
     })?;
     let version = val
         .get("version")
@@ -440,14 +486,16 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
                 Some(Value::Null) => GeoCrsState::Unknown,
                 Some(crs_val) => {
                     let parsed = GeoCrs::parse_declared(crs_val).map_err(|msg| {
-                        ParquetError::Format(format!(
-                            "invalid GeoParquet 'crs' metadata for column {col_name:?}: {msg}"
-                        ))
+                        ParquetError::corrupt(
+                            Stage::GeoMetadata,
+                            format!(
+                                "invalid GeoParquet 'crs' metadata for column {col_name:?}: {msg}"
+                            ),
+                        )
                     })?;
                     GeoCrsState::Declared(parsed)
                 }
             };
-            let crs = crs_state.declared().cloned();
             let bbox = col.get("bbox").and_then(parse_bbox_json);
             let covering_bbox = col
                 .get("covering")
@@ -474,8 +522,11 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
                 GeoColumnMeta {
                     encoding,
                     geometry_types,
-                    spherical_edges: col.get("edges").and_then(Value::as_str) == Some("spherical"),
-                    crs,
+                    edges: if col.get("edges").and_then(Value::as_str) == Some("spherical") {
+                        Edges::Spherical
+                    } else {
+                        Edges::Planar
+                    },
                     crs_state,
                     bbox,
                     covering_bbox,
@@ -566,56 +617,51 @@ fn find_bbox_cols_with_geo(
     None
 }
 
-fn extract_rg_bbox_evidence_inner(
+/// Per-row-group [`SpatialBoundEvidence`] from `bbox` column-chunk statistics.
+///
+/// Promotes to [`SpatialBoundEvidence::KnownOuterBound`] only when every bbox column has exact
+/// (non-legacy) bounds under `ColumnOrder::TypeDefinedOrder`, proven zero nulls (or a required
+/// column), proven zero NaNs, and non-inverted extrema. Empty row groups are
+/// [`SpatialBoundEvidence::Empty`]; anything else is [`SpatialBoundEvidence::Unknown`].
+pub fn extract_rg_bbox_evidence(
     rg: &RowGroupMetaData,
     bbox_cols: Option<BboxCols>,
-    leaves: &[LeafColumn],
-    column_order: impl Fn(usize) -> ColumnOrder,
+    meta: &FileMetaData,
 ) -> SpatialBoundEvidence {
-    if rg.num_rows <= 0 {
+    if rg.num_rows == 0 {
         return SpatialBoundEvidence::Empty;
     }
     let Some(bb) = bbox_cols else {
         return SpatialBoundEvidence::Unknown;
     };
     let stat_for = |li: usize| -> Option<(f64, f64)> {
-        let cm = rg.columns.get(li)?.meta_data.as_ref()?;
-        let st = cm.statistics.as_ref()?;
-        let leaf = leaves.get(li)?;
+        let st = rg.column(li)?.statistics()?;
+        let leaf = meta.leaves.get(li)?;
         // If any row in this non-empty row group may have a null bbox value, that row
         // could still carry a valid geometry requiring WKB inspection, so we cannot prune
         // the row group from non-null bbox statistics alone.
-        let proven_no_nulls = match st.null_count {
-            Some(0) => true,
-            Some(_) => false,
+        let proven_no_nulls = match st.null_count() {
+            Some(n) => n == 0,
             None => leaf.max_def_level == 0,
         };
-        if !proven_no_nulls {
-            return None;
-        }
-        // For floating-point bbox columns, Parquet excludes NaN from min_value/max_value.
-        // Per PARQUET-2249, an absent nan_count means NaNs may be present, and a row with a
-        // NaN bbox component falls back to WKB inspection at query time; require proven
-        // nan_count == Some(0) before promoting to KnownOuterBound.
-        if matches!(
+        // Parquet excludes NaN from float min/max. Per PARQUET-2249 an absent nan_count means
+        // NaNs may be present, and a row with a NaN bbox component falls back to WKB
+        // inspection at query time.
+        let proven_no_nans = !matches!(
             leaf.physical_type,
             PhysicalType::Float | PhysicalType::Double
-        ) && st.nan_count != Some(0)
-        {
+        ) || st.nan_count() == Some(0);
+        if !proven_no_nulls || !proven_no_nans {
             return None;
         }
-        st.min_max_f64(leaf, column_order(li))
+        st.min_max_f64(leaf, meta.column_order(li))
     };
-    let Some((xmin, max_west)) = stat_for(bb.xmin) else {
-        return SpatialBoundEvidence::Unknown;
-    };
-    let Some((ymin, _)) = stat_for(bb.ymin) else {
-        return SpatialBoundEvidence::Unknown;
-    };
-    let Some((min_east, xmax)) = stat_for(bb.xmax) else {
-        return SpatialBoundEvidence::Unknown;
-    };
-    let Some((_, ymax)) = stat_for(bb.ymax) else {
+    let (Some((xmin, max_west)), Some((ymin, _)), Some((min_east, xmax)), Some((_, ymax))) = (
+        stat_for(bb.xmin),
+        stat_for(bb.ymin),
+        stat_for(bb.xmax),
+        stat_for(bb.ymax),
+    ) else {
         return SpatialBoundEvidence::Unknown;
     };
     // Independent extrema enclose every row only if no west endpoint can exceed its east.
@@ -623,68 +669,6 @@ fn extract_rg_bbox_evidence_inner(
         return SpatialBoundEvidence::Unknown;
     }
     SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax])
-}
-
-/// Extract explicit per-RowGroup [`SpatialBoundEvidence`] from `bbox` column chunk statistics.
-///
-/// Prefer [`extract_rg_bbox_evidence_with_meta`] when a full [`FileMetaData`] is available so
-/// explicit `ColumnOrder::Undefined` entries are also treated as [`SpatialBoundEvidence::Unknown`].
-pub fn extract_rg_bbox_evidence(
-    rg: &RowGroupMetaData,
-    bbox_cols: Option<BboxCols>,
-    leaves: &[LeafColumn],
-) -> SpatialBoundEvidence {
-    extract_rg_bbox_evidence_inner(rg, bbox_cols, leaves, |_| ColumnOrder::TypeDefinedOrder)
-}
-
-/// Extract explicit per-RowGroup [`SpatialBoundEvidence`] from `bbox` column chunk statistics,
-/// enforcing `FileMetaData::column_order` (`ColumnOrder::TypeDefinedOrder`), requiring proven
-/// zero nulls on optional bbox columns, and rejecting legacy `min`/`max` or inverted statistics.
-pub fn extract_rg_bbox_evidence_with_meta(
-    rg: &RowGroupMetaData,
-    bbox_cols: Option<BboxCols>,
-    meta: &FileMetaData,
-) -> SpatialBoundEvidence {
-    extract_rg_bbox_evidence_inner(rg, bbox_cols, &meta.leaves, |li| meta.column_order(li))
-}
-
-/// Extract per-RowGroup `[xmin, ymin, xmax, ymax]` bounds from `bbox` column chunk statistics,
-/// returning `None` for empty/null-bearing RowGroups, legacy `min`/`max` statistics, or
-/// non-finite/inverted statistics.
-///
-/// Prefer [`extract_rg_bbox_evidence_with_meta`] (or [`extract_rg_bbox_stat_with_meta`]) when a
-/// full [`FileMetaData`] is available so explicit `ColumnOrder::Undefined` entries are rejected.
-pub fn extract_rg_bbox_stat(
-    rg: &RowGroupMetaData,
-    bbox_cols: Option<BboxCols>,
-    leaves: &[LeafColumn],
-) -> Option<RowGroupBboxStat> {
-    extract_rg_bbox_evidence(rg, bbox_cols, leaves)
-        .known_outer_bound()
-        .map(|[xmin, ymin, xmax, ymax]| RowGroupBboxStat {
-            xmin,
-            ymin,
-            xmax,
-            ymax,
-        })
-}
-
-/// Extract per-RowGroup `[xmin, ymin, xmax, ymax]` bounds from `bbox` column chunk statistics,
-/// enforcing `FileMetaData::column_order` (`ColumnOrder::TypeDefinedOrder`), rejecting legacy
-/// `min`/`max` statistics, empty/null-bearing RowGroups, and non-finite/inverted bounds.
-pub fn extract_rg_bbox_stat_with_meta(
-    rg: &RowGroupMetaData,
-    bbox_cols: Option<BboxCols>,
-    meta: &FileMetaData,
-) -> Option<RowGroupBboxStat> {
-    extract_rg_bbox_evidence_with_meta(rg, bbox_cols, meta)
-        .known_outer_bound()
-        .map(|[xmin, ymin, xmax, ymax]| RowGroupBboxStat {
-            xmin,
-            ymin,
-            xmax,
-            ymax,
-        })
 }
 
 /// Aggregate file-wide or partition-wide [`SpatialBoundEvidence`] across child units.
@@ -698,40 +682,14 @@ pub fn aggregate_spatial_bounds(evidence: &[SpatialBoundEvidence]) -> SpatialBou
         .fold(SpatialBoundEvidence::Empty, SpatialBoundEvidence::merge)
 }
 
-/// Aggregate file-wide `[xmin, ymin, xmax, ymax]` bounds from per-RowGroup bbox statistics.
-///
-/// Returns `None` if `stats` is empty or if any entry is `None` (since `None` cannot distinguish
-/// an empty row group from a non-empty row group with unknown bounds). Prefer
-/// [`aggregate_spatial_bounds`] with [`SpatialBoundEvidence`].
-pub fn aggregate_rg_bounds(stats: &[Option<RowGroupBboxStat>]) -> Option<[f64; 4]> {
-    let mut acc = SpatialBoundEvidence::Empty;
-    for st in stats {
-        let Some(st) = st else {
-            return None;
-        };
-        acc = acc.merge(SpatialBoundEvidence::KnownOuterBound([
-            st.xmin, st.ymin, st.xmax, st.ymax,
-        ]));
-    }
-    acc.known_outer_bound()
-}
-
 /// Resolved GeoParquet spatial metadata, bbox column layout, per-row-group spatial bounds,
 /// and file-level bounds extracted from a Parquet [`FileMetaData`].
 #[derive(Debug, Clone)]
 pub struct GeoParquetSpatialIndex {
-    /// Parsed `geo` key-value metadata, if present.
-    pub geo_meta: Option<GeoParquetMeta>,
-    /// Primary geometry column name (`"geometry"` when `geo` metadata is absent).
-    pub primary_col: String,
-    /// Discovered covering/native `bbox` struct leaf indices, if present.
-    pub bbox_cols: Option<BboxCols>,
-    /// Per-row-group spatial bound evidence derived from bbox column statistics.
-    pub rg_bounds: Vec<SpatialBoundEvidence>,
-    /// File-level spatial bound evidence (from `geo` header `bbox` or aggregated row groups).
-    pub file_bounds: SpatialBoundEvidence,
-    /// Primary geometry column CRS state, if declared in `geo` metadata.
-    pub crs_state: Option<GeoCrsState>,
+    geo_meta: Option<GeoParquetMeta>,
+    bbox_cols: Option<BboxCols>,
+    rg_bounds: Vec<SpatialBoundEvidence>,
+    file_bounds: SpatialBoundEvidence,
 }
 
 impl GeoParquetSpatialIndex {
@@ -739,39 +697,62 @@ impl GeoParquetSpatialIndex {
     /// from `meta`.
     pub fn from_meta(meta: &FileMetaData) -> Result<Self, ParquetError> {
         let geo_meta = parse_geo_metadata(meta)?;
-        let primary_col = geo_meta
-            .as_ref()
-            .map(|g| g.primary_column.clone())
-            .unwrap_or_else(|| "geometry".to_string());
-        let primary_meta = geo_meta.as_ref().and_then(|g| g.columns.get(&primary_col));
-        let covering = primary_meta.and_then(|pm| pm.covering_bbox.as_ref());
+        let primary_meta = geo_meta.as_ref().and_then(GeoParquetMeta::primary);
+        let covering = primary_meta.and_then(GeoColumnMeta::covering_bbox);
         let bbox_cols = find_bbox_cols_with_geo(meta, covering, Some(geo_meta.as_ref()));
         let rg_bounds: Vec<SpatialBoundEvidence> = meta
             .row_groups
             .iter()
-            .map(|rg| extract_rg_bbox_evidence_with_meta(rg, bbox_cols, meta))
+            .map(|rg| extract_rg_bbox_evidence(rg, bbox_cols, meta))
             .collect();
-        let file_bounds = match primary_meta.and_then(|pm| pm.bbox) {
+        let file_bounds = match primary_meta.and_then(GeoColumnMeta::bbox) {
             Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
             None => aggregate_spatial_bounds(&rg_bounds),
         };
-        let crs_state = primary_meta.map(|pm| pm.crs_state().clone());
         Ok(Self {
             geo_meta,
-            primary_col,
             bbox_cols,
             rg_bounds,
             file_bounds,
-            crs_state,
         })
     }
 
-    /// Borrow the primary geometry column's metadata, if `geo` metadata was present.
-    #[inline]
-    pub fn primary_meta(&self) -> Option<&GeoColumnMeta> {
+    /// Parsed `geo` key-value metadata, if present.
+    pub fn geo_meta(&self) -> Option<&GeoParquetMeta> {
+        self.geo_meta.as_ref()
+    }
+
+    /// Primary geometry column name (`"geometry"` when `geo` metadata is absent).
+    pub fn primary_column(&self) -> &str {
         self.geo_meta
             .as_ref()
-            .and_then(|g| g.columns.get(&self.primary_col))
+            .map_or("geometry", GeoParquetMeta::primary_column)
+    }
+
+    /// The primary geometry column's metadata, if `geo` metadata was present.
+    pub fn primary_meta(&self) -> Option<&GeoColumnMeta> {
+        self.geo_meta.as_ref()?.primary()
+    }
+
+    /// The primary geometry column's CRS state, if declared in `geo` metadata.
+    pub fn crs_state(&self) -> Option<&GeoCrsState> {
+        self.primary_meta().map(GeoColumnMeta::crs_state)
+    }
+
+    /// Discovered covering or conventional `bbox` leaf indices, if present.
+    pub fn bbox_cols(&self) -> Option<BboxCols> {
+        self.bbox_cols
+    }
+
+    /// Per-row-group spatial bound evidence, indexed by row group.
+    pub fn row_group_bounds(&self) -> &[SpatialBoundEvidence] {
+        &self.rg_bounds
+    }
+
+    /// File-level spatial bound evidence (from the `geo` header `bbox`, else aggregated row
+    /// groups).
+    pub fn file_bounds(&self) -> SpatialBoundEvidence {
+        self.file_bounds
     }
 }
 

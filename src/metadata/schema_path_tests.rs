@@ -56,7 +56,7 @@ fn long_shared_name_times_many_leaves_hits_path_budget() {
     assert!(footer.len() < 128 * 1024);
     assert!(name_len * leaves > MAX_SCHEMA_PATH_BYTES);
     let err = parse_file_metadata(&footer).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)), "{err:?}");
+    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
     assert!(err.to_string().contains("aggregate limit"), "{err}");
 }
 
@@ -74,7 +74,7 @@ fn path_budget_boundary_tracks_product_not_either_factor() {
 fn direct_metadata_entry_point_enforces_footer_limit() {
     assert!(matches!(
         parse_file_metadata(&[]),
-        Err(ParquetError::Format(_))
+        Err(ParquetError::Corrupt { .. })
     ));
     let oversized = vec![0u8; MAX_FOOTER_METADATA_BYTES + 1];
     let err = parse_file_metadata(&oversized).unwrap_err();

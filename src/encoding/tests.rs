@@ -2,10 +2,32 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::compact::{CompactType, CompactWriter};
-use crate::{
-    FooterParse, PARQUET_MAGIC, Repetition, decode_row_group_leaves_from_slice,
-    parse_footer_from_tail,
-};
+use crate::memory::{BoundedPool, Unbounded};
+use crate::metadata::PARQUET_MAGIC;
+use crate::test_common::decode_leaves;
+use crate::{DecodeOptions, FileMetaData, ParquetFile, Repetition};
+
+fn unbounded() -> Reservation {
+    Reservation::reserve(&Unbounded, 0).unwrap()
+}
+
+fn decode_with_cap(
+    leaf: &LeafColumn,
+    cm: &ColumnMetaData,
+    chunk: &[u8],
+    cap: usize,
+) -> Result<DecodedColumn, ParquetError> {
+    decode_column_chunk(leaf, cm, chunk, cap, &mut unbounded(), None)
+}
+
+fn admission(reservation: &mut Reservation) -> Admission<'_> {
+    Admission {
+        reservation,
+        reserved: 0,
+        observed: 0,
+        grown: 0,
+    }
+}
 
 fn encode_uleb128(mut v: u32, dst: &mut Vec<u8>) {
     loop {
@@ -177,13 +199,7 @@ fn v1_bit_packed_levels_and_short_delta_count() {
         type_length: None,
         encoding: Encoding::Plain,
     };
-    let decode = |file: Vec<u8>| {
-        let FooterParse::Complete(meta) = parse_footer_from_tail(&file, file.len() as u64).unwrap()
-        else {
-            panic!("missing footer")
-        };
-        decode_row_group_leaves_from_slice(&meta, 0, &file, &[0])
-    };
+    let decode = |file: Vec<u8>| decode_leaves(&file, 0, &[0]);
     let mut payload = vec![0; 33];
     payload[0] = 0xff;
     let mut cols = decode(build_single_page_with_levels(
@@ -193,10 +209,7 @@ fn v1_bit_packed_levels_and_short_delta_count() {
         Encoding::Rle,
     ))
     .unwrap();
-    assert_eq!(
-        cols.remove(&0).unwrap().into_flat_i64().unwrap(),
-        [Some(0); 8]
-    );
+    assert_eq!(cols.take(0).unwrap().into_flat_i64().unwrap(), [Some(0); 8]);
 
     // Repeated pairs with BIT_PACKED repetition levels and RLE definition levels.
     let repeated = SinglePageSpec {
@@ -213,8 +226,9 @@ fn v1_bit_packed_levels_and_short_delta_count() {
         Encoding::BitPacked,
     ))
     .unwrap();
-    assert_eq!(cols[&0].rep_levels, [0, 1, 0, 1, 0, 1, 0, 1]);
-    assert_eq!(cols[&0].def_levels, [1; 8]);
+    let levels = cols.column(0).unwrap().levels();
+    assert_eq!(levels.rep_levels().unwrap(), [0, 1, 0, 1, 0, 1, 0, 1]);
+    assert_eq!(levels.def_levels().unwrap(), [1; 8]);
 
     let bytes = [0x05, 0x39, 0x77]; // 0..8 in three-bit, MSB-first order
     let mut cur = bytes.as_slice();
@@ -277,15 +291,10 @@ fn rejects_tiny_parquet_with_huge_page_num_values_and_rle_repeat_run() {
             "crafted file should stay tiny, got {}",
             file.len()
         );
-
-        let FooterParse::Complete(meta) = parse_footer_from_tail(&file, file.len() as u64).unwrap()
-        else {
-            panic!("expected complete footer");
-        };
         let start = Instant::now();
-        let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+        let err = decode_leaves(&file, 0, &[0]).unwrap_err();
         assert!(
-            matches!(err, ParquetError::Format(_)),
+            matches!(err, ParquetError::Corrupt { .. }),
             "expected Format error for ({rg_rows}, {col_vals}, {page_vals}), got {err:?}"
         );
         assert!(start.elapsed() < Duration::from_millis(50));
@@ -308,19 +317,15 @@ fn rejects_required_page_with_huge_num_values_and_rle_bit_width_zero() {
             },
             &[],
         );
-        let FooterParse::Complete(meta) = parse_footer_from_tail(&file, file.len() as u64).unwrap()
-        else {
-            panic!("expected complete footer");
-        };
         let start = Instant::now();
-        let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
-        assert!(matches!(err, ParquetError::Format(_)));
+        let err = decode_leaves(&file, 0, &[0]).unwrap_err();
+        assert!(matches!(err, ParquetError::Corrupt { .. }));
         assert!(start.elapsed() < Duration::from_millis(50));
     }
 
     // Direct decode_rle_hybrid with bit_width == 0 above MAX_PAGE_VALUES must fail.
     let err = decode_rle_hybrid(&[], 0, 1 << 27).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
 }
 
 #[test]
@@ -336,7 +341,7 @@ fn rejects_delta_binary_packed_huge_total_count_and_invalid_headers() {
 
     let start = Instant::now();
     let err = decode_delta_binary_packed(&delta, 10).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
     assert!(err.to_string().contains("does not match expected"));
     assert!(start.elapsed() < Duration::from_millis(50));
 
@@ -353,12 +358,8 @@ fn rejects_delta_binary_packed_huge_total_count_and_invalid_headers() {
         },
         &delta,
     );
-    let FooterParse::Complete(meta) = parse_footer_from_tail(&file, file.len() as u64).unwrap()
-    else {
-        panic!("expected complete footer");
-    };
-    let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    let err = decode_leaves(&file, 0, &[0]).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
 
     // Invalid block_size (not multiple of 128, or not divisible by miniblocks_per_block, or 0)
     for &(bs, mb) in &[(0u32, 4u32), (128, 0), (64, 2), (129, 3), (128, 3)] {
@@ -368,7 +369,7 @@ fn rejects_delta_binary_packed_huge_total_count_and_invalid_headers() {
         encode_uleb128(2, &mut bad);
         encode_zigzag_i64(0, &mut bad);
         let err = decode_delta_binary_packed(&bad, 10).unwrap_err();
-        assert!(matches!(err, ParquetError::Format(_)));
+        assert!(matches!(err, ParquetError::Corrupt { .. }));
     }
 
     // Invalid miniblock bit width > 64 must return Format error (no shift panic)
@@ -380,7 +381,7 @@ fn rejects_delta_binary_packed_huge_total_count_and_invalid_headers() {
     encode_zigzag_i64(0, &mut bad_bw);
     bad_bw.extend_from_slice(&[65, 0, 0, 0]);
     let err = decode_delta_binary_packed(&bad_bw, 2).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
 
     // Valid DELTA_BINARY_PACKED round-trip: [10, 12, 14, 16, 18] (constant delta +2, bw = 0)
     let mut valid = Vec::new();
@@ -416,8 +417,8 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(b"ab");
 
-    let err = decode_delta_byte_array(&buf, 2, None).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    let err = decode_delta_byte_array(&buf, 2, &mut admission(&mut unbounded())).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
     assert!(err.to_string().contains("prefix overflow"));
 }
 
@@ -427,13 +428,13 @@ fn rejects_plain_byte_array_and_fixed_len_oversized_counts() {
     // must validate count against payload bytes (and reject flen == 0) before allocating.
     let err =
         decode_plain_values(PhysicalType::ByteArray, None, &[0u8; 16], 1_000_000).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
 
     // FIXED_LEN_BYTE_ARRAY with type_length = None or Some(0) and count > 0
     for tlen in [None, Some(0)] {
         let err = decode_plain_values(PhysicalType::FixedLenByteArray, tlen, &[0u8; 16], 1_000_000)
             .unwrap_err();
-        assert!(matches!(err, ParquetError::Format(_)));
+        assert!(matches!(err, ParquetError::Corrupt { .. }));
     }
 
     // FIXED_LEN_BYTE_ARRAY with valid type_length but truncated payload
@@ -444,7 +445,7 @@ fn rejects_plain_byte_array_and_fixed_len_oversized_counts() {
         1_000_000,
     )
     .unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
 }
 
 #[test]
@@ -462,7 +463,7 @@ fn cumulative_dict_byte_array_cap_and_uncompressed_len_check_1688() {
     let err = out
         .extend_from_dict(&dict, &[0], &mut decoded_bytes, cap)
         .unwrap_err();
-    assert!(err.to_string().contains("exceed cap"));
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
 
     // Uncompressed page whose actual length != declared uncompressed_len must fail.
     let err = decompress_page(CompressionCodec::Uncompressed, &[1, 2, 3, 4], 2).unwrap_err();
@@ -479,15 +480,12 @@ fn cumulative_dict_byte_array_cap_and_uncompressed_len_check_1688() {
         max_def_level: 0,
         max_rep_level: 0,
     };
-    let short = DecodedColumn {
-        max_def_level: 0,
-        max_rep_level: 0,
-        def_levels: vec![0],
-        rep_levels: Vec::new(),
-        values: TypedValues::Int32(vec![42]),
-    };
-    let err = validate_scalar_cardinality(&leaf, &short, 2).unwrap_err();
-    assert!(err.to_string().contains("decoded 1 slots, expected 2 rows"));
+    let short = DecodedColumn::new(TypedValues::Int32(vec![42]), Levels::Required).unwrap();
+    let err = validate_row_cardinality(&leaf, &short, 2).unwrap_err();
+    assert!(
+        err.to_string().contains("decoded 1 rows, expected 2"),
+        "{err}"
+    );
 }
 
 // ---- Phase 1 state-machine regressions ----
@@ -567,27 +565,22 @@ fn dict_file(pages: &[Vec<u8>], rows: i64, declared_uncompressed: Option<i64>) -
     )
 }
 
-fn parse(file: &[u8]) -> crate::FileMetaData {
-    let FooterParse::Complete(meta) = parse_footer_from_tail(file, file.len() as u64).unwrap()
-    else {
-        panic!("expected complete footer");
-    };
-    meta
+fn parse(file: &[u8]) -> FileMetaData {
+    ParquetFile::from_slice(file).unwrap().into_metadata()
 }
 
-fn chunk_of<'a>(meta: &crate::FileMetaData, file: &'a [u8]) -> (&'a [u8], ColumnMetaData) {
+fn chunk_of<'a>(meta: &FileMetaData, file: &'a [u8]) -> (&'a [u8], ColumnMetaData) {
     let cm = meta.row_groups[0].columns[0].meta_data.clone().unwrap();
-    let r = cm.checked_byte_range(file.len() as u64).unwrap();
-    (&file[r.start as usize..r.end as usize], cm)
+    let r = cm.byte_range(file.len() as u64).unwrap();
+    (r.slice(file).unwrap(), cm)
 }
 
 #[test]
-fn remaining_plain_is_enforced_without_a_lease() {
+fn remaining_plain_is_enforced_for_every_pool() {
     let d = dict_page(&[b"abc".to_vec()]);
     let i = dict_index_page(2);
     let file = dict_file(&[d, i], 2, Some(8));
-    let meta = parse(&file);
-    let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+    let err = decode_leaves(&file, 0, &[0]).unwrap_err();
     assert!(
         err.to_string().contains("exceed declared uncompressed"),
         "{err}"
@@ -598,8 +591,7 @@ fn remaining_plain_is_enforced_without_a_lease() {
 fn rejects_second_dictionary_page() {
     let d = dict_page(&[b"abc".to_vec()]);
     let file = dict_file(&[d.clone(), d, dict_index_page(2)], 2, None);
-    let meta = parse(&file);
-    let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+    let err = decode_leaves(&file, 0, &[0]).unwrap_err();
     assert!(
         err.to_string().contains("multiple dictionary pages"),
         "{err}"
@@ -614,49 +606,127 @@ fn dictionary_bytes_count_against_column_cap() {
     let leaf = &meta.leaves[0];
     let (chunk, cm) = chunk_of(&meta, &file);
     // Cap below the dictionary payload: must fail on the dictionary page itself.
-    let err = decode_column_chunk_with_cap(leaf, &cm, chunk, 1024).unwrap_err();
-    assert!(err.to_string().contains("exceed cap"), "{err}");
-    decode_column_chunk_with_cap(leaf, &cm, chunk, 1 << 20).unwrap();
+    let err = decode_with_cap(leaf, &cm, chunk, 1024).unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
+    decode_with_cap(leaf, &cm, chunk, 1 << 20).unwrap();
+
+    // The same cap is enforced through the public chain.
+    let parquet = ParquetFile::from_slice(&file).unwrap();
+    let err = parquet
+        .plan(0, &[0])
+        .unwrap()
+        .admit(&Unbounded)
+        .unwrap()
+        .decode_file_bytes(&file, &DecodeOptions::new().with_max_column_bytes(1024))
+        .unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
 }
 
 #[test]
 fn charge_expansion_is_idempotent_and_respects_reserved_headroom() {
-    use crate::work::WorkingMemoryBudget;
-    let budget = std::sync::Arc::new(WorkingMemoryBudget::new(1 << 20));
-    let mut lease = budget.try_acquire(1000).unwrap();
+    let pool = BoundedPool::new(1 << 20);
+    let mut reservation = Reservation::reserve(&pool, 1000).unwrap();
     let mut a = Admission {
-        base: lease.bytes(),
         reserved: 600,
-        decoded: 0,
-        lease: &mut lease,
+        ..admission(&mut reservation)
     };
     // extra = (400 - 100) * 2 = 600: fully covered by reserved headroom.
-    charge_expansion(Some(&mut a), 400, 100).unwrap();
-    assert_eq!(a.lease.bytes(), 1000);
+    a.charge_expansion(400, 100).unwrap();
+    assert_eq!(a.reservation.bytes(), 1000);
     // A second equal page needs 600 beyond reserved; grown once, not 1200 on top.
-    charge_expansion(Some(&mut a), 400, 100).unwrap();
-    assert_eq!(a.lease.bytes(), 1600);
-    assert_eq!(budget.live_bytes(), 1600);
+    a.charge_expansion(400, 100).unwrap();
+    assert_eq!(a.reservation.bytes(), 1600);
+    assert_eq!(pool.live_bytes(), 1600);
 }
 
 #[test]
-fn admitted_decode_rolls_back_lease_growth_on_error() {
-    use crate::work::WorkingMemoryBudget;
-    // Page 1 expands a dictionary (growing the lease); page 2 is truncated, so the column fails.
+fn failed_decode_releases_reservation_and_growth() {
+    // Page 1 expands a dictionary (growing the reservation); page 2 is truncated, so the
+    // column fails and the admitted row group, with its reservation, is dropped.
     let d = dict_page(&[vec![7u8; 1024]]);
     let mut bad = dict_index_page(1);
     bad.truncate(bad.len() - 1);
     let file = dict_file(&[d, dict_index_page(500), bad], 501, None);
-    let meta = parse(&file);
-    let budget = std::sync::Arc::new(WorkingMemoryBudget::new(1 << 30));
-    let mut lease = budget.try_acquire(64).unwrap();
-    let planned = crate::plan_row_group_leaves(&meta, 0, file.len() as u64, &[0]).unwrap();
-    let raw = [file[planned[0].offset as usize..planned[0].end() as usize].to_vec()];
-    crate::decode_admitted_row_group(&meta, 0, &planned, &raw, &mut lease).unwrap_err();
-    assert_eq!(
-        lease.bytes(),
-        64,
-        "failed decode must release expansion growth"
+    let parquet = ParquetFile::from_slice(&file).unwrap();
+    let pool = BoundedPool::new(1 << 30);
+    let admitted = parquet.plan(0, &[0]).unwrap().admit(&pool).unwrap();
+    let estimate = admitted.reserved_bytes();
+    assert_eq!(pool.live_bytes(), estimate);
+    admitted
+        .decode_file_bytes(&file, &DecodeOptions::default())
+        .unwrap_err();
+    assert!(
+        pool.peak_bytes() > estimate,
+        "dictionary expansion must have grown the reservation"
     );
-    assert_eq!(budget.live_bytes(), 64);
+    assert_eq!(
+        pool.live_bytes(),
+        0,
+        "failed decode must release everything"
+    );
+}
+
+#[test]
+fn decode_honours_cancellation() {
+    let d = dict_page(&[b"abc".to_vec()]);
+    let file = dict_file(&[d, dict_index_page(2)], 2, None);
+    let parquet = ParquetFile::from_slice(&file).unwrap();
+    let cancel = || true;
+    let err = parquet
+        .plan(0, &[0])
+        .unwrap()
+        .admit(&Unbounded)
+        .unwrap()
+        .decode_file_bytes(&file, &DecodeOptions::new().with_cancel(&cancel))
+        .unwrap_err();
+    assert_eq!(err, ParquetError::Cancelled);
+}
+
+#[test]
+fn decoded_column_new_validates_levels_against_values() {
+    let vals = || TypedValues::Int32(vec![1, 2]);
+    DecodedColumn::new(vals(), Levels::Required).unwrap();
+    DecodedColumn::new(
+        vals(),
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 1],
+        },
+    )
+    .unwrap();
+    for bad in [
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 0, 0],
+        },
+        Levels::Optional {
+            max_def: 1,
+            def: vec![1, 2, 1],
+        },
+        Levels::Optional {
+            max_def: 0,
+            def: vec![0, 0],
+        },
+        Levels::Repeated {
+            max_def: 1,
+            max_rep: 1,
+            def: vec![1, 1],
+            rep: vec![0],
+        },
+        Levels::Repeated {
+            max_def: 1,
+            max_rep: 1,
+            def: vec![1, 1],
+            rep: vec![0, 2],
+        },
+        Levels::Repeated {
+            max_def: 0,
+            max_rep: 1,
+            def: vec![0, 0],
+            rep: vec![0, 1],
+        },
+    ] {
+        let err = DecodedColumn::new(vals(), bad.clone()).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidInput, "{bad:?}");
+    }
 }

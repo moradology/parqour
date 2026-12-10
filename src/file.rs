@@ -1,98 +1,118 @@
-//! High-level opened Parquet file and column-path row-group projection API.
+//! Opened Parquet file and the `plan -> admit -> decode` row-group chain.
 
+use std::fmt;
 use std::future::Future;
 
-use crate::ByteRange;
-
-use crate::ParquetError;
-use crate::encoding::DecodedColumn;
+use crate::encoding::{self, DEFAULT_MAX_COLUMN_BYTES, DecodedColumn, check_cancel};
+use crate::memory::{MemoryPool, Reservation};
 use crate::metadata::{
-    ColumnMetaData, FileMetaData, FooterParse, LeafColumn, PARQUET_MAGIC, check_fetched_footer_len,
-    parse_file_metadata, parse_footer_from_tail,
+    ColumnMetaData, FileMetaData, FooterParse, LeafColumn, PARQUET_MAGIC, RowGroupMetaData,
+    check_fetched_footer_len, parse_file_metadata, parse_footer_from_tail,
 };
+use crate::{ByteRange, ParquetError, ReadError, Unsupported};
 
-/// An opened Parquet file binding parsed [`FileMetaData`] to the authoritative file length.
+/// An opened Parquet file: parsed [`FileMetaData`] bound to the authoritative file length, so
+/// every planned byte range is checked against the real file.
 #[derive(Debug, Clone)]
 pub struct ParquetFile {
     meta: FileMetaData,
     file_len: u64,
 }
 
+/// Result of [`ParquetFile::open`] on a suffix of the file.
+#[must_use]
+#[derive(Debug)]
+pub enum Open {
+    /// The suffix held the whole footer.
+    Ready(ParquetFile),
+    /// The footer starts before the suffix; fetch [`FooterRequest::range`] and
+    /// [`FooterRequest::finish`] with the bytes.
+    NeedFooter(FooterRequest),
+}
+
+/// The Thrift footer byte range still needed to open a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FooterRequest {
+    range: ByteRange,
+    file_len: u64,
+}
+
+impl FooterRequest {
+    /// Exact byte range of the Thrift footer to fetch. Always within the file.
+    pub fn range(&self) -> ByteRange {
+        self.range
+    }
+
+    /// Parse the fetched footer bytes, which must be exactly [`Self::range`] long.
+    pub fn finish(self, bytes: &[u8]) -> Result<ParquetFile, ParquetError> {
+        check_fetched_footer_len(bytes.len(), self.range.len())?;
+        Ok(ParquetFile {
+            meta: parse_file_metadata(bytes)?,
+            file_len: self.file_len,
+        })
+    }
+}
+
 impl ParquetFile {
-    /// Open a Parquet file from a complete in-memory byte slice.
-    ///
-    /// Binds `bytes.len() as u64` as the authoritative file length for all subsequent range
-    /// projections and validates both leading and trailing `PAR1` magic markers.
+    /// Suggested suffix length for a speculative single-round-trip footer read.
+    pub const TAIL_HINT: u64 = 64 * 1024;
+
+    /// The last `min(hint, file_len)` bytes of a `file_len`-byte file: the suffix to pass to
+    /// [`Self::open`].
+    pub fn tail_range(file_len: u64, hint: u64) -> ByteRange {
+        ByteRange::suffix(file_len, hint.min(file_len))
+    }
+
+    /// Open a Parquet file from its complete bytes, checking both `PAR1` magic markers.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, ParquetError> {
         let file_len = bytes.len() as u64;
         if file_len < 12 {
-            return Err(ParquetError::Format(format!(
+            return Err(ParquetError::footer(format!(
                 "Parquet file too small ({file_len} bytes)"
             )));
         }
         if bytes.get(..4) != Some(PARQUET_MAGIC.as_slice()) {
-            return Err(ParquetError::Format(
+            return Err(ParquetError::footer(
                 "missing leading PAR1 magic bytes".into(),
             ));
         }
         match parse_footer_from_tail(bytes, file_len)? {
             FooterParse::Complete(meta) => Ok(Self { meta, file_len }),
-            FooterParse::NeedBytes { .. } => Err(ParquetError::Format(
+            FooterParse::NeedBytes(_) => Err(ParquetError::footer(
                 "incomplete Parquet footer in full-file slice".into(),
             )),
         }
     }
 
-    /// Construct a [`ParquetFile`] from pre-parsed [`FileMetaData`] and its authoritative
-    /// `file_len` in bytes.
-    pub fn from_metadata(meta: FileMetaData, file_len: u64) -> Result<Self, ParquetError> {
-        if file_len < 12 {
-            return Err(ParquetError::Format(format!(
-                "Parquet file too small ({file_len} bytes)"
-            )));
-        }
-        Ok(Self { meta, file_len })
+    /// Open from `tail`, a suffix of a `file_len`-byte file (see [`Self::tail_range`]).
+    ///
+    /// Returns [`Open::NeedFooter`] when the footer starts before `tail`.
+    pub fn open(tail: &[u8], file_len: u64) -> Result<Open, ParquetError> {
+        Ok(match parse_footer_from_tail(tail, file_len)? {
+            FooterParse::Complete(meta) => Open::Ready(Self { meta, file_len }),
+            FooterParse::NeedBytes(range) => Open::NeedFooter(FooterRequest { range, file_len }),
+        })
     }
 
-    /// Open a [`ParquetFile`] from a speculative `tail` suffix and authoritative `file_len`,
-    /// calling `fetch_range(range)` with a checked [`ByteRange`] when the Thrift footer metadata
-    /// extends earlier than `tail`.
+    /// [`Self::open`], calling `fetch` once for the footer range when `tail` is too short.
     ///
-    /// The fetched buffer must be exactly `range.len()` bytes; shorter or longer responses
-    /// are rejected with [`ParquetError::Format`] before any metadata parsing.
-    pub async fn open_with_fetch<B, E, F, Fut>(
+    /// The fetched buffer must be exactly the requested length.
+    pub async fn open_with<B, E, F, Fut>(
         tail: &[u8],
         file_len: u64,
-        fetch_range: F,
-        map_parquet_err: impl FnOnce(ParquetError) -> E,
-    ) -> Result<Self, E>
+        fetch: F,
+    ) -> Result<Self, ReadError<E>>
     where
         B: AsRef<[u8]>,
         F: FnOnce(ByteRange) -> Fut,
         Fut: Future<Output = Result<B, E>>,
     {
-        match parse_footer_from_tail(tail, file_len) {
-            Ok(FooterParse::Complete(meta)) => {
-                Self::from_metadata(meta, file_len).map_err(map_parquet_err)
+        match Self::open(tail, file_len)? {
+            Open::Ready(file) => Ok(file),
+            Open::NeedFooter(req) => {
+                let bytes = fetch(req.range()).await.map_err(ReadError::Fetch)?;
+                Ok(req.finish(bytes.as_ref())?)
             }
-            Ok(FooterParse::NeedBytes { offset, length }) => {
-                let range = match ByteRange::from_offset_len(offset, length)
-                    .filter(|r| r.end <= file_len)
-                {
-                    Some(range) => range,
-                    None => {
-                        return Err(map_parquet_err(ParquetError::Format(format!(
-                            "Parquet footer range {offset}..+{length} exceeds file length {file_len}"
-                        ))));
-                    }
-                };
-                let meta_bytes = fetch_range(range).await?;
-                check_fetched_footer_len(meta_bytes.as_ref().len(), length)
-                    .and_then(|()| parse_file_metadata(meta_bytes.as_ref()))
-                    .and_then(|meta| Self::from_metadata(meta, file_len))
-                    .map_err(map_parquet_err)
-            }
-            Err(e) => Err(map_parquet_err(e)),
         }
     }
 
@@ -108,223 +128,382 @@ impl ParquetFile {
         self.meta
     }
 
-    /// Authoritative byte length of the opened Parquet file.
+    /// Authoritative byte length of the file.
     #[inline]
     pub const fn file_len(&self) -> u64 {
         self.file_len
     }
 
-    /// Total number of rows reported in the file footer.
+    /// Total number of rows reported in the footer.
     #[inline]
-    pub const fn num_rows(&self) -> i64 {
+    pub fn num_rows(&self) -> u64 {
         self.meta.num_rows
     }
 
-    /// Number of row groups in the file.
+    /// Number of row groups.
     #[inline]
     pub fn num_row_groups(&self) -> usize {
         self.meta.row_groups.len()
     }
 
-    /// Project a row group by schema column paths, preserving the caller's requested column order.
+    /// Leaf index of the column at schema `path` (e.g. `&["bbox", "xmin"]`).
     ///
-    /// Returns [`ParquetError::UnknownColumn`] if any requested path does not match a leaf column
-    /// in the schema, or [`ParquetError::Format`] if `row_group` is out of range or a column
-    /// chunk's byte range is invalid or exceeds the authoritative file length.
-    pub fn project_row_group(
+    /// Returns [`ParquetError::UnknownColumn`] when no leaf matches.
+    pub fn leaf_index(&self, path: &[&str]) -> Result<usize, ParquetError> {
+        self.meta
+            .leaf_by_path(path)
+            .map(LeafColumn::leaf_index)
+            .ok_or_else(|| ParquetError::UnknownColumn {
+                path: path.iter().map(|s| (*s).to_string()).collect(),
+            })
+    }
+
+    /// Plan reading `leaves` of `row_group`: sort and dedup the leaf indices, check each column
+    /// chunk's value count against the row count, and compute byte ranges within the file.
+    pub fn plan(
         &self,
         row_group: usize,
-        paths: &[&[&str]],
-    ) -> Result<RowGroupProjection, ParquetError> {
+        leaves: &[usize],
+    ) -> Result<RowGroupPlan<'_>, ParquetError> {
         let rg = self.meta.row_groups.get(row_group).ok_or_else(|| {
-            ParquetError::Format(format!(
-                "row group index {row_group} out of range (len {})",
+            ParquetError::invalid(format!(
+                "row group index {row_group} out of range ({} row groups)",
                 self.meta.row_groups.len()
             ))
         })?;
-        if rg.num_rows < 0 {
-            return Err(ParquetError::Format(format!(
-                "negative Parquet row group num_rows: {}",
+        let mut sorted = leaves.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let chunks = sorted
+            .into_iter()
+            .map(|li| self.plan_chunk(rg, li))
+            .collect::<Result<_, _>>()?;
+        Ok(RowGroupPlan {
+            file: self,
+            row_group,
+            rg,
+            chunks,
+        })
+    }
+
+    fn plan_chunk(&self, rg: &RowGroupMetaData, li: usize) -> Result<PlannedChunk, ParquetError> {
+        let leaf = self.meta.leaves.get(li).ok_or_else(|| {
+            ParquetError::invalid(format!(
+                "leaf index {li} out of range ({} leaves)",
+                self.meta.leaves.len()
+            ))
+        })?;
+        let label = || leaf.path.join(".");
+        let chunk = rg
+            .columns
+            .get(li)
+            .ok_or_else(|| ParquetError::plan(format!("missing column chunk for '{}'", label())))?;
+        if chunk.file_path.is_some() {
+            return Err(Unsupported::Type(format!(
+                "column chunk '{}' stored in an external file",
+                label()
+            ))
+            .into());
+        }
+        let cm = chunk.meta_data.as_ref().ok_or_else(|| {
+            ParquetError::plan(format!("missing ColumnMetaData for '{}'", label()))
+        })?;
+        if !leaf.is_repeated() && cm.num_values != rg.num_rows {
+            return Err(ParquetError::plan(format!(
+                "Parquet scalar column '{}' num_values {} does not match row group num_rows {}",
+                label(),
+                cm.num_values,
                 rg.num_rows
             )));
         }
-
-        let mut columns = Vec::with_capacity(paths.len());
-        for &req_path in paths {
-            let leaf =
-                self.meta
-                    .leaf_by_path(req_path)
-                    .ok_or_else(|| ParquetError::UnknownColumn {
-                        path: req_path.iter().map(|s| (*s).to_string()).collect(),
-                    })?;
-            let col_meta = rg
-                .columns
-                .get(leaf.leaf_index)
-                .and_then(|c| c.meta_data.as_ref())
-                .ok_or_else(|| {
-                    ParquetError::Format(format!(
-                        "missing ColumnMetaData for column '{}' (leaf {})",
-                        leaf.path.join("."),
-                        leaf.leaf_index
-                    ))
-                })?;
-            if leaf.max_rep_level == 0 && col_meta.num_values != rg.num_rows {
-                return Err(ParquetError::Format(format!(
-                    "Parquet column '{}' num_values {} does not match row group num_rows {}",
-                    leaf.path.join("."),
-                    col_meta.num_values,
-                    rg.num_rows
-                )));
-            }
-            if leaf.max_rep_level > 0 && col_meta.num_values < rg.num_rows {
-                return Err(ParquetError::Format(format!(
-                    "Parquet repeated column '{}' num_values {} is less than row group num_rows {}",
-                    leaf.path.join("."),
-                    col_meta.num_values,
-                    rg.num_rows
-                )));
-            }
-            let range = col_meta.checked_byte_range(self.file_len)?;
-            columns.push(ProjectedColumn {
-                leaf: leaf.clone(),
-                column_meta: col_meta.clone(),
-                range,
-                row_group_num_rows: rg.num_rows,
-            });
+        if leaf.is_repeated() && cm.num_values < rg.num_rows {
+            return Err(ParquetError::plan(format!(
+                "Parquet repeated column '{}' num_values {} is less than row group num_rows {}",
+                label(),
+                cm.num_values,
+                rg.num_rows
+            )));
         }
-
-        Ok(RowGroupProjection {
-            row_group,
-            num_rows: rg.num_rows,
-            columns,
+        Ok(PlannedChunk {
+            leaf: li,
+            range: cm.byte_range(self.file_len)?,
         })
+    }
+
+    fn leaf_and_meta<'a>(
+        &'a self,
+        rg: &'a RowGroupMetaData,
+        li: usize,
+    ) -> (&'a LeafColumn, &'a ColumnMetaData) {
+        // Both lookups were checked by `plan_chunk`.
+        match (self.meta.leaves.get(li), rg.column(li)) {
+            (Some(leaf), Some(cm)) => (leaf, cm),
+            _ => unreachable!("planned leaf {li} lost its metadata"),
+        }
     }
 }
 
-/// Checked column-chunk byte range and decoding plan for a single row group.
-#[derive(Debug, Clone)]
-pub struct RowGroupProjection {
-    row_group: usize,
-    num_rows: i64,
-    columns: Vec<ProjectedColumn>,
+#[derive(Debug, Clone, Copy)]
+struct PlannedChunk {
+    leaf: usize,
+    range: ByteRange,
 }
 
-impl RowGroupProjection {
+/// Checked byte ranges for a set of leaf columns in one row group, sorted by leaf index.
+///
+/// Created by [`ParquetFile::plan`]; admit it against a [`MemoryPool`] before fetching.
+#[derive(Debug, Clone)]
+pub struct RowGroupPlan<'f> {
+    file: &'f ParquetFile,
+    row_group: usize,
+    rg: &'f RowGroupMetaData,
+    chunks: Vec<PlannedChunk>,
+}
+
+impl<'f> RowGroupPlan<'f> {
     /// Zero-based row group index.
-    #[inline]
-    pub const fn row_group(&self) -> usize {
+    pub fn row_group(&self) -> usize {
         self.row_group
     }
 
-    /// Number of rows in this row group.
-    #[inline]
-    pub const fn num_rows(&self) -> i64 {
-        self.num_rows
+    /// Number of rows in the row group.
+    pub fn num_rows(&self) -> u64 {
+        self.rg.num_rows
     }
 
-    /// Projected columns in the exact order requested by the caller.
-    #[inline]
-    pub fn columns(&self) -> &[ProjectedColumn] {
-        &self.columns
+    /// Planned leaf indices, ascending and deduplicated.
+    pub fn leaves(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.chunks.iter().map(|c| c.leaf)
     }
 
-    /// Look up a projected column by its exact schema path.
-    pub fn column(&self, path: &[&str]) -> Option<&ProjectedColumn> {
-        self.columns.iter().find(|col| {
-            col.leaf.path.len() == path.len() && col.leaf.path.iter().zip(path).all(|(a, b)| a == b)
+    /// Column-chunk byte ranges, one per planned leaf in [`Self::leaves`] order. A range is
+    /// empty only for an empty column chunk; pass an empty buffer for it.
+    pub fn ranges(&self) -> impl ExactSizeIterator<Item = ByteRange> + '_ {
+        self.chunks.iter().map(|c| c.range)
+    }
+
+    /// Conservative working-memory estimate for fetching and decoding this plan: the fetched
+    /// chunks, decoded values with their descriptors and levels (twice, for a caller's
+    /// row-aligned copy), and the largest single column's decompression scratch.
+    pub fn memory_estimate(&self) -> u64 {
+        let mut retained = 0u64;
+        let mut scratch = 0u64;
+        for chunk in &self.chunks {
+            let (_, cm) = self.file.leaf_and_meta(self.rg, chunk.leaf);
+            let plain = cm.total_uncompressed_size;
+            let count = cm.num_values;
+            let values = plain.saturating_add(count.saturating_mul(32));
+            retained = retained
+                .saturating_add(chunk.range.len())
+                .saturating_add(values.saturating_mul(2));
+            scratch = scratch.max(
+                plain
+                    .saturating_mul(2)
+                    .saturating_add(count.saturating_mul(4)),
+            );
+        }
+        retained.saturating_add(scratch)
+    }
+
+    /// Reserve [`Self::memory_estimate`] bytes from `pool`. Use [`crate::Unbounded`] to skip
+    /// admission control.
+    pub fn admit(self, pool: &dyn MemoryPool) -> Result<AdmittedRowGroup<'f>, ParquetError> {
+        let reservation = Reservation::reserve(pool, self.memory_estimate())?;
+        Ok(AdmittedRowGroup {
+            plan: self,
+            reservation,
         })
     }
 }
 
-/// A single projected leaf column binding its schema path, checked [`ByteRange`], and decoding
-/// metadata together.
-#[derive(Debug, Clone)]
-pub struct ProjectedColumn {
-    leaf: LeafColumn,
-    column_meta: ColumnMetaData,
-    range: ByteRange,
-    row_group_num_rows: i64,
+/// A [`RowGroupPlan`] holding its memory reservation, ready to fetch and decode.
+///
+/// Dropping it (including when [`Self::decode`] fails) releases the reservation.
+#[derive(Debug)]
+pub struct AdmittedRowGroup<'f> {
+    plan: RowGroupPlan<'f>,
+    reservation: Reservation,
 }
 
-impl ProjectedColumn {
-    /// Full schema path of this leaf column (e.g. `&["elevation"]` or
-    /// `&["values", "list", "element"]`).
-    #[inline]
-    pub fn path(&self) -> &[String] {
-        &self.leaf.path
+impl AdmittedRowGroup<'_> {
+    /// Column-chunk byte ranges to fetch, as in [`RowGroupPlan::ranges`].
+    pub fn ranges(&self) -> impl ExactSizeIterator<Item = ByteRange> + '_ {
+        self.plan.ranges()
     }
 
-    /// Schema leaf descriptor including physical type, logical type, and max definition/repetition
-    /// levels.
-    #[inline]
-    pub fn leaf(&self) -> &LeafColumn {
-        &self.leaf
+    /// Planned leaf indices, as in [`RowGroupPlan::leaves`].
+    pub fn leaves(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.plan.leaves()
     }
 
-    /// Row-group [`ColumnMetaData`] for this column chunk.
-    #[inline]
-    pub fn column_meta(&self) -> &ColumnMetaData {
-        &self.column_meta
+    /// Bytes currently reserved.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reservation.bytes()
     }
 
-    /// Leaf index in the file schema.
-    #[inline]
-    pub const fn leaf_index(&self) -> usize {
-        self.leaf.leaf_index
+    /// Decode fetched chunks, one per [`Self::ranges`] entry and exactly that long.
+    ///
+    /// Grows the reservation when dictionary or delta-prefix expansion exceeds the estimate,
+    /// enforces [`DecodeOptions::max_column_bytes`], checks [`DecodeOptions::cancel`] before
+    /// every page, and validates each column's row cardinality.
+    pub fn decode<B: AsRef<[u8]>>(
+        mut self,
+        chunks: &[B],
+        opts: &DecodeOptions<'_>,
+    ) -> Result<DecodedRowGroup, ParquetError> {
+        check_cancel(opts.cancel)?;
+        let plan = &self.plan;
+        if chunks.len() != plan.chunks.len() {
+            return Err(ParquetError::invalid(format!(
+                "row group chunk count mismatch: planned {} vs fetched {}",
+                plan.chunks.len(),
+                chunks.len()
+            )));
+        }
+        let max_column_bytes = opts.max_column_bytes.unwrap_or(DEFAULT_MAX_COLUMN_BYTES);
+        let mut columns = Vec::with_capacity(chunks.len());
+        for (planned, raw) in plan.chunks.iter().zip(chunks) {
+            let raw = raw.as_ref();
+            if raw.len() as u64 != planned.range.len() {
+                return Err(ParquetError::invalid(format!(
+                    "fetched {} bytes for {}, expected exactly {}",
+                    raw.len(),
+                    planned.range,
+                    planned.range.len()
+                )));
+            }
+            let (leaf, cm) = plan.file.leaf_and_meta(plan.rg, planned.leaf);
+            let dc = encoding::decode_column_chunk(
+                leaf,
+                cm,
+                raw,
+                max_column_bytes,
+                &mut self.reservation,
+                opts.cancel,
+            )?;
+            encoding::validate_row_cardinality(leaf, &dc, plan.rg.num_rows)?;
+            columns.push((planned.leaf, Some(dc)));
+        }
+        Ok(DecodedRowGroup {
+            row_group: plan.row_group,
+            num_rows: plan.rg.num_rows,
+            columns,
+            reservation: self.reservation,
+        })
     }
 
-    /// Checked half-open [`ByteRange`] covering all pages (dictionary + data) of this column chunk.
-    #[inline]
-    pub const fn range(&self) -> ByteRange {
-        self.range
+    /// [`Self::decode`], slicing each chunk out of the complete file bytes.
+    pub fn decode_file_bytes(
+        self,
+        file: &[u8],
+        opts: &DecodeOptions<'_>,
+    ) -> Result<DecodedRowGroup, ParquetError> {
+        if file.len() as u64 != self.plan.file.file_len {
+            return Err(ParquetError::invalid(format!(
+                "file buffer is {} bytes, but the file was opened with length {}",
+                file.len(),
+                self.plan.file.file_len
+            )));
+        }
+        let chunks = self
+            .ranges()
+            .map(|r| r.slice(file).unwrap_or_default())
+            .collect::<Vec<_>>();
+        self.decode(&chunks, opts)
+    }
+}
+
+/// Decoded columns of one row group, holding the memory reservation until dropped.
+#[derive(Debug)]
+pub struct DecodedRowGroup {
+    row_group: usize,
+    num_rows: u64,
+    columns: Vec<(usize, Option<DecodedColumn>)>,
+    reservation: Reservation,
+}
+
+impl DecodedRowGroup {
+    /// Zero-based row group index.
+    pub fn row_group(&self) -> usize {
+        self.row_group
     }
 
-    /// Schema maximum definition level for this leaf.
-    #[inline]
-    pub const fn max_def_level(&self) -> u16 {
-        self.leaf.max_def_level
+    /// Number of rows in the row group.
+    pub fn num_rows(&self) -> u64 {
+        self.num_rows
     }
 
-    /// Schema maximum repetition level for this leaf.
-    #[inline]
-    pub const fn max_rep_level(&self) -> u16 {
-        self.leaf.max_rep_level
+    /// Bytes reserved on behalf of these columns.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reservation.bytes()
     }
 
-    /// Returns `true` when this leaf has any repeated ancestor or leaf (`max_rep_level > 0`).
-    #[inline]
-    pub const fn is_repeated(&self) -> bool {
-        self.leaf.max_rep_level > 0
+    fn slot(&self, leaf: usize) -> Option<usize> {
+        self.columns.binary_search_by_key(&leaf, |(l, _)| *l).ok()
     }
 
-    /// Decode the fetched byte slice for this column chunk into a [`DecodedColumn`].
-    pub fn decode(&self, chunk_bytes: &[u8]) -> Result<DecodedColumn, ParquetError> {
-        self.decode_with_probe(chunk_bytes, &Default::default())
+    /// The decoded column for `leaf`, unless it was not planned or was taken.
+    pub fn column(&self, leaf: usize) -> Option<&DecodedColumn> {
+        self.columns[self.slot(leaf)?].1.as_ref()
     }
 
-    /// Decode this column, checking cancellation before each page.
-    pub fn decode_with_probe(
-        &self,
-        chunk_bytes: &[u8],
-        probe: &crate::work::CancelProbe,
-    ) -> Result<DecodedColumn, ParquetError> {
-        probe.check()?;
-        let decoded = crate::encoding::decode_column_chunk_admitted(
-            &self.leaf,
-            &self.column_meta,
-            chunk_bytes,
-            crate::encoding::MAX_DECODED_COLUMN_BYTES,
-            None,
-            probe,
-        )?;
-        crate::encoding::validate_scalar_cardinality(
-            &self.leaf,
-            &decoded,
-            self.row_group_num_rows,
-        )?;
-        Ok(decoded)
+    /// Move the decoded column for `leaf` out.
+    pub fn take(&mut self, leaf: usize) -> Option<DecodedColumn> {
+        let i = self.slot(leaf)?;
+        self.columns[i].1.take()
+    }
+
+    /// The remaining `(leaf, column)` pairs in plan order, and the reservation that accounts
+    /// for them.
+    pub fn into_parts(self) -> (Vec<(usize, DecodedColumn)>, Reservation) {
+        let cols = self
+            .columns
+            .into_iter()
+            .filter_map(|(l, c)| Some((l, c?)))
+            .collect();
+        (cols, self.reservation)
+    }
+}
+
+/// Options for [`AdmittedRowGroup::decode`].
+#[non_exhaustive]
+#[derive(Clone, Copy, Default)]
+pub struct DecodeOptions<'a> {
+    /// Cap on cumulative decoded value bytes per column chunk; `None` means the default of
+    /// 512 MiB. Always enforced.
+    pub max_column_bytes: Option<usize>,
+    /// Polled before each column and each page; return `true` to stop with
+    /// [`ParquetError::Cancelled`].
+    pub cancel: Option<&'a (dyn Fn() -> bool + Sync)>,
+}
+
+impl<'a> DecodeOptions<'a> {
+    /// Default options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set [`Self::max_column_bytes`].
+    pub fn with_max_column_bytes(mut self, bytes: usize) -> Self {
+        self.max_column_bytes = Some(bytes);
+        self
+    }
+
+    /// Set [`Self::cancel`].
+    pub fn with_cancel(mut self, cancel: &'a (dyn Fn() -> bool + Sync)) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
+impl fmt::Debug for DecodeOptions<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecodeOptions")
+            .field("max_column_bytes", &self.max_column_bytes)
+            .field("cancel", &self.cancel.map(|_| ".."))
+            .finish()
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

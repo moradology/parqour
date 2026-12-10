@@ -50,7 +50,7 @@ fn rejects_deeply_nested_20000_schema_chain_on_2mib_stack() {
             let start = Instant::now();
             let err = parse_footer_from_tail(&file, file.len() as u64).unwrap_err();
             assert!(
-                matches!(err, ParquetError::Format(_)),
+                matches!(err, ParquetError::Corrupt { .. }),
                 "expected Format error, got {err:?}"
             );
             assert!(
@@ -78,7 +78,7 @@ fn accepts_schema_at_max_depth_and_rejects_one_deeper() {
     // One level deeper (MAX_SCHEMA_DEPTH + 1) must be rejected.
     let deep_file = build_nested_schema_parquet(MAX_SCHEMA_DEPTH + 1);
     let err = parse_footer_from_tail(&deep_file, deep_file.len() as u64).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
     assert!(err.to_string().contains("depth"));
 }
 
@@ -101,7 +101,7 @@ fn rejects_schema_with_excess_or_negative_num_children() {
     fmd.write_stop();
 
     let err = parse_file_metadata(&fmd.buf).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
     assert!(err.to_string().contains("children"));
 
     // Negative num_children must also fail.
@@ -117,5 +117,5 @@ fn rejects_schema_with_excess_or_negative_num_children() {
     fmd_neg.write_stop();
 
     let err = parse_file_metadata(&fmd_neg.buf).unwrap_err();
-    assert!(matches!(err, ParquetError::Format(_)));
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
 }

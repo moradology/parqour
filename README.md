@@ -12,24 +12,44 @@ The crate does no I/O: you pass byte slices or a fetch closure and it tells you 
 
 ## Example
 
+Reading is one typestate chain: open the footer, **plan** a row group's leaf columns into checked byte ranges, **admit** the plan against a memory pool, then **decode** the fetched chunks.
+
 ```rust
-use mini_parquet::writer::{ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet};
-use mini_parquet::{ParquetFile, TypedValues};
+use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+use mini_parquet::{BoundedPool, DecodeOptions, Open, ParquetFile};
 
-let cols = [WriteColumn::required(
-    "id",
-    WriteColumnData::Int64(vec![Some(1), Some(2)]),
-)];
-let bytes = write_parquet(&cols, &ParquetWriterOptions::default())?;
+let cols = [Column::new("id", ColumnData::Int64(Values::Required(vec![1, 2])))];
+let bytes = write_parquet(&cols, &WriterOptions::default())?;
+let file_len = bytes.len() as u64;
 
-let file = ParquetFile::from_slice(&bytes)?;
-let proj = file.project_row_group(0, &[&["id"]])?;
-let id_col = proj.column(&["id"]).expect("projected id column");
-let range = id_col.range();
-let decoded = id_col.decode(range.slice(&bytes).unwrap())?;
-assert!(matches!(decoded.values, TypedValues::Int64(ref v) if v == &[1, 2]));
+// 1. Open from a suffix of the file; fetch the footer if the suffix was too short.
+let tail = ParquetFile::tail_range(file_len, ParquetFile::TAIL_HINT);
+let file = match ParquetFile::open(tail.slice(&bytes).unwrap(), file_len)? {
+    Open::Ready(file) => file,
+    Open::NeedFooter(req) => req.finish(req.range().slice(&bytes).unwrap())?,
+};
+
+// 2. Plan, 3. admit under a 64 MiB pool, 4. fetch the ranges and decode.
+let id = file.leaf_index(&["id"])?;
+let pool = BoundedPool::new(64 << 20);
+let admitted = file.plan(0, &[id])?.admit(&pool)?;
+let chunks: Vec<&[u8]> = admitted.ranges().map(|r| r.slice(&bytes).unwrap()).collect();
+let mut row_group = admitted.decode(&chunks, &DecodeOptions::default())?;
+assert_eq!(row_group.take(id).unwrap().into_flat_i64()?, [Some(1), Some(2)]);
 # Ok::<(), mini_parquet::ParquetError>(())
 ```
+
+Errors are a structured, `#[non_exhaustive]` `ParquetError`; match on `err.kind()` (`Corrupt`, `Unsupported`, `NotFound`, `InvalidInput`, `LimitExceeded`, `Busy`, `Cancelled`) rather than on messages.
+
+## Features
+
+All on by default; disable them with `default-features = false`.
+
+| Feature | Enables |
+| :--- | :--- |
+| `snappy`, `gzip`, `zstd`, `brotli` | That page codec. Without it, such pages fail with `Unsupported::FeatureDisabled`. |
+| `geoparquet` | The `geoparquet` module (GeoParquet 1.1 metadata, CRS states, bbox pruning); pulls in `serde_json`. |
+| `writer` | The minimal `writer` module. |
 
 ## What this is not
 
@@ -40,12 +60,12 @@ assert!(matches!(decoded.values, TypedValues::Int64(ref v) if v == &[1, 2]));
 | Page types | Data page v1, v2, dictionary page | Index pages, bloom filters, page indexes |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY` / `RLE_DICTIONARY`, `RLE`, `DELTA_*` | `BYTE_STREAM_SPLIT`, other unlisted encodings |
 | Physical types | `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` | `INT96` |
-| Compression | `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI` (`brotli` feature, default) | `LZO`, `LZ4` |
+| Compression | `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI` (each behind its default feature) | `LZO`, `LZ4`, `LZ4_RAW` |
 | Nesting | Optional/required leaves, `STRUCT`, `MAP`, repeated leaves | Full Dremel record assembly into row objects |
 | Encryption | — | Parquet modular encryption |
 
 **Caveats:**
-- The writer is minimal (meant for manifests and test fixtures). Its pure-Rust `ruzstd` encoder only writes `Uncompressed` or `Fastest` (~level 1) regardless of `zstd_level`; decompression handles all standard zstd frames.
+- The writer is minimal (meant for manifests and test fixtures). Its pure-Rust `ruzstd` encoder always writes at the `Fastest` (~level 1) setting; decompression handles all standard zstd frames.
 - Cross-writer conformance testing against DuckDB, PyArrow, Polars, and GeoPandas is tracked in [#1](https://github.com/moradology/mini-parquet/issues/1).
 
 ## License

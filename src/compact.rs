@@ -5,7 +5,7 @@ use crate::ParquetError;
 /// CompactProtocol wire field types (low 4 bits of field header).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum CompactType {
+pub(crate) enum CompactType {
     /// End of struct (field stop marker).
     Stop = 0,
     /// Boolean `true` (value encoded in the field header).
@@ -36,7 +36,7 @@ pub enum CompactType {
 
 impl CompactType {
     /// Decode the wire type from the low 4 bits of `n`; errors on values above 12.
-    pub fn from_nibble(n: u8) -> Result<Self, ParquetError> {
+    pub(crate) fn from_nibble(n: u8) -> Result<Self, ParquetError> {
         match n & 0x0f {
             0 => Ok(Self::Stop),
             1 => Ok(Self::BoolTrue),
@@ -51,7 +51,7 @@ impl CompactType {
             10 => Ok(Self::Set),
             11 => Ok(Self::Map),
             12 => Ok(Self::Struct),
-            other => Err(ParquetError::Thrift(format!(
+            other => Err(ParquetError::footer(format!(
                 "invalid CompactProtocol wire type {other}"
             ))),
         }
@@ -60,49 +60,49 @@ impl CompactType {
 
 /// Bounds-checked slice cursor for Thrift `TCompactProtocol`.
 #[derive(Debug)]
-pub struct CompactReader<'a> {
+pub(crate) struct CompactReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> CompactReader<'a> {
     /// Create a reader positioned at the start of `buf`.
-    pub fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
     #[inline]
     /// Current byte offset into the buffer.
-    pub fn pos(&self) -> usize {
+    pub(crate) fn pos(&self) -> usize {
         self.pos
     }
 
     #[inline]
     /// Number of unread bytes.
-    pub fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
 
     #[inline]
     /// Read one raw byte.
-    pub fn read_u8(&mut self) -> Result<u8, ParquetError> {
+    pub(crate) fn read_u8(&mut self) -> Result<u8, ParquetError> {
         let b = *self
             .buf
             .get(self.pos)
-            .ok_or_else(|| ParquetError::Thrift("unexpected EOF reading byte".into()))?;
+            .ok_or_else(|| ParquetError::footer("unexpected EOF reading byte".into()))?;
         self.pos += 1;
         Ok(b)
     }
 
     #[inline]
     /// Borrow the next `len` bytes, erroring on EOF.
-    pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], ParquetError> {
+    pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], ParquetError> {
         let end = self
             .pos
             .checked_add(len)
             .filter(|&e| e <= self.buf.len())
             .ok_or_else(|| {
-                ParquetError::Thrift(format!(
+                ParquetError::footer(format!(
                     "unexpected EOF reading {len} bytes at offset {}",
                     self.pos
                 ))
@@ -113,73 +113,63 @@ impl<'a> CompactReader<'a> {
     }
 
     /// Read an unsigned LEB128 varint as `u64`.
-    pub fn read_varint_u64(&mut self) -> Result<u64, ParquetError> {
+    pub(crate) fn read_varint_u64(&mut self) -> Result<u64, ParquetError> {
         crate::varint::decode_varint_u64(self.buf, &mut self.pos).map_err(|e| match e {
-            crate::varint::VarintError::UnexpectedEof => ParquetError::Thrift(format!(
+            crate::varint::VarintError::UnexpectedEof => ParquetError::footer(format!(
                 "unexpected EOF reading varint at offset {}",
                 self.pos
             )),
             crate::varint::VarintError::Overflow => {
-                ParquetError::Thrift("varint overflows u64".into())
+                ParquetError::footer("varint overflows u64".into())
             }
         })
     }
 
     #[inline]
     /// Read an unsigned LEB128 varint, erroring if it exceeds `u32`.
-    pub fn read_varint_u32(&mut self) -> Result<u32, ParquetError> {
+    pub(crate) fn read_varint_u32(&mut self) -> Result<u32, ParquetError> {
         let v = self.read_varint_u64()?;
-        u32::try_from(v).map_err(|_| ParquetError::Thrift("varint overflows u32".into()))
+        u32::try_from(v).map_err(|_| ParquetError::footer("varint overflows u32".into()))
     }
 
     #[inline]
     /// Read a zigzag-encoded `i16`.
-    pub fn read_i16(&mut self) -> Result<i16, ParquetError> {
+    pub(crate) fn read_i16(&mut self) -> Result<i16, ParquetError> {
         let v = self.read_i32()?;
-        i16::try_from(v).map_err(|_| ParquetError::Thrift("zigzag i16 overflow".into()))
+        i16::try_from(v).map_err(|_| ParquetError::footer("zigzag i16 overflow".into()))
     }
 
     #[inline]
     /// Read a zigzag-encoded `i32`.
-    pub fn read_i32(&mut self) -> Result<i32, ParquetError> {
+    pub(crate) fn read_i32(&mut self) -> Result<i32, ParquetError> {
         let u = self.read_varint_u32()?;
         Ok(((u >> 1) as i32) ^ (-((u & 1) as i32)))
     }
 
     #[inline]
     /// Read a zigzag-encoded `i64`.
-    pub fn read_i64(&mut self) -> Result<i64, ParquetError> {
+    pub(crate) fn read_i64(&mut self) -> Result<i64, ParquetError> {
         let u = self.read_varint_u64()?;
         Ok(((u >> 1) as i64) ^ (-((u & 1) as i64)))
     }
 
-    #[inline]
-    /// Read a little-endian `f64`.
-    pub fn read_f64(&mut self) -> Result<f64, ParquetError> {
-        let raw = self.read_bytes(8)?;
-        let arr: [u8; 8] = raw
-            .try_into()
-            .map_err(|_| ParquetError::Thrift("unexpected EOF reading f64".into()))?;
-        Ok(f64::from_le_bytes(arr))
-    }
-
     /// Borrow a varint length-prefixed byte string.
-    pub fn read_binary(&mut self) -> Result<&'a [u8], ParquetError> {
+    pub(crate) fn read_binary(&mut self) -> Result<&'a [u8], ParquetError> {
         let len = self.read_varint_u32()? as usize;
         self.read_bytes(len)
     }
 
     /// Read a length-prefixed UTF-8 string into an owned `String`.
-    pub fn read_string(&mut self) -> Result<String, ParquetError> {
+    pub(crate) fn read_string(&mut self) -> Result<String, ParquetError> {
         let raw = self.read_binary()?;
         std::str::from_utf8(raw)
             .map(|s| s.to_string())
-            .map_err(|e| ParquetError::Thrift(format!("invalid UTF-8 string: {e}")))
+            .map_err(|e| ParquetError::footer(format!("invalid UTF-8 string: {e}")))
     }
 
     /// Read the next struct field header. Returns `Ok(None)` on `Stop` (`0x00`), otherwise
     /// `Ok(Some((field_id, wire_type)))`.
-    pub fn read_field_header(
+    pub(crate) fn read_field_header(
         &mut self,
         last_field_id: &mut i16,
     ) -> Result<Option<(i16, CompactType)>, ParquetError> {
@@ -189,7 +179,7 @@ impl<'a> CompactReader<'a> {
         }
         let wire = CompactType::from_nibble(hdr)?;
         if wire == CompactType::Stop {
-            return Err(ParquetError::Thrift(format!(
+            return Err(ParquetError::footer(format!(
                 "invalid CompactProtocol field header 0x{hdr:02x} with Stop wire type"
             )));
         }
@@ -199,18 +189,18 @@ impl<'a> CompactReader<'a> {
         } else {
             last_field_id
                 .checked_add(delta)
-                .ok_or_else(|| ParquetError::Thrift("field id overflow".into()))?
+                .ok_or_else(|| ParquetError::footer("field id overflow".into()))?
         };
         *last_field_id = field_id;
         Ok(Some((field_id, wire)))
     }
 
     /// Read a `LIST` or `SET` header, returning `(elem_wire_type, count)`.
-    pub fn read_list_header(&mut self) -> Result<(CompactType, usize), ParquetError> {
+    pub(crate) fn read_list_header(&mut self) -> Result<(CompactType, usize), ParquetError> {
         let b = self.read_u8()?;
         let elem = CompactType::from_nibble(b)?;
         if elem == CompactType::Stop {
-            return Err(ParquetError::Thrift(
+            return Err(ParquetError::footer(
                 "invalid CompactProtocol list/set element type Stop (0)".into(),
             ));
         }
@@ -221,7 +211,7 @@ impl<'a> CompactReader<'a> {
             n
         };
         if count > self.remaining() {
-            return Err(ParquetError::Thrift(format!(
+            return Err(ParquetError::footer(format!(
                 "list/set element count {count} exceeds remaining {} bytes",
                 self.remaining()
             )));
@@ -230,7 +220,9 @@ impl<'a> CompactReader<'a> {
     }
 
     /// Read a `MAP` header, returning `(key_type, val_type, count)`.
-    pub fn read_map_header(&mut self) -> Result<(CompactType, CompactType, usize), ParquetError> {
+    pub(crate) fn read_map_header(
+        &mut self,
+    ) -> Result<(CompactType, CompactType, usize), ParquetError> {
         let count = self.read_varint_u32()? as usize;
         if count == 0 {
             return Ok((CompactType::Stop, CompactType::Stop, 0));
@@ -239,12 +231,12 @@ impl<'a> CompactReader<'a> {
         let k = CompactType::from_nibble(kv >> 4)?;
         let v = CompactType::from_nibble(kv & 0x0f)?;
         if k == CompactType::Stop || v == CompactType::Stop {
-            return Err(ParquetError::Thrift(
+            return Err(ParquetError::footer(
                 "invalid CompactProtocol map key/value type Stop (0)".into(),
             ));
         }
         if count > self.remaining() / 2 {
-            return Err(ParquetError::Thrift(format!(
+            return Err(ParquetError::footer(format!(
                 "map entry count {count} exceeds remaining {} bytes",
                 self.remaining()
             )));
@@ -253,7 +245,7 @@ impl<'a> CompactReader<'a> {
     }
 
     /// Skip a value of `wire_type` (with bounded recursion depth).
-    pub fn skip_value(&mut self, wire_type: CompactType) -> Result<(), ParquetError> {
+    pub(crate) fn skip_value(&mut self, wire_type: CompactType) -> Result<(), ParquetError> {
         self.skip_value_depth(wire_type, 0)
     }
 
@@ -273,13 +265,13 @@ impl<'a> CompactReader<'a> {
 
     fn skip_value_depth(&mut self, wire_type: CompactType, depth: u8) -> Result<(), ParquetError> {
         if depth > 32 {
-            return Err(ParquetError::Thrift(
+            return Err(ParquetError::footer(
                 "Thrift nesting depth limit exceeded".into(),
             ));
         }
         match wire_type {
             CompactType::Stop => {
-                return Err(ParquetError::Thrift(
+                return Err(ParquetError::footer(
                     "cannot skip CompactProtocol Stop type".into(),
                 ));
             }
@@ -326,30 +318,31 @@ impl<'a> CompactReader<'a> {
     }
 }
 
-/// Minimal `TCompactProtocol` writer used across workspace unit tests for building spec-compliant
-/// Parquet test fixtures without external `arrow`/`parquet` dependencies.
-#[doc(hidden)]
+/// Minimal `TCompactProtocol` writer for the Parquet writer and unit-test fixtures.
+#[cfg(any(test, feature = "writer"))]
 #[derive(Debug)]
-pub struct CompactWriter {
-    pub buf: Vec<u8>,
+pub(crate) struct CompactWriter {
+    pub(crate) buf: Vec<u8>,
 }
 
+#[cfg(any(test, feature = "writer"))]
 impl Default for CompactWriter {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(any(test, feature = "writer"))]
 impl CompactWriter {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self { buf: Vec::new() }
     }
 
-    pub fn write_varint_u64(&mut self, v: u64) {
+    pub(crate) fn write_varint_u64(&mut self, v: u64) {
         crate::varint::encode_varint_u64(v, &mut self.buf);
     }
 
-    pub fn write_field_hdr(&mut self, last_id: &mut i16, id: i16, wire: CompactType) {
+    pub(crate) fn write_field_hdr(&mut self, last_id: &mut i16, id: i16, wire: CompactType) {
         let delta = i32::from(id) - i32::from(*last_id);
         if (1..=15).contains(&delta) {
             self.buf.push(((delta as u8) << 4) | (wire as u8));
@@ -360,61 +353,49 @@ impl CompactWriter {
         *last_id = id;
     }
 
-    pub fn write_stop(&mut self) {
+    pub(crate) fn write_stop(&mut self) {
         self.buf.push(0);
     }
 
-    pub fn write_bool_field(&mut self, last_id: &mut i16, id: i16, v: bool) {
-        self.write_field_hdr(
-            last_id,
-            id,
-            if v {
-                CompactType::BoolTrue
-            } else {
-                CompactType::BoolFalse
-            },
-        );
-    }
-
-    pub fn write_i16(&mut self, v: i16) {
+    pub(crate) fn write_i16(&mut self, v: i16) {
         self.write_i32(v as i32);
     }
 
-    pub fn write_i32(&mut self, v: i32) {
+    pub(crate) fn write_i32(&mut self, v: i32) {
         let zz = ((v << 1) ^ (v >> 31)) as u32;
         self.write_varint_u64(zz as u64);
     }
 
-    pub fn write_i64(&mut self, v: i64) {
+    pub(crate) fn write_i64(&mut self, v: i64) {
         let zz = ((v << 1) ^ (v >> 63)) as u64;
         self.write_varint_u64(zz);
     }
 
-    pub fn write_i32_field(&mut self, last_id: &mut i16, id: i16, v: i32) {
+    pub(crate) fn write_i32_field(&mut self, last_id: &mut i16, id: i16, v: i32) {
         self.write_field_hdr(last_id, id, CompactType::I32);
         self.write_i32(v);
     }
 
-    pub fn write_i64_field(&mut self, last_id: &mut i16, id: i16, v: i64) {
+    pub(crate) fn write_i64_field(&mut self, last_id: &mut i16, id: i16, v: i64) {
         self.write_field_hdr(last_id, id, CompactType::I64);
         self.write_i64(v);
     }
 
-    pub fn write_binary(&mut self, b: &[u8]) {
+    pub(crate) fn write_binary(&mut self, b: &[u8]) {
         self.write_varint_u64(b.len() as u64);
         self.buf.extend_from_slice(b);
     }
 
-    pub fn write_binary_field(&mut self, last_id: &mut i16, id: i16, b: &[u8]) {
+    pub(crate) fn write_binary_field(&mut self, last_id: &mut i16, id: i16, b: &[u8]) {
         self.write_field_hdr(last_id, id, CompactType::Binary);
         self.write_binary(b);
     }
 
-    pub fn write_str_field(&mut self, last_id: &mut i16, id: i16, s: &str) {
+    pub(crate) fn write_str_field(&mut self, last_id: &mut i16, id: i16, s: &str) {
         self.write_binary_field(last_id, id, s.as_bytes());
     }
 
-    pub fn write_list_header(&mut self, elem: CompactType, len: usize) {
+    pub(crate) fn write_list_header(&mut self, elem: CompactType, len: usize) {
         if len < 15 {
             self.buf.push(((len as u8) << 4) | (elem as u8));
         } else {

@@ -6,7 +6,7 @@ use std::error::Error;
 use std::fs;
 use std::process;
 
-use mini_parquet::{LogicalType, ParquetFile, PhysicalType, TypedValues};
+use mini_parquet::{DecodeOptions, LogicalType, ParquetFile, PhysicalType, TypedValues, Unbounded};
 use serde_json::{Map, Value, json};
 
 fn float_to_json(v: f64) -> Value {
@@ -74,14 +74,14 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
 
     let mut scalar_leaves = Vec::new();
     let mut skipped_columns = Vec::new();
-    for leaf in &meta.leaves {
-        if leaf.max_rep_level > 0 {
+    for leaf in meta.leaves() {
+        if leaf.is_repeated() {
             continue;
         }
-        if leaf.physical_type == PhysicalType::Int96 {
+        if leaf.physical_type() == PhysicalType::Int96 {
             skipped_columns.push(json!({
-                "name": leaf.path.join("."),
-                "physical_type": physical_type_label(leaf.physical_type),
+                "name": leaf.path().join("."),
+                "physical_type": physical_type_label(leaf.physical_type()),
                 "reason": "INT96 is unsupported by mini-parquet",
             }));
             continue;
@@ -89,42 +89,42 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
         scalar_leaves.push(leaf);
     }
 
-    let initial_cap = meta.num_rows.clamp(0, 4096) as usize;
+    let initial_cap = meta.num_rows().min(4096) as usize;
     let mut column_values: Vec<Vec<Value>> = scalar_leaves
         .iter()
         .map(|_| Vec::with_capacity(initial_cap))
         .collect();
+    let leaf_indices: Vec<usize> = scalar_leaves.iter().map(|l| l.leaf_index()).collect();
 
-    let path_refs: Vec<Vec<&str>> = scalar_leaves
-        .iter()
-        .map(|leaf| leaf.path.iter().map(String::as_str).collect())
-        .collect();
-    let path_slices: Vec<&[&str]> = path_refs.iter().map(Vec::as_slice).collect();
-
-    for rg_idx in 0..meta.row_groups.len() {
-        let proj = file.project_row_group(rg_idx, &path_slices)?;
+    for rg_idx in 0..file.num_row_groups() {
+        let mut decoded_rg = file
+            .plan(rg_idx, &leaf_indices)?
+            .admit(&Unbounded)?
+            .decode_file_bytes(&bytes, &DecodeOptions::default())?;
         for (col_idx, leaf) in scalar_leaves.iter().enumerate() {
-            let pcol = proj.column(path_slices[col_idx]).ok_or_else(|| {
+            let decoded = decoded_rg.take(leaf.leaf_index()).ok_or_else(|| {
                 format!(
-                    "missing projected column '{}' in row group {rg_idx}",
-                    leaf.path.join(".")
+                    "missing decoded column '{}' in row group {rg_idx}",
+                    leaf.path().join(".")
                 )
             })?;
-            let range = pcol.range();
-            let decoded = pcol.decode(&bytes[range.start as usize..range.end as usize])?;
             let out = &mut column_values[col_idx];
-            let max_def = leaf.max_def_level;
-            let unsigned_i64 = is_unsigned_int(leaf.logical_type.as_ref(), 64);
-            let unsigned_i32 = is_unsigned_int(leaf.logical_type.as_ref(), 32);
-            let as_utf8 = is_string_logical(leaf.logical_type.as_ref());
+            let unsigned_i64 = is_unsigned_int(leaf.logical_type().as_ref(), 64);
+            let unsigned_i32 = is_unsigned_int(leaf.logical_type().as_ref(), 32);
+            let as_utf8 = is_string_logical(leaf.logical_type().as_ref());
 
+            let max_def = decoded.levels().max_def_level();
+            let present: Vec<bool> = match decoded.levels().def_levels() {
+                Some(def) => def.iter().map(|&d| d == max_def).collect(),
+                None => vec![true; decoded.num_slots()],
+            };
             let mut val_idx = 0usize;
-            for &def in &decoded.def_levels {
-                if def < max_def {
+            for is_present in present {
+                if !is_present {
                     out.push(Value::Null);
                     continue;
                 }
-                let val = match &decoded.values {
+                let val = match decoded.values() {
                     TypedValues::Boolean(vs) => json!(vs[val_idx]),
                     TypedValues::Int32(vs) => {
                         if unsigned_i32 {
@@ -152,6 +152,7 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
                             json!({ "__bytes_hex__": hex_encode(&vs[val_idx]) })
                         }
                     }
+                    other => return Err(format!("unsupported value type {other:?}").into()),
                 };
                 val_idx += 1;
                 out.push(val);
@@ -162,26 +163,26 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
     let mut cols_json = Vec::with_capacity(scalar_leaves.len());
     for (leaf, values) in scalar_leaves.iter().zip(column_values) {
         let mut obj = Map::new();
-        obj.insert("name".into(), Value::String(leaf.path.join(".")));
-        obj.insert("path".into(), json!(leaf.path));
+        obj.insert("name".into(), Value::String(leaf.path().join(".")));
+        obj.insert("path".into(), json!(leaf.path()));
         obj.insert(
             "physical_type".into(),
-            Value::String(physical_type_label(leaf.physical_type).to_string()),
+            Value::String(physical_type_label(leaf.physical_type()).to_string()),
         );
         obj.insert(
             "logical_type".into(),
-            logical_type_label(leaf.logical_type.as_ref()),
+            logical_type_label(leaf.logical_type().as_ref()),
         );
-        obj.insert("max_def_level".into(), json!(leaf.max_def_level));
-        obj.insert("max_rep_level".into(), json!(leaf.max_rep_level));
+        obj.insert("max_def_level".into(), json!(leaf.max_def_level()));
+        obj.insert("max_rep_level".into(), json!(leaf.max_rep_level()));
         obj.insert("values".into(), Value::Array(values));
         cols_json.push(Value::Object(obj));
     }
 
     Ok(json!({
         "path": path,
-        "num_rows": meta.num_rows,
-        "num_row_groups": meta.row_groups.len(),
+        "num_rows": meta.num_rows(),
+        "num_row_groups": file.num_row_groups(),
         "columns": cols_json,
         "skipped_columns": skipped_columns,
     }))

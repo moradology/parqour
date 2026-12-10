@@ -1,13 +1,12 @@
-//! Pure-Rust, zero-Arrow, `#![forbid(unsafe_code)]` Apache Parquet & GeoParquet v1.1 writer.
+//! Pure-Rust, zero-Arrow Apache Parquet & GeoParquet v1.1 writer.
 //!
 //! Emits spec-compliant Parquet files (`PAR1` magic, `DataPage` v1 with `PLAIN` values and
-//! `RLE` definition levels, Snappy / Zstd / Uncompressed compression, v2 `min_value`/`max_value`
-//! statistics with `ColumnOrder::TypeDefinedOrder`, nested `bbox` struct, and GeoParquet v1.1
-//! `"geo"` JSON metadata) using `mini-parquet`'s existing [`CompactWriter`].
+//! `RLE` definition levels, any enabled compression codec, v2 `min_value`/`max_value`
+//! statistics with `ColumnOrder::TypeDefinedOrder`, nested `bbox` structs, and GeoParquet v1.1
+//! `"geo"` JSON metadata).
 
 use std::collections::BTreeMap;
-
-use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 
 use crate::ParquetError;
 use crate::compact::{CompactType, CompactWriter};
@@ -16,65 +15,119 @@ use crate::metadata::{
 };
 
 /// Options controlling Parquet file generation.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
-pub struct ParquetWriterOptions {
-    /// Page compression codec (defaults to [`CompressionCodec::Snappy`]).
-    ///
-    /// Codecs that require the optional `brotli` feature return
-    /// [`ParquetError::Unsupported`] when those features are not enabled.
+pub struct WriterOptions {
+    /// Page compression codec (defaults to [`CompressionCodec::Snappy`]). A codec whose Cargo
+    /// feature is disabled fails with [`crate::Unsupported::FeatureDisabled`]. `Zstd` always
+    /// uses the pure-Rust encoder's fastest level.
     pub compression: CompressionCodec,
-    /// Zstandard compression level used when `compression == CompressionCodec::Zstd`.
-    pub zstd_level: i32,
     /// Maximum rows per row group (defaults to 65 536).
-    pub row_group_size: usize,
+    pub row_group_size: NonZeroUsize,
     /// Extra footer key-value metadata entries.
     pub key_value_metadata: BTreeMap<String, String>,
 }
 
-impl Default for ParquetWriterOptions {
+impl Default for WriterOptions {
     fn default() -> Self {
         Self {
             compression: CompressionCodec::Snappy,
-            zstd_level: 3,
-            row_group_size: 65_536,
+            row_group_size: NonZeroUsize::new(65_536).unwrap_or(NonZeroUsize::MIN),
             key_value_metadata: BTreeMap::new(),
         }
     }
 }
 
-/// Typed column payload for [`write_parquet`].
-#[derive(Debug, Clone)]
-pub enum WriteColumnData {
-    /// `BOOLEAN` values.
-    Bool(Vec<Option<bool>>),
-    /// `INT32` values.
-    Int32(Vec<Option<i32>>),
-    /// `INT64` values.
-    Int64(Vec<Option<i64>>),
-    /// `FLOAT` values.
-    Float32(Vec<Option<f32>>),
-    /// `DOUBLE` values.
-    Float64(Vec<Option<f64>>),
-    /// `BYTE_ARRAY` values annotated as UTF-8 strings.
-    Utf8(Vec<Option<String>>),
-    /// Raw `BYTE_ARRAY` values (e.g. WKB geometries).
-    Binary(Vec<Option<Vec<u8>>>),
-    /// GeoParquet v1.1 nested `bbox` struct (`xmin`, `ymin`, `xmax`, `ymax` as `REQUIRED DOUBLE`).
-    BboxStruct(Vec<[f64; 4]>),
+impl WriterOptions {
+    /// Set [`Self::compression`].
+    pub fn with_compression(mut self, codec: CompressionCodec) -> Self {
+        self.compression = codec;
+        self
+    }
+
+    /// Set [`Self::row_group_size`].
+    pub fn with_row_group_size(mut self, rows: NonZeroUsize) -> Self {
+        self.row_group_size = rows;
+        self
+    }
+
+    /// Add one footer key-value metadata entry.
+    pub fn with_key_value(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.key_value_metadata.insert(key.into(), value.into());
+        self
+    }
 }
 
-impl WriteColumnData {
+/// Column values, either `REQUIRED` (no nulls possible) or `OPTIONAL` (nullable).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Values<T> {
+    /// Emitted as a `REQUIRED` column.
+    Required(Vec<T>),
+    /// Emitted as an `OPTIONAL` column; `None` is a null.
+    Optional(Vec<Option<T>>),
+}
+
+impl<T> Values<T> {
+    /// Number of rows.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Required(v) => v.len(),
+            Self::Optional(v) => v.len(),
+        }
+    }
+
+    /// Whether there are no rows.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn is_optional(&self) -> bool {
+        matches!(self, Self::Optional(_))
+    }
+
+    fn view(&self, rows: std::ops::Range<usize>) -> Vec<Option<&T>> {
+        match self {
+            Self::Required(v) => v[rows].iter().map(Some).collect(),
+            Self::Optional(v) => v[rows].iter().map(Option::as_ref).collect(),
+        }
+    }
+}
+
+/// Typed column payload for [`write_parquet`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnData {
+    /// `BOOLEAN` values.
+    Bool(Values<bool>),
+    /// `INT32` values.
+    Int32(Values<i32>),
+    /// `INT64` values.
+    Int64(Values<i64>),
+    /// `FLOAT` values.
+    Float(Values<f32>),
+    /// `DOUBLE` values.
+    Double(Values<f64>),
+    /// `BYTE_ARRAY` values annotated as UTF-8 strings.
+    Utf8(Values<String>),
+    /// Raw `BYTE_ARRAY` values (e.g. WKB geometries).
+    Binary(Values<Vec<u8>>),
+    /// GeoParquet v1.1 nested `bbox` struct: a `REQUIRED` group of four `REQUIRED DOUBLE`
+    /// leaves `xmin`, `ymin`, `xmax`, `ymax`.
+    Bbox(Vec<[f64; 4]>),
+}
+
+impl ColumnData {
     /// Number of rows in this column.
     pub fn len(&self) -> usize {
         match self {
             Self::Bool(v) => v.len(),
             Self::Int32(v) => v.len(),
             Self::Int64(v) => v.len(),
-            Self::Float32(v) => v.len(),
-            Self::Float64(v) => v.len(),
+            Self::Float(v) => v.len(),
+            Self::Double(v) => v.len(),
             Self::Utf8(v) => v.len(),
             Self::Binary(v) => v.len(),
-            Self::BboxStruct(v) => v.len(),
+            Self::Bbox(v) => v.len(),
         }
     }
 
@@ -82,58 +135,71 @@ impl WriteColumnData {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    fn is_optional(&self) -> bool {
+        match self {
+            Self::Bool(v) => v.is_optional(),
+            Self::Int32(v) => v.is_optional(),
+            Self::Int64(v) => v.is_optional(),
+            Self::Float(v) => v.is_optional(),
+            Self::Double(v) => v.is_optional(),
+            Self::Utf8(v) => v.is_optional(),
+            Self::Binary(v) => v.is_optional(),
+            Self::Bbox(_) => false,
+        }
+    }
 }
 
-/// Named column passed to [`write_parquet`].
-#[derive(Debug, Clone)]
-pub struct WriteColumn {
+/// A named top-level column passed to [`write_parquet`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Column {
+    name: String,
+    data: ColumnData,
+}
+
+impl Column {
+    /// A column named `name`. Its repetition follows the [`Values`] variant.
+    pub fn new(name: impl Into<String>, data: ColumnData) -> Self {
+        Self {
+            name: name.into(),
+            data,
+        }
+    }
+
     /// Top-level column name.
-    pub name: String,
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// Column values.
-    pub data: WriteColumnData,
-    /// When `false`, the column is emitted as `REQUIRED` (fails if any element is `None`).
-    /// Ignored for `BboxStruct`, which is always emitted as a `REQUIRED` struct of 4 `REQUIRED` doubles.
-    pub nullable: bool,
-}
-
-impl WriteColumn {
-    /// Create a `REQUIRED` (non-nullable) column.
-    pub fn required(name: impl Into<String>, data: WriteColumnData) -> Self {
-        Self {
-            name: name.into(),
-            data,
-            nullable: false,
-        }
-    }
-
-    /// Create an `OPTIONAL` (nullable) column.
-    pub fn optional(name: impl Into<String>, data: WriteColumnData) -> Self {
-        Self {
-            name: name.into(),
-            data,
-            nullable: true,
-        }
+    pub fn data(&self) -> &ColumnData {
+        &self.data
     }
 }
 
-/// GeoParquet v1.1 `"geo"` metadata specification attached to `key_value_metadata["geo"]`.
+/// GeoParquet v1.1 `"geo"` metadata attached to the footer `key_value_metadata["geo"]`.
+#[cfg(feature = "geoparquet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
 #[derive(Debug, Clone)]
 pub struct GeoParquetV11Spec {
     /// Name of the primary geometry column (default `"geometry"`).
     pub primary_column: String,
     /// Geometry types written to `geometry_types` (default `["Polygon"]`).
     pub geometry_types: Vec<String>,
-    /// Overall `[xmin, ymin, xmax, ymax]` bounds in CRS84/WGS84 (or `crs` if specified).
+    /// Overall `[xmin, ymin, xmax, ymax]` bounds, in the column's CRS.
     pub bbox: Option<[f64; 4]>,
     /// Name of the nested `bbox` struct column (default `"bbox"`), if present.
     pub bbox_column: Option<String>,
-    /// GeoParquet 1.1 `crs` value:
-    /// - `None`: omit `"crs"` (default `OGC:CRS84` / WGS84 lon/lat)
-    /// - `Some(Value::Null)`: write explicit `"crs": null` (unknown CRS)
-    /// - `Some(Value::Object(_))` / `Some(Value::String(_))`: declared PROJJSON or CRS identifier
-    pub crs: Option<Value>,
+    /// CRS: [`GeoCrsState::DefaultCrs84`] omits `"crs"`, [`GeoCrsState::Unknown`] writes
+    /// `"crs": null`, and [`GeoCrsState::Declared`] writes the declaration.
+    ///
+    /// [`GeoCrsState::DefaultCrs84`]: crate::geoparquet::GeoCrsState::DefaultCrs84
+    /// [`GeoCrsState::Unknown`]: crate::geoparquet::GeoCrsState::Unknown
+    /// [`GeoCrsState::Declared`]: crate::geoparquet::GeoCrsState::Declared
+    pub crs: crate::geoparquet::GeoCrsState,
 }
 
+#[cfg(feature = "geoparquet")]
 impl Default for GeoParquetV11Spec {
     fn default() -> Self {
         Self {
@@ -141,30 +207,32 @@ impl Default for GeoParquetV11Spec {
             geometry_types: vec!["Polygon".to_string()],
             bbox: None,
             bbox_column: Some("bbox".to_string()),
-            crs: None,
+            crs: crate::geoparquet::GeoCrsState::DefaultCrs84,
         }
     }
 }
 
+#[cfg(feature = "geoparquet")]
 impl GeoParquetV11Spec {
     /// Serialize the GeoParquet v1.1 `"geo"` metadata JSON string.
     pub fn to_json_string(&self) -> String {
+        use crate::geoparquet::GeoCrsState;
+        use serde_json::{Value, json};
+
         let mut col = serde_json::Map::new();
         col.insert("encoding".to_string(), Value::String("WKB".to_string()));
-        col.insert(
-            "geometry_types".to_string(),
-            Value::Array(
-                self.geometry_types
-                    .iter()
-                    .map(|s| Value::String(s.clone()))
-                    .collect(),
-            ),
-        );
+        col.insert("geometry_types".to_string(), json!(self.geometry_types));
         if let Some(bb) = self.bbox {
-            col.insert("bbox".to_string(), json!([bb[0], bb[1], bb[2], bb[3]]));
+            col.insert("bbox".to_string(), json!(bb));
         }
-        if let Some(ref crs) = self.crs {
-            col.insert("crs".to_string(), crs.clone());
+        match &self.crs {
+            GeoCrsState::DefaultCrs84 => {}
+            GeoCrsState::Unknown => {
+                col.insert("crs".to_string(), Value::Null);
+            }
+            GeoCrsState::Declared(crs) => {
+                col.insert("crs".to_string(), crs.raw().clone());
+            }
         }
         if let Some(ref bbox_col) = self.bbox_column {
             col.insert(
@@ -181,12 +249,12 @@ impl GeoParquetV11Spec {
         }
         let mut cols = serde_json::Map::new();
         cols.insert(self.primary_column.clone(), Value::Object(col));
-        let root = json!({
+        json!({
             "version": "1.1.0",
             "primary_column": self.primary_column,
             "columns": Value::Object(cols),
-        });
-        root.to_string()
+        })
+        .to_string()
     }
 }
 
@@ -194,16 +262,18 @@ pub use crate::wkb::{
     encode_wkb_bbox_polygon, encode_wkb_multipolygon, encode_wkb_point, encode_wkb_polygon,
 };
 
-/// Convenience helper: write a GeoParquet v1.1 file with `"geo"` metadata automatically populated.
+/// Write a GeoParquet v1.1 file with `"geo"` metadata populated from `geo`.
+#[cfg(feature = "geoparquet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
 pub fn write_geoparquet(
-    columns: &[WriteColumn],
+    columns: &[Column],
     geo: &GeoParquetV11Spec,
-    mut options: ParquetWriterOptions,
+    options: WriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    options
-        .key_value_metadata
-        .insert("geo".to_string(), geo.to_json_string());
-    write_parquet(columns, &options)
+    write_parquet(
+        columns,
+        &options.with_key_value("geo", geo.to_json_string()),
+    )
 }
 
 struct LeafSpec {
@@ -231,19 +301,18 @@ struct WrittenRowGroup {
 }
 
 /// Write a spec-compliant Apache Parquet file into memory.
-pub fn write_parquet(
-    columns: &[WriteColumn],
-    options: &ParquetWriterOptions,
-) -> Result<Vec<u8>, ParquetError> {
-    if columns.is_empty() {
-        return Err(ParquetError::Format(
+///
+/// Fails with [`ParquetError::InvalidInput`] for zero columns or columns of unequal length.
+pub fn write_parquet(columns: &[Column], options: &WriterOptions) -> Result<Vec<u8>, ParquetError> {
+    let Some(first) = columns.first() else {
+        return Err(ParquetError::invalid(
             "cannot write Parquet file with zero columns".into(),
         ));
-    }
-    let num_rows = columns[0].data.len();
+    };
+    let num_rows = first.data.len();
     for col in columns.iter().skip(1) {
         if col.data.len() != num_rows {
-            return Err(ParquetError::Format(format!(
+            return Err(ParquetError::invalid(format!(
                 "column {:?} length {} != expected {num_rows}",
                 col.name,
                 col.data.len()
@@ -254,7 +323,7 @@ pub fn write_parquet(
     // Flatten logical columns into Parquet leaf descriptors.
     let mut leaves: Vec<LeafSpec> = Vec::new();
     for col in columns {
-        if matches!(&col.data, WriteColumnData::BboxStruct(_)) {
+        if matches!(&col.data, ColumnData::Bbox(_)) {
             for field in ["xmin", "ymin", "xmax", "ymax"] {
                 leaves.push(LeafSpec {
                     path: vec![col.name.clone(), field.to_string()],
@@ -266,21 +335,26 @@ pub fn write_parquet(
             }
         } else {
             let (physical_type, logical_type, converted_type) = match &col.data {
-                WriteColumnData::Bool(_) => (PhysicalType::Boolean, None, None),
-                WriteColumnData::Int32(_) => (PhysicalType::Int32, None, None),
-                WriteColumnData::Int64(_) => (PhysicalType::Int64, None, None),
-                WriteColumnData::Float32(_) => (PhysicalType::Float, None, None),
-                WriteColumnData::Float64(_) => (PhysicalType::Double, None, None),
-                WriteColumnData::Utf8(_) => {
+                ColumnData::Bool(_) => (PhysicalType::Boolean, None, None),
+                ColumnData::Int32(_) => (PhysicalType::Int32, None, None),
+                ColumnData::Int64(_) => (PhysicalType::Int64, None, None),
+                ColumnData::Float(_) => (PhysicalType::Float, None, None),
+                ColumnData::Double(_) => (PhysicalType::Double, None, None),
+                ColumnData::Utf8(_) => {
                     (PhysicalType::ByteArray, Some(LogicalType::String), Some(0))
                 }
-                WriteColumnData::Binary(_) => (PhysicalType::ByteArray, None, None),
-                WriteColumnData::BboxStruct(_) => unreachable!(),
+                ColumnData::Binary(_) | ColumnData::Bbox(_) => {
+                    (PhysicalType::ByteArray, None, None)
+                }
             };
             leaves.push(LeafSpec {
                 path: vec![col.name.clone()],
                 physical_type,
-                repetition: rep_of(col.nullable),
+                repetition: if col.data.is_optional() {
+                    Repetition::Optional
+                } else {
+                    Repetition::Required
+                },
                 logical_type,
                 converted_type,
             });
@@ -288,7 +362,7 @@ pub fn write_parquet(
     }
 
     let mut file = Vec::from(*PARQUET_MAGIC);
-    let rg_size = options.row_group_size.max(1);
+    let rg_size = options.row_group_size.get();
     let mut row_groups = Vec::new();
 
     if num_rows > 0 {
@@ -302,26 +376,26 @@ pub fn write_parquet(
 
             for col in columns {
                 match &col.data {
-                    WriteColumnData::BboxStruct(boxes) => {
+                    ColumnData::Bbox(boxes) => {
                         for comp in 0..4 {
-                            let slice: Vec<Option<f64>> =
-                                boxes[start..end].iter().map(|b| Some(b[comp])).collect();
-                            let chunk =
-                                write_f64_chunk(&mut file, leaf_idx, &slice, false, options)?;
+                            let slice: Vec<f64> =
+                                boxes[start..end].iter().map(|b| b[comp]).collect();
+                            let view: Vec<Option<&f64>> = slice.iter().map(Some).collect();
+                            let mut sink = ChunkSink {
+                                file: &mut file,
+                                leaf: leaf_idx,
+                                nullable: false,
+                                options,
+                            };
+                            let chunk = write_float_chunk(&mut sink, &view)?;
                             rg_uncomp_bytes += chunk.total_uncompressed_size;
                             chunks.push(chunk);
                             leaf_idx += 1;
                         }
                     }
                     other => {
-                        let chunk = write_scalar_chunk(
-                            &mut file,
-                            leaf_idx,
-                            other,
-                            start..end,
-                            col.nullable,
-                            options,
-                        )?;
+                        let chunk =
+                            write_scalar_chunk(&mut file, leaf_idx, other, start..end, options)?;
                         rg_uncomp_bytes += chunk.total_uncompressed_size;
                         chunks.push(chunk);
                         leaf_idx += 1;
@@ -345,38 +419,10 @@ pub fn write_parquet(
     Ok(file)
 }
 
-#[inline]
-fn rep_of(nullable: bool) -> Repetition {
-    if nullable {
-        Repetition::Optional
-    } else {
-        Repetition::Required
-    }
-}
-
-/// Compress a raw Parquet page payload with `codec`.
-///
-/// Returns [`ParquetError::Unsupported`] if the requested codec is not available in this build.
-pub fn compress_page(
-    raw: &[u8],
-    codec: CompressionCodec,
-    zstd_level: i32,
-) -> Result<Vec<u8>, ParquetError> {
-    match codec {
-        CompressionCodec::Uncompressed => Ok(raw.to_vec()),
-        CompressionCodec::Snappy => snap::raw::Encoder::new()
-            .compress_vec(raw)
-            .map_err(|e| ParquetError::Codec(format!("snappy compress error: {e}"))),
-        CompressionCodec::Gzip => crate::codec::gzip_compress(raw),
-        CompressionCodec::Zstd => crate::codec::zstd_compress(raw, zstd_level),
-        CompressionCodec::Brotli => crate::codec::brotli_compress(raw),
-    }
-}
-
-/// Encode a Parquet `DataPage` v1 header + compressed payload from already-compressed bytes.
+/// Encode a Parquet `DataPage` v1 header + already-compressed payload.
 ///
 /// Returns `(page_bytes, uncompressed_payload_len, total_page_len)`.
-pub fn wrap_data_page_v1(
+pub(crate) fn wrap_data_page_v1(
     uncompressed_len: usize,
     compressed_payload: &[u8],
     num_values: usize,
@@ -400,24 +446,6 @@ pub fn wrap_data_page_v1(
     out.extend_from_slice(compressed_payload);
     let total_len = out.len();
     (out, uncompressed_len, total_len)
-}
-
-/// Compress `raw_values` with `codec` and wrap into a Parquet `DataPage` v1.
-///
-/// Returns `(page_bytes, uncompressed_payload_len, total_page_len)`.
-pub fn encode_data_page_v1(
-    raw_values: &[u8],
-    num_values: usize,
-    encoding: Encoding,
-    codec: CompressionCodec,
-) -> Result<(Vec<u8>, usize, usize), ParquetError> {
-    let comp = compress_page(raw_values, codec, 3)?;
-    Ok(wrap_data_page_v1(
-        raw_values.len(),
-        &comp,
-        num_values,
-        encoding,
-    ))
 }
 
 /// Write RLE/bit-packed hybrid definition levels (`bit_width = 1`) prefixed by `u32_le` byte length.
@@ -480,12 +508,12 @@ fn emit_data_page(
     leaf: usize,
     num_values: usize,
     raw_page: &[u8],
-    options: &ParquetWriterOptions,
+    options: &WriterOptions,
     stats: PageStats,
 ) -> Result<WrittenChunk, ParquetError> {
     let data_page_offset = file.len() as i64;
     let codec = options.compression;
-    let comp = compress_page(raw_page, codec, options.zstd_level)?;
+    let comp = crate::codec::compress(raw_page, codec)?;
     let (page, _, total_comp) =
         wrap_data_page_v1(raw_page.len(), &comp, num_values, Encoding::Plain);
     let hdr_len = total_comp - comp.len();
@@ -502,29 +530,24 @@ fn emit_data_page(
     })
 }
 
-fn encode_nullable_def_levels<T>(values: &[Option<T>], nullable: bool, raw: &mut Vec<u8>) {
+fn encode_nullable_def_levels<T>(values: &[Option<&T>], nullable: bool, raw: &mut Vec<u8>) {
     if nullable {
         let present: Vec<bool> = values.iter().map(Option::is_some).collect();
         encode_def_levels_bitwidth1(&present, raw);
     }
 }
 
-fn required_null_err(type_name: &str) -> ParquetError {
-    ParquetError::Format(format!("null value in REQUIRED {type_name} column"))
-}
-
 struct ChunkSink<'a> {
     file: &'a mut Vec<u8>,
     leaf: usize,
     nullable: bool,
-    options: &'a ParquetWriterOptions,
+    options: &'a WriterOptions,
 }
 
 impl ChunkSink<'_> {
     fn write_values<'a, T, B: Copy, S>(
         &mut self,
-        values: &'a [Option<T>],
-        type_name: &str,
+        values: &[Option<&'a T>],
         mut state: S,
         mut on_value: impl FnMut(&'a T, &mut S, &mut Vec<u8>, &mut PageBounds<B>),
         finish: impl FnOnce(S, &mut Vec<u8>) -> Option<i64>,
@@ -537,12 +560,7 @@ impl ChunkSink<'_> {
         for opt in values {
             match opt {
                 Some(v) => on_value(v, &mut state, &mut raw, &mut bounds),
-                None => {
-                    if !self.nullable {
-                        return Err(required_null_err(type_name));
-                    }
-                    null_count += 1;
-                }
+                None => null_count += 1,
             }
         }
         let nan_count = finish(state, &mut raw);
@@ -562,7 +580,6 @@ impl ChunkSink<'_> {
 }
 
 trait FloatChunk: Copy {
-    const TYPE_NAME: &'static str;
     fn push_le(self, out: &mut Vec<u8>);
     fn to_le_vec(self) -> Vec<u8>;
     fn is_finite(self) -> bool;
@@ -572,7 +589,6 @@ trait FloatChunk: Copy {
 }
 
 impl FloatChunk for f32 {
-    const TYPE_NAME: &'static str = "f32";
     fn push_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
     }
@@ -594,7 +610,6 @@ impl FloatChunk for f32 {
 }
 
 impl FloatChunk for f64 {
-    const TYPE_NAME: &'static str = "f64";
     fn push_le(self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.to_le_bytes());
     }
@@ -617,13 +632,11 @@ impl FloatChunk for f64 {
 
 fn write_int_chunk<T: Copy + Ord, const N: usize>(
     sink: &mut ChunkSink<'_>,
-    values: &[Option<T>],
-    type_name: &str,
+    values: &[Option<&T>],
     to_le: fn(T) -> [u8; N],
 ) -> Result<WrittenChunk, ParquetError> {
     sink.write_values(
         values,
-        type_name,
         (),
         |&v, (), raw, bounds| {
             raw.extend_from_slice(&to_le(v));
@@ -636,11 +649,10 @@ fn write_int_chunk<T: Copy + Ord, const N: usize>(
 
 fn write_float_chunk<T: FloatChunk>(
     sink: &mut ChunkSink<'_>,
-    values: &[Option<T>],
+    values: &[Option<&T>],
 ) -> Result<WrittenChunk, ParquetError> {
     sink.write_values(
         values,
-        T::TYPE_NAME,
         0i64,
         |&v, nan_count, raw, bounds| {
             v.push_le(raw);
@@ -660,12 +672,10 @@ fn write_float_chunk<T: FloatChunk>(
 
 fn write_bytes_chunk<T: AsRef<[u8]>>(
     sink: &mut ChunkSink<'_>,
-    values: &[Option<T>],
-    type_name: &str,
+    values: &[Option<&T>],
 ) -> Result<WrittenChunk, ParquetError> {
     sink.write_values(
         values,
-        type_name,
         (),
         |v, (), raw, bounds| {
             let b = v.as_ref();
@@ -678,42 +688,22 @@ fn write_bytes_chunk<T: AsRef<[u8]>>(
     )
 }
 
-fn write_f64_chunk(
-    file: &mut Vec<u8>,
-    leaf: usize,
-    values: &[Option<f64>],
-    nullable: bool,
-    options: &ParquetWriterOptions,
-) -> Result<WrittenChunk, ParquetError> {
-    write_float_chunk(
-        &mut ChunkSink {
-            file,
-            leaf,
-            nullable,
-            options,
-        },
-        values,
-    )
-}
-
 fn write_scalar_chunk(
     file: &mut Vec<u8>,
     leaf: usize,
-    data: &WriteColumnData,
+    data: &ColumnData,
     range: std::ops::Range<usize>,
-    nullable: bool,
-    options: &ParquetWriterOptions,
+    options: &WriterOptions,
 ) -> Result<WrittenChunk, ParquetError> {
     let mut sink = ChunkSink {
         file,
         leaf,
-        nullable,
+        nullable: data.is_optional(),
         options,
     };
     match data {
-        WriteColumnData::Bool(vals) => sink.write_values(
-            &vals[range],
-            "bool",
+        ColumnData::Bool(vals) => sink.write_values(
+            &vals.view(range),
             (0usize, 0u8),
             |&b, (bit_idx, cur_byte), raw, bounds| {
                 if b {
@@ -734,26 +724,24 @@ fn write_scalar_chunk(
             },
             |b| vec![u8::from(b)],
         ),
-        WriteColumnData::Int32(vals) => {
-            write_int_chunk(&mut sink, &vals[range], "i32", i32::to_le_bytes)
-        }
-        WriteColumnData::Int64(vals) => {
-            write_int_chunk(&mut sink, &vals[range], "i64", i64::to_le_bytes)
-        }
-        WriteColumnData::Float32(vals) => write_float_chunk(&mut sink, &vals[range]),
-        WriteColumnData::Float64(vals) => write_float_chunk(&mut sink, &vals[range]),
-        WriteColumnData::Utf8(vals) => write_bytes_chunk(&mut sink, &vals[range], "utf8"),
-        WriteColumnData::Binary(vals) => write_bytes_chunk(&mut sink, &vals[range], "binary"),
-        WriteColumnData::BboxStruct(_) => unreachable!("handled by caller"),
+        ColumnData::Int32(vals) => write_int_chunk(&mut sink, &vals.view(range), i32::to_le_bytes),
+        ColumnData::Int64(vals) => write_int_chunk(&mut sink, &vals.view(range), i64::to_le_bytes),
+        ColumnData::Float(vals) => write_float_chunk(&mut sink, &vals.view(range)),
+        ColumnData::Double(vals) => write_float_chunk(&mut sink, &vals.view(range)),
+        ColumnData::Utf8(vals) => write_bytes_chunk(&mut sink, &vals.view(range)),
+        ColumnData::Binary(vals) => write_bytes_chunk(&mut sink, &vals.view(range)),
+        ColumnData::Bbox(_) => Err(ParquetError::invalid(
+            "bbox struct columns are written leaf by leaf".into(),
+        )),
     }
 }
 
 fn encode_file_metadata(
-    columns: &[WriteColumn],
+    columns: &[Column],
     leaves: &[LeafSpec],
     row_groups: &[WrittenRowGroup],
     num_rows: i64,
-    options: &ParquetWriterOptions,
+    options: &WriterOptions,
 ) -> Vec<u8> {
     let mut fmd = CompactWriter::new();
     let mut fl = 0i16;
@@ -763,7 +751,7 @@ fn encode_file_metadata(
     let schema_count = 1 + columns
         .iter()
         .map(|c| match c.data {
-            WriteColumnData::BboxStruct(_) => 5,
+            ColumnData::Bbox(_) => 5,
             _ => 1,
         })
         .sum::<usize>();
@@ -781,7 +769,7 @@ fn encode_file_metadata(
     let mut leaf_cursor = 0usize;
     for col in columns {
         match &col.data {
-            WriteColumnData::BboxStruct(_) => {
+            ColumnData::Bbox(_) => {
                 // Group element
                 let mut sl = 0i16;
                 fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);

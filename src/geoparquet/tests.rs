@@ -1,6 +1,9 @@
 use super::*;
-use crate::fixture::{FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder};
-use crate::metadata::{LogicalType, Repetition, parse_file_metadata};
+use crate::metadata::{
+    ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, LeafColumn,
+    LogicalType, Repetition, StoredBounds, parse_file_metadata,
+};
+use crate::test_common::fixture::{FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder};
 
 #[test]
 fn parses_geoparquet_meta_crs_and_3d_bbox() {
@@ -40,18 +43,19 @@ fn parses_geoparquet_meta_crs_and_3d_bbox() {
         column_orders: vec![],
     };
     let parsed = parse_geo_metadata(&fmd).unwrap().unwrap();
-    assert_eq!(parsed.primary_column, "geom");
+    assert_eq!(parsed.primary_column(), "geom");
     let col = parsed.primary().unwrap();
-    assert_eq!(col.encoding, "WKB");
-    assert_eq!(col.bbox, Some([500000.0, 4190000.0, 505000.0, 4200000.0]));
-    let crs = col.crs.as_ref().unwrap();
+    assert_eq!(col.encoding(), "WKB");
+    assert_eq!(col.edges(), Edges::Planar);
+    assert_eq!(col.bbox(), Some([500000.0, 4190000.0, 505000.0, 4200000.0]));
+    let crs = col.crs_state().declared().unwrap();
     assert!(
         !crs.is_wgs84(),
         "Projected UTM WGS 84 must not match geographic WGS84"
     );
-    assert_eq!(crs.authority.as_deref(), Some("EPSG"));
-    assert_eq!(crs.code, Some(32610));
-    assert!(col.covering_bbox.is_some());
+    assert_eq!(crs.authority(), Some("EPSG"));
+    assert_eq!(crs.code(), Some(32610));
+    assert!(col.covering_bbox().is_some());
 }
 
 #[test]
@@ -149,9 +153,7 @@ fn crs_is_wgs84_rejects_utm_without_epsg_id_and_accepts_4326_and_crs84() {
 }
 
 #[test]
-fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
-    use crate::metadata::{ColumnChunkMetaData, ColumnMetaData, ColumnStats, CompressionCodec};
-
+fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
     let make_leaf = |idx: usize, name: &str| LeafColumn {
         leaf_index: idx,
         path: vec!["bbox".to_string(), name.to_string()],
@@ -176,9 +178,8 @@ fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
     });
 
     let make_col =
-        |lo: f64, hi: f64, null_count: Option<i64>, is_legacy: bool| ColumnChunkMetaData {
+        |lo: f64, hi: f64, null_count: Option<u64>, is_legacy: bool| ColumnChunkMetaData {
             file_path: None,
-            file_offset: 0,
             meta_data: Some(ColumnMetaData {
                 physical_type: PhysicalType::Double,
                 encodings: vec![],
@@ -188,19 +189,20 @@ fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
                 total_uncompressed_size: 16,
                 total_compressed_size: 16,
                 data_page_offset: 0,
-                index_page_offset: None,
                 dictionary_page_offset: None,
                 statistics: Some(ColumnStats {
-                    min_value: Some(lo.to_le_bytes().to_vec()),
-                    max_value: Some(hi.to_le_bytes().to_vec()),
+                    bounds: if is_legacy {
+                        StoredBounds::Legacy(lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())
+                    } else {
+                        StoredBounds::Exact(lo.to_le_bytes().to_vec(), hi.to_le_bytes().to_vec())
+                    },
                     null_count,
                     nan_count: Some(0),
-                    is_legacy_min_max: is_legacy,
                 }),
             }),
         };
 
-    let make_rg = |num_rows: i64, null_count: Option<i64>, is_legacy: bool| RowGroupMetaData {
+    let make_rg = |num_rows: u64, null_count: Option<u64>, is_legacy: bool| RowGroupMetaData {
         columns: vec![
             make_col(-10.0, -5.0, null_count, is_legacy),
             make_col(20.0, 25.0, null_count, is_legacy),
@@ -211,16 +213,25 @@ fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
         num_rows,
     };
 
+    let meta_ok = FileMetaData {
+        version: 2,
+        schema: vec![],
+        leaves: leaves.clone(),
+        num_rows: 2,
+        row_groups: vec![],
+        key_value_metadata: HashMap::new(),
+        column_orders: vec![ColumnOrder::TypeDefinedOrder; 4],
+    };
+    let meta_undef = FileMetaData {
+        column_orders: vec![ColumnOrder::Undefined; 4],
+        ..meta_ok.clone()
+    };
+
     // Valid modern stats succeed
     let valid_rg = make_rg(2, Some(0), false);
     assert_eq!(
-        extract_rg_bbox_stat(&valid_rg, bbox_cols, &leaves),
-        Some(RowGroupBboxStat {
-            xmin: -10.0,
-            ymin: 20.0,
-            xmax: 10.0,
-            ymax: 35.0,
-        })
+        extract_rg_bbox_evidence(&valid_rg, bbox_cols, &meta_ok),
+        SpatialBoundEvidence::KnownOuterBound([-10.0, 20.0, 10.0, 35.0])
     );
 
     let mut wrapped = make_rg(2, Some(0), false);
@@ -231,53 +242,37 @@ fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
         make_col(0., 0., Some(0), false),
     ];
     assert_eq!(
-        extract_rg_bbox_evidence(&wrapped, bbox_cols, &leaves),
+        extract_rg_bbox_evidence(&wrapped, bbox_cols, &meta_ok),
         SpatialBoundEvidence::Unknown
     );
 
-    // Legacy min/max stats are rejected
-    let legacy_rg = make_rg(2, Some(0), true);
-    assert_eq!(extract_rg_bbox_stat(&legacy_rg, bbox_cols, &leaves), None);
-
-    // All-null row group is rejected
-    let all_null_rg = make_rg(2, Some(2), false);
-    assert_eq!(extract_rg_bbox_stat(&all_null_rg, bbox_cols, &leaves), None);
-
-    // Empty row group is rejected
-    let empty_rg = make_rg(0, Some(0), false);
-    assert_eq!(extract_rg_bbox_stat(&empty_rg, bbox_cols, &leaves), None);
-
-    // Explicit ColumnOrder::Undefined is rejected by extract_rg_bbox_stat_with_meta
-    let meta_undef = FileMetaData {
-        version: 2,
-        schema: vec![],
-        leaves: leaves.clone(),
-        num_rows: 2,
-        row_groups: vec![valid_rg.clone()],
-        key_value_metadata: HashMap::new(),
-        column_orders: vec![ColumnOrder::Undefined; 4],
-    };
+    // Legacy min/max stats, all-null row groups and undefined orders are Unknown
+    for (rg, meta) in [
+        (make_rg(2, Some(0), true), &meta_ok),
+        (make_rg(2, Some(2), false), &meta_ok),
+        (valid_rg.clone(), &meta_undef),
+    ] {
+        assert_eq!(
+            extract_rg_bbox_evidence(&rg, bbox_cols, meta),
+            SpatialBoundEvidence::Unknown
+        );
+    }
+    // Missing bbox columns are Unknown
     assert_eq!(
-        extract_rg_bbox_stat_with_meta(&valid_rg, bbox_cols, &meta_undef),
-        None
+        extract_rg_bbox_evidence(&valid_rg, None, &meta_ok),
+        SpatialBoundEvidence::Unknown
     );
-
-    // Explicit ColumnOrder::TypeDefinedOrder is accepted
-    let meta_ok = FileMetaData {
-        column_orders: vec![ColumnOrder::TypeDefinedOrder; 4],
-        ..meta_undef.clone()
-    };
-    assert!(extract_rg_bbox_stat_with_meta(&valid_rg, bbox_cols, &meta_ok).is_some());
+    let empty_rg = make_rg(0, Some(0), false);
 
     // Partial null_count > 0 or unknown null_count on optional bbox columns must yield Unknown
     let partial_null_rg = make_rg(2, Some(1), false);
     assert_eq!(
-        extract_rg_bbox_evidence_with_meta(&partial_null_rg, bbox_cols, &meta_ok),
+        extract_rg_bbox_evidence(&partial_null_rg, bbox_cols, &meta_ok),
         SpatialBoundEvidence::Unknown
     );
     let unknown_null_rg = make_rg(2, None, false);
     assert_eq!(
-        extract_rg_bbox_evidence_with_meta(&unknown_null_rg, bbox_cols, &meta_ok),
+        extract_rg_bbox_evidence(&unknown_null_rg, bbox_cols, &meta_ok),
         SpatialBoundEvidence::Unknown
     );
 
@@ -292,7 +287,7 @@ fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
         .unwrap()
         .nan_count = Some(1);
     assert_eq!(
-        extract_rg_bbox_evidence_with_meta(&nonzero_nan_rg, bbox_cols, &meta_ok),
+        extract_rg_bbox_evidence(&nonzero_nan_rg, bbox_cols, &meta_ok),
         SpatialBoundEvidence::Unknown
     );
     let mut missing_nan_rg = valid_rg.clone();
@@ -305,7 +300,7 @@ fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
         .unwrap()
         .nan_count = None;
     assert_eq!(
-        extract_rg_bbox_evidence_with_meta(&missing_nan_rg, bbox_cols, &meta_ok),
+        extract_rg_bbox_evidence(&missing_nan_rg, bbox_cols, &meta_ok),
         SpatialBoundEvidence::Unknown
     );
 
@@ -323,19 +318,19 @@ fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
         ..meta_ok.clone()
     };
     assert_eq!(
-        extract_rg_bbox_evidence_with_meta(&unknown_null_rg, bbox_cols, &meta_req),
+        extract_rg_bbox_evidence(&unknown_null_rg, bbox_cols, &meta_req),
         SpatialBoundEvidence::KnownOuterBound([-10.0, 20.0, 10.0, 35.0])
     );
 
     // Empty row group yields SpatialBoundEvidence::Empty
     assert_eq!(
-        extract_rg_bbox_evidence_with_meta(&empty_rg, bbox_cols, &meta_ok),
+        extract_rg_bbox_evidence(&empty_rg, bbox_cols, &meta_ok),
         SpatialBoundEvidence::Empty
     );
 
     // ColumnOrder::Undefined yields SpatialBoundEvidence::Unknown
     assert_eq!(
-        extract_rg_bbox_evidence_with_meta(&valid_rg, bbox_cols, &meta_undef),
+        extract_rg_bbox_evidence(&valid_rg, bbox_cols, &meta_undef),
         SpatialBoundEvidence::Unknown
     );
 
@@ -355,17 +350,4 @@ fn extract_rg_bbox_stat_rejects_legacy_all_null_empty_and_undefined_order() {
     assert!(SpatialBoundEvidence::Empty.can_prune_for_query([0.0, 0.0, 1.0, 1.0]));
     assert!(known_a.can_prune_for_query([10.0, 10.0, 11.0, 11.0]));
     assert!(!known_a.can_prune_for_query([5.0, 5.0, 6.0, 6.0]));
-
-    // Legacy aggregate_rg_bounds returns None when any entry is None
-    let st_a = RowGroupBboxStat {
-        xmin: 0.0,
-        ymin: 0.0,
-        xmax: 5.0,
-        ymax: 5.0,
-    };
-    assert_eq!(aggregate_rg_bounds(&[Some(st_a), None]), None);
-    assert_eq!(
-        aggregate_rg_bounds(&[Some(st_a)]),
-        Some([0.0, 0.0, 5.0, 5.0])
-    );
 }

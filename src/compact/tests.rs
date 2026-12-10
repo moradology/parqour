@@ -25,18 +25,27 @@ fn wrap_parquet_footer(meta_bytes: &[u8]) -> Vec<u8> {
 fn rejects_list_and_set_with_stop_or_invalid_elem_type() {
     // Empty list with Stop element type (0x00)
     let mut r = CompactReader::new(&[0x00]);
-    assert!(matches!(r.read_list_header(), Err(ParquetError::Thrift(_))));
+    assert!(matches!(
+        r.read_list_header(),
+        Err(ParquetError::Corrupt { .. })
+    ));
 
     // 4_294_967_295-element list with Stop element type
     let huge_stop_list = [0xf0, 0xff, 0xff, 0xff, 0xff, 0x0f];
     let mut r = CompactReader::new(&huge_stop_list);
-    assert!(matches!(r.read_list_header(), Err(ParquetError::Thrift(_))));
+    assert!(matches!(
+        r.read_list_header(),
+        Err(ParquetError::Corrupt { .. })
+    ));
 
     // Invalid element wire types 13, 14, 15
     for nibble in 13u8..=15 {
         let buf = [nibble];
         let mut r = CompactReader::new(&buf);
-        assert!(matches!(r.read_list_header(), Err(ParquetError::Thrift(_))));
+        assert!(matches!(
+            r.read_list_header(),
+            Err(ParquetError::Corrupt { .. })
+        ));
     }
 
     // Skipping LIST and SET with Stop element type and u32::MAX count fails immediately
@@ -44,7 +53,7 @@ fn rejects_list_and_set_with_stop_or_invalid_elem_type() {
         let start = Instant::now();
         let mut r = CompactReader::new(&huge_stop_list);
         let res = r.skip_value(container);
-        assert!(matches!(res, Err(ParquetError::Thrift(_))));
+        assert!(matches!(res, Err(ParquetError::Corrupt { .. })));
         assert!(start.elapsed() < Duration::from_millis(50));
     }
 }
@@ -60,20 +69,26 @@ fn rejects_list_and_set_count_exceeding_remaining() {
     ] {
         let buf = [0xf0 | (elem as u8), 0xff, 0xff, 0xff, 0xff, 0x0f];
         let mut r = CompactReader::new(&buf);
-        assert!(matches!(r.read_list_header(), Err(ParquetError::Thrift(_))));
+        assert!(matches!(
+            r.read_list_header(),
+            Err(ParquetError::Corrupt { .. })
+        ));
 
         for container in [CompactType::List, CompactType::Set] {
             let start = Instant::now();
             let mut r = CompactReader::new(&buf);
             let res = r.skip_value(container);
-            assert!(matches!(res, Err(ParquetError::Thrift(_))));
+            assert!(matches!(res, Err(ParquetError::Corrupt { .. })));
             assert!(start.elapsed() < Duration::from_millis(50));
         }
     }
 
     // Inline count 3 with only 2 remaining bytes fails
     let mut r = CompactReader::new(&[0x33, 0x01, 0x02]);
-    assert!(matches!(r.read_list_header(), Err(ParquetError::Thrift(_))));
+    assert!(matches!(
+        r.read_list_header(),
+        Err(ParquetError::Corrupt { .. })
+    ));
 
     // Inline count 3 with 3 remaining bytes succeeds
     let mut r = CompactReader::new(&[0x33, 0x01, 0x02, 0x03]);
@@ -96,7 +111,10 @@ fn empty_map_succeeds_and_invalid_or_oversized_maps_fail() {
     for kv_byte in [0x00u8, 0x03, 0x30] {
         let buf = [0x01, kv_byte, 0x00, 0x00];
         let mut r = CompactReader::new(&buf);
-        assert!(matches!(r.read_map_header(), Err(ParquetError::Thrift(_))));
+        assert!(matches!(
+            r.read_map_header(),
+            Err(ParquetError::Corrupt { .. })
+        ));
     }
 
     // u32::MAX map with Stop key/val types fails immediately
@@ -105,7 +123,7 @@ fn empty_map_succeeds_and_invalid_or_oversized_maps_fail() {
     let mut r = CompactReader::new(&huge_stop_map);
     assert!(matches!(
         r.skip_value(CompactType::Map),
-        Err(ParquetError::Thrift(_))
+        Err(ParquetError::Corrupt { .. })
     ));
     assert!(start.elapsed() < Duration::from_millis(50));
 
@@ -113,10 +131,16 @@ fn empty_map_succeeds_and_invalid_or_oversized_maps_fail() {
     for nibble in 13u8..=15 {
         let bad_key = [0x01, (nibble << 4) | 3, 0x00, 0x00];
         let mut r = CompactReader::new(&bad_key);
-        assert!(matches!(r.read_map_header(), Err(ParquetError::Thrift(_))));
+        assert!(matches!(
+            r.read_map_header(),
+            Err(ParquetError::Corrupt { .. })
+        ));
         let bad_val = [0x01, (3 << 4) | nibble, 0x00, 0x00];
         let mut r = CompactReader::new(&bad_val);
-        assert!(matches!(r.read_map_header(), Err(ParquetError::Thrift(_))));
+        assert!(matches!(
+            r.read_map_header(),
+            Err(ParquetError::Corrupt { .. })
+        ));
     }
 
     // Valid key/val types with u32::MAX count fails immediately
@@ -130,14 +154,17 @@ fn empty_map_succeeds_and_invalid_or_oversized_maps_fail() {
         let mut r = CompactReader::new(&buf);
         assert!(matches!(
             r.skip_value(CompactType::Map),
-            Err(ParquetError::Thrift(_))
+            Err(ParquetError::Corrupt { .. })
         ));
         assert!(start.elapsed() < Duration::from_millis(50));
     }
 
     // 1-entry map requires at least 2 remaining bytes (1 key + 1 value)
     let mut r = CompactReader::new(&[0x01, 0x33, 0xaa]);
-    assert!(matches!(r.read_map_header(), Err(ParquetError::Thrift(_))));
+    assert!(matches!(
+        r.read_map_header(),
+        Err(ParquetError::Corrupt { .. })
+    ));
 
     // Valid 1-entry map with Bool key and Byte value skips cleanly and consumes both bytes
     let mut r = CompactReader::new(&[0x01, 0x23, 0x01, 0x42]);
@@ -151,7 +178,7 @@ fn rejects_field_header_with_stop_wire_type() {
     let mut last = 0i16;
     assert!(matches!(
         r.read_field_header(&mut last),
-        Err(ParquetError::Thrift(_))
+        Err(ParquetError::Corrupt { .. })
     ));
 }
 
@@ -166,7 +193,7 @@ fn end_to_end_20_byte_parquet_footer_dos_fails_immediately() {
 
     let start = Instant::now();
     let err = parse_footer_from_tail(&file, file.len() as u64).unwrap_err();
-    assert!(matches!(err, ParquetError::Thrift(_)));
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
     assert!(start.elapsed() < Duration::from_millis(50));
 
     // Same for unknown SET field (wire type 10 = 0x0a) and valid elem type (Byte = 3)
@@ -181,7 +208,7 @@ fn end_to_end_20_byte_parquet_footer_dos_fails_immediately() {
         let file = wrap_parquet_footer(&meta);
         let start = Instant::now();
         let err = parse_footer_from_tail(&file, file.len() as u64).unwrap_err();
-        assert!(matches!(err, ParquetError::Thrift(_)));
+        assert!(matches!(err, ParquetError::Corrupt { .. }));
         assert!(start.elapsed() < Duration::from_millis(50));
     }
 }

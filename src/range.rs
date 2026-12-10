@@ -3,14 +3,14 @@ use std::ops::Range;
 
 /// Checked half-open byte range `[start, end)` within a file.
 ///
-/// Unlike [`std::ops::Range`], this type is `Copy` and offers helpers for slicing and for
-/// converting to/from `(offset, len)` pairs. It converts losslessly to `Range<u64>`.
+/// The fields are private so `start <= end` always holds. Unlike [`std::ops::Range`], this
+/// type is `Copy`, and it converts losslessly to `Range<u64>`.
 ///
 /// ```
 /// use mini_parquet::ByteRange;
 ///
 /// let range = ByteRange::from_offset_len(16, 32).unwrap();
-/// assert_eq!(range.end, 48);
+/// assert_eq!((range.start(), range.end(), range.len()), (16, 48, 32));
 /// assert_eq!(range.to_offset_len(), (16, 32));
 /// assert_eq!(std::ops::Range::from(range), 16..48);
 /// assert_eq!(ByteRange::from_start_end(48, 16), None);
@@ -18,10 +18,8 @@ use std::ops::Range;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ByteRange {
-    /// Inclusive start byte offset.
-    pub start: u64,
-    /// Exclusive end byte offset.
-    pub end: u64,
+    start: u64,
+    end: u64,
 }
 
 impl ByteRange {
@@ -44,16 +42,36 @@ impl ByteRange {
         }
     }
 
+    /// The last `len` bytes of a `file_len`-byte file. Requires `len <= file_len`.
+    pub(crate) const fn suffix(file_len: u64, len: u64) -> Self {
+        Self {
+            start: file_len - len,
+            end: file_len,
+        }
+    }
+
+    /// Inclusive start byte offset.
+    #[inline]
+    pub const fn start(self) -> u64 {
+        self.start
+    }
+
+    /// Exclusive end byte offset.
+    #[inline]
+    pub const fn end(self) -> u64 {
+        self.end
+    }
+
     /// Number of bytes covered.
     #[inline]
     pub const fn len(self) -> u64 {
-        self.end.saturating_sub(self.start)
+        self.end - self.start
     }
 
     /// Whether the range covers zero bytes.
     #[inline]
     pub const fn is_empty(self) -> bool {
-        self.len() == 0
+        self.start == self.end
     }
 
     /// Convert to an `(offset, len)` pair.
@@ -65,9 +83,6 @@ impl ByteRange {
     /// Borrow `bytes[start..end]`, or `None` if out of bounds.
     #[inline]
     pub fn slice(self, bytes: &[u8]) -> Option<&[u8]> {
-        if self.end < self.start {
-            return None;
-        }
         let start = usize::try_from(self.start).ok()?;
         let end = usize::try_from(self.end).ok()?;
         bytes.get(start..end)
@@ -77,6 +92,15 @@ impl ByteRange {
 impl From<ByteRange> for Range<u64> {
     fn from(r: ByteRange) -> Self {
         r.start..r.end
+    }
+}
+
+impl TryFrom<Range<u64>> for ByteRange {
+    type Error = std::ops::Range<u64>;
+
+    /// Fails (returning the input) when `end < start`.
+    fn try_from(r: Range<u64>) -> Result<Self, Self::Error> {
+        Self::from_start_end(r.start, r.end).ok_or(r)
     }
 }
 

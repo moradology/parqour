@@ -1,206 +1,219 @@
 use super::*;
-use crate::{
-    ColumnOrder, FooterParse, decode_column_chunk, extract_rg_bbox_stat, find_bbox_cols,
-    parse_footer_from_tail, parse_geo_metadata,
-};
+use crate::ParquetFile;
+use crate::test_common::{decode_leaves, decode_path};
 
+fn opts(codec: CompressionCodec) -> WriterOptions {
+    WriterOptions::default().with_compression(codec)
+}
+
+#[cfg(all(feature = "geoparquet", feature = "snappy"))]
 #[test]
 fn geoparquet_v11_roundtrip_with_stats_and_wkb() {
+    use crate::geoparquet::{
+        GeoCrsState, SpatialBoundEvidence, extract_rg_bbox_evidence, find_bbox_cols,
+        parse_geo_metadata,
+    };
+
     let bboxes = vec![[-122.5, 37.7, -122.4, 37.8], [-122.4, 37.7, -122.3, 37.8]];
-    let wkbs: Vec<Option<Vec<u8>>> = bboxes
+    let wkbs: Vec<Vec<u8>> = bboxes
         .iter()
-        .map(|&bb| Some(encode_wkb_bbox_polygon(bb)))
+        .map(|&bb| encode_wkb_bbox_polygon(bb))
         .collect();
 
     let cols = vec![
-        WriteColumn::required(
+        Column::new(
             "patch_id",
-            WriteColumnData::Utf8(vec![Some("p0001".into()), Some("p0002".into())]),
+            ColumnData::Utf8(Values::Required(vec!["p0001".into(), "p0002".into()])),
         ),
-        WriteColumn::required(
+        Column::new(
             "epsg",
-            WriteColumnData::Int32(vec![Some(32610), Some(32610)]),
+            ColumnData::Int32(Values::Required(vec![32610, 32610])),
         ),
-        WriteColumn::optional("score", WriteColumnData::Float64(vec![Some(0.95), None])),
-        WriteColumn::optional(
+        Column::new(
+            "score",
+            ColumnData::Double(Values::Optional(vec![Some(0.95), None])),
+        ),
+        Column::new(
             "valid",
-            WriteColumnData::Bool(vec![Some(true), Some(false)]),
+            ColumnData::Bool(Values::Optional(vec![Some(true), Some(false)])),
         ),
-        WriteColumn::required("bbox", WriteColumnData::BboxStruct(bboxes.clone())),
-        WriteColumn::required("geometry", WriteColumnData::Binary(wkbs.clone())),
+        Column::new("bbox", ColumnData::Bbox(bboxes.clone())),
+        Column::new(
+            "geometry",
+            ColumnData::Binary(Values::Required(wkbs.clone())),
+        ),
     ];
     let geo = GeoParquetV11Spec {
         primary_column: "geometry".into(),
         geometry_types: vec!["Polygon".into()],
         bbox: Some([-122.5, 37.7, -122.3, 37.8]),
         bbox_column: Some("bbox".into()),
-        crs: None,
+        crs: GeoCrsState::DefaultCrs84,
     };
 
-    let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
-    let fsize = bytes.len() as u64;
-    let FooterParse::Complete(meta) = parse_footer_from_tail(&bytes, fsize).unwrap() else {
-        panic!("expected complete Parquet footer");
-    };
-    assert_eq!(meta.num_rows, 2);
-    assert_eq!(meta.row_groups.len(), 1);
-    assert_eq!(meta.column_order(0), ColumnOrder::TypeDefinedOrder);
+    let bytes = write_geoparquet(&cols, &geo, WriterOptions::default()).unwrap();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let meta = file.metadata();
+    assert_eq!(meta.num_rows(), 2);
+    assert_eq!(meta.row_groups().len(), 1);
+    assert_eq!(meta.column_order(0), crate::ColumnOrder::TypeDefinedOrder);
 
-    let geo_meta = parse_geo_metadata(&meta).unwrap().expect("geo metadata");
-    assert_eq!(geo_meta.version.as_deref(), Some("1.1.0"));
-    assert_eq!(geo_meta.primary_column, "geometry");
+    let geo_meta = parse_geo_metadata(meta).unwrap().expect("geo metadata");
+    assert_eq!(geo_meta.version(), Some("1.1.0"));
+    assert_eq!(geo_meta.primary_column(), "geometry");
     let primary = geo_meta.primary().unwrap();
-    assert_eq!(primary.encoding, "WKB");
-    assert!(primary.covering_bbox.is_some());
+    assert_eq!(primary.encoding(), "WKB");
+    assert!(primary.crs_state().is_default_crs84());
+    assert!(primary.covering_bbox().is_some());
 
-    let bbox_cols = find_bbox_cols(&meta, primary.covering_bbox.as_ref()).unwrap();
-    let rg_stat = extract_rg_bbox_stat(&meta.row_groups[0], Some(bbox_cols), &meta.leaves).unwrap();
-    assert!((rg_stat.xmin - (-122.5)).abs() < 1e-12);
-    assert!((rg_stat.xmax - (-122.3)).abs() < 1e-12);
+    let bbox_cols = find_bbox_cols(meta, primary.covering_bbox()).unwrap();
+    let SpatialBoundEvidence::KnownOuterBound(bounds) =
+        extract_rg_bbox_evidence(&meta.row_groups()[0], Some(bbox_cols), meta)
+    else {
+        panic!("written bbox statistics are exact");
+    };
+    assert!((bounds[0] - (-122.5)).abs() < 1e-12);
+    assert!((bounds[2] - (-122.3)).abs() < 1e-12);
 
-    // Decode patch_id
-    let leaf_pid = meta.leaf_by_path(&["patch_id"]).unwrap();
-    let cm_pid = meta.row_groups[0].columns[leaf_pid.leaf_index]
-        .meta_data
-        .as_ref()
-        .unwrap();
-    let (s, e) = cm_pid.byte_range(fsize).unwrap();
-    let dc_pid = decode_column_chunk(leaf_pid, cm_pid, &bytes[s as usize..e as usize]).unwrap();
     assert_eq!(
-        dc_pid.into_flat_strings().unwrap(),
+        decode_path(&bytes, 0, &["patch_id"])
+            .unwrap()
+            .into_flat_strings()
+            .unwrap(),
         vec![Some("p0001".to_string()), Some("p0002".to_string())]
     );
-
-    // Decode nullable score
-    let leaf_sc = meta.leaf_by_path(&["score"]).unwrap();
-    let cm_sc = meta.row_groups[0].columns[leaf_sc.leaf_index]
-        .meta_data
-        .as_ref()
-        .unwrap();
-    let (s, e) = cm_sc.byte_range(fsize).unwrap();
-    let dc_sc = decode_column_chunk(leaf_sc, cm_sc, &bytes[s as usize..e as usize]).unwrap();
-    assert_eq!(dc_sc.into_flat_f64().unwrap(), vec![Some(0.95), None]);
-
-    // Decode WKB geometry
-    let leaf_geom = meta.leaf_by_path(&["geometry"]).unwrap();
-    let cm_geom = meta.row_groups[0].columns[leaf_geom.leaf_index]
-        .meta_data
-        .as_ref()
-        .unwrap();
-    let (s, e) = cm_geom.byte_range(fsize).unwrap();
-    let dc_geom = decode_column_chunk(leaf_geom, cm_geom, &bytes[s as usize..e as usize]).unwrap();
-    assert_eq!(dc_geom.take_flat_bytes().unwrap(), wkbs);
+    assert_eq!(
+        decode_path(&bytes, 0, &["score"])
+            .unwrap()
+            .into_flat_f64()
+            .unwrap(),
+        vec![Some(0.95), None]
+    );
+    assert_eq!(
+        decode_path(&bytes, 0, &["geometry"])
+            .unwrap()
+            .into_flat_bytes()
+            .unwrap(),
+        wkbs.into_iter().map(Some).collect::<Vec<_>>()
+    );
 }
 
 #[test]
-fn zstd_and_uncompressed_and_multi_row_group_roundtrip() {
+fn every_codec_and_multi_row_group_roundtrip() {
     let cols = vec![
-        WriteColumn::required(
+        Column::new(
             "id",
-            WriteColumnData::Int64(vec![Some(10), Some(20), Some(30), Some(40), Some(50)]),
+            ColumnData::Int64(Values::Required(vec![10, 20, 30, 40, 50])),
         ),
-        WriteColumn::optional(
+        Column::new(
             "tag",
-            WriteColumnData::Utf8(vec![
+            ColumnData::Utf8(Values::Optional(vec![
                 Some("a".into()),
                 None,
                 Some("c".into()),
                 Some("d".into()),
                 None,
-            ]),
+            ])),
         ),
     ];
-    for comp in [
-        CompressionCodec::Uncompressed,
-        CompressionCodec::Snappy,
-        CompressionCodec::Zstd,
-    ] {
-        let opts = ParquetWriterOptions {
-            compression: comp,
-            row_group_size: 2,
-            ..Default::default()
-        };
+    #[allow(unused_mut)]
+    let mut codecs = vec![CompressionCodec::Uncompressed];
+    #[cfg(feature = "snappy")]
+    codecs.push(CompressionCodec::Snappy);
+    #[cfg(feature = "gzip")]
+    codecs.push(CompressionCodec::Gzip);
+    #[cfg(feature = "zstd")]
+    codecs.push(CompressionCodec::Zstd);
+    #[cfg(feature = "brotli")]
+    codecs.push(CompressionCodec::Brotli);
+    for codec in codecs {
+        let opts = opts(codec).with_row_group_size(NonZeroUsize::new(2).unwrap());
         let bytes = write_parquet(&cols, &opts).unwrap();
-        let fsize = bytes.len() as u64;
-        let FooterParse::Complete(meta) = parse_footer_from_tail(&bytes, fsize).unwrap() else {
-            panic!("expected complete footer");
-        };
-        assert_eq!(meta.num_rows, 5);
-        assert_eq!(meta.row_groups.len(), 3);
+        let file = ParquetFile::from_slice(&bytes).unwrap();
+        assert_eq!(file.num_rows(), 5);
+        assert_eq!(file.num_row_groups(), 3);
 
-        let mut decoded_ids = Vec::new();
-        let leaf_id = meta.leaf_by_path(&["id"]).unwrap();
-        for rg in &meta.row_groups {
-            let cm = rg.columns[leaf_id.leaf_index].meta_data.as_ref().unwrap();
-            let (s, e) = cm.byte_range(fsize).unwrap();
-            let dc = decode_column_chunk(leaf_id, cm, &bytes[s as usize..e as usize]).unwrap();
-            decoded_ids.extend(dc.into_flat_i64().unwrap());
+        let id = file.leaf_index(&["id"]).unwrap();
+        let tag = file.leaf_index(&["tag"]).unwrap();
+        let mut ids = Vec::new();
+        let mut tags = Vec::new();
+        for rg in 0..file.num_row_groups() {
+            assert_eq!(
+                file.metadata().row_groups()[rg].column(id).unwrap().codec(),
+                codec
+            );
+            let mut decoded = decode_leaves(&bytes, rg, &[id, tag]).unwrap();
+            ids.extend(decoded.take(id).unwrap().into_flat_i64().unwrap());
+            tags.extend(decoded.take(tag).unwrap().into_flat_strings().unwrap());
         }
-        assert_eq!(
-            decoded_ids,
-            vec![Some(10), Some(20), Some(30), Some(40), Some(50)]
-        );
+        assert_eq!(ids, vec![Some(10), Some(20), Some(30), Some(40), Some(50)]);
+        assert_eq!(tags[1], None);
+        assert_eq!(tags[3].as_deref(), Some("d"));
     }
 }
 
 #[test]
-fn write_parquet_rejects_zero_columns_mismatched_lengths_and_null_in_required() {
-    let opts = ParquetWriterOptions::default();
-
-    assert!(matches!(
-        write_parquet(&[], &opts),
-        Err(ParquetError::Format(_))
-    ));
-
-    let mismatched = [
-        WriteColumn::required("a", WriteColumnData::Int32(vec![Some(1), Some(2)])),
-        WriteColumn::required("b", WriteColumnData::Int32(vec![Some(1)])),
-    ];
-    assert!(matches!(
-        write_parquet(&mismatched, &opts),
-        Err(ParquetError::Format(_))
-    ));
-
-    let required_null_cases = [
-        WriteColumn::required("c", WriteColumnData::Bool(vec![None])),
-        WriteColumn::required("c", WriteColumnData::Int32(vec![None])),
-        WriteColumn::required("c", WriteColumnData::Int64(vec![None])),
-        WriteColumn::required("c", WriteColumnData::Float32(vec![None])),
-        WriteColumn::required("c", WriteColumnData::Float64(vec![None])),
-        WriteColumn::required("c", WriteColumnData::Utf8(vec![None])),
-        WriteColumn::required("c", WriteColumnData::Binary(vec![None])),
-    ];
-    for col in required_null_cases {
-        assert!(
-            matches!(write_parquet(&[col], &opts), Err(ParquetError::Format(_))),
-            "expected error for null in REQUIRED column"
-        );
+fn disabled_codecs_report_their_feature() {
+    let cols = [Column::new(
+        "x",
+        ColumnData::Int32(Values::Required(vec![1])),
+    )];
+    for (codec, enabled, feature) in [
+        (CompressionCodec::Snappy, cfg!(feature = "snappy"), "snappy"),
+        (CompressionCodec::Gzip, cfg!(feature = "gzip"), "gzip"),
+        (CompressionCodec::Zstd, cfg!(feature = "zstd"), "zstd"),
+        (CompressionCodec::Brotli, cfg!(feature = "brotli"), "brotli"),
+    ] {
+        let result = write_parquet(&cols, &opts(codec));
+        if enabled {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                ParquetError::Unsupported(crate::Unsupported::FeatureDisabled(feature))
+            );
+        }
     }
+}
+
+#[test]
+fn write_parquet_rejects_zero_columns_and_mismatched_lengths() {
+    let opts = WriterOptions::default();
+    assert_eq!(
+        write_parquet(&[], &opts).unwrap_err().kind(),
+        crate::ErrorKind::InvalidInput
+    );
+    let mismatched = [
+        Column::new("a", ColumnData::Int32(Values::Required(vec![1, 2]))),
+        Column::new("b", ColumnData::Int32(Values::Optional(vec![Some(1)]))),
+    ];
+    assert_eq!(
+        write_parquet(&mismatched, &opts).unwrap_err().kind(),
+        crate::ErrorKind::InvalidInput
+    );
 }
 
 #[test]
 fn zero_row_parquet_file_roundtrips_with_schema_and_kv_metadata() {
-    let empty_data = WriteColumnData::Int64(vec![]);
+    let empty_data = ColumnData::Int64(Values::Required(vec![]));
     assert!(empty_data.is_empty());
     assert_eq!(empty_data.len(), 0);
 
     let cols = [
-        WriteColumn::required("id", empty_data),
-        WriteColumn::optional("name", WriteColumnData::Utf8(vec![])),
-        WriteColumn::required("bbox", WriteColumnData::BboxStruct(vec![])),
+        Column::new("id", empty_data),
+        Column::new("name", ColumnData::Utf8(Values::Optional(vec![]))),
+        Column::new("bbox", ColumnData::Bbox(vec![])),
     ];
-    let mut opts = ParquetWriterOptions::default();
-    opts.key_value_metadata
-        .insert("source".into(), "unit-test".into());
+    let opts = WriterOptions::default().with_key_value("source", "unit-test");
 
     let bytes = write_parquet(&cols, &opts).unwrap();
-    let file = crate::ParquetFile::from_slice(&bytes).unwrap();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
     assert_eq!(file.num_rows(), 0);
     assert_eq!(file.num_row_groups(), 0);
-    assert_eq!(file.metadata().leaves.len(), 6);
+    assert_eq!(file.metadata().leaves().len(), 6);
     assert_eq!(
         file.metadata()
-            .key_value_metadata
+            .key_value_metadata()
             .get("source")
             .map(String::as_str),
         Some("unit-test")
@@ -220,116 +233,57 @@ fn bool_bitpacking_float32_and_nonfinite_stats_omission() {
     f64_inf[7] = Some(f64::INFINITY);
 
     let cols = [
-        WriteColumn::optional("flags", WriteColumnData::Bool(bools.clone())),
-        WriteColumn::optional("f32_ok", WriteColumnData::Float32(f32_finite)),
-        WriteColumn::optional("f32_nan", WriteColumnData::Float32(f32_nan)),
-        WriteColumn::optional("f64_inf", WriteColumnData::Float64(f64_inf)),
+        Column::new("flags", ColumnData::Bool(Values::Optional(bools.clone()))),
+        Column::new("f32_ok", ColumnData::Float(Values::Optional(f32_finite))),
+        Column::new("f32_nan", ColumnData::Float(Values::Optional(f32_nan))),
+        Column::new("f64_inf", ColumnData::Double(Values::Optional(f64_inf))),
     ];
-    let bytes = write_parquet(&cols, &ParquetWriterOptions::default()).unwrap();
-    let file = crate::ParquetFile::from_slice(&bytes).unwrap();
-    let proj = file
-        .project_row_group(0, &[&["flags"], &["f32_ok"], &["f32_nan"], &["f64_inf"]])
-        .unwrap();
-
-    let flags_col = proj.column(&["flags"]).unwrap();
-    let r = flags_col.range();
-    let dec_flags = flags_col
-        .decode(&bytes[r.start as usize..r.end as usize])
-        .unwrap();
-    assert_eq!(dec_flags.into_flat_bool().unwrap(), bools);
-    assert_eq!(
-        flags_col
-            .column_meta()
-            .statistics
-            .as_ref()
+    let bytes = write_parquet(&cols, &opts(CompressionCodec::Uncompressed)).unwrap();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let stats = |name: &str| {
+        let leaf = file.leaf_index(&[name]).unwrap();
+        file.metadata().row_groups()[0]
+            .column(leaf)
             .unwrap()
-            .null_count,
-        Some(3)
-    );
+            .statistics()
+            .unwrap()
+            .clone()
+    };
 
-    let f32_ok_stats = proj
-        .column(&["f32_ok"])
-        .unwrap()
-        .column_meta()
-        .statistics
-        .as_ref()
-        .unwrap();
-    assert!(f32_ok_stats.min_value.is_some());
-    assert!(f32_ok_stats.max_value.is_some());
+    assert_eq!(
+        decode_path(&bytes, 0, &["flags"])
+            .unwrap()
+            .into_flat_bool()
+            .unwrap(),
+        bools
+    );
+    assert_eq!(stats("flags").null_count(), Some(3));
+    assert!(matches!(
+        stats("f32_ok").bounds(),
+        crate::Bounds::Exact { .. }
+    ));
+    assert_eq!(stats("f32_ok").nan_count(), Some(0));
 
     // Non-finite float/double columns must omit min/max statistics.
     for name in ["f32_nan", "f64_inf"] {
-        let stats = proj
-            .column(&[name])
-            .unwrap()
-            .column_meta()
-            .statistics
-            .as_ref()
-            .unwrap();
-        assert!(stats.min_value.is_none(), "{name} should omit min_value");
-        assert!(stats.max_value.is_none(), "{name} should omit max_value");
+        assert_eq!(stats(name).bounds(), crate::Bounds::Missing, "{name}");
     }
+    assert_eq!(stats("f32_nan").nan_count(), Some(1));
 }
 
-#[test]
-fn gzip_and_brotli_compression_codecs_roundtrip() {
-    let cols = [
-        WriteColumn::required(
-            "k",
-            WriteColumnData::Int32(vec![Some(-7), Some(0), Some(42)]),
-        ),
-        WriteColumn::optional(
-            "payload",
-            WriteColumnData::Binary(vec![Some(b"abc".to_vec()), None, Some(b"xyz".to_vec())]),
-        ),
-    ];
-    #[cfg_attr(not(feature = "brotli"), allow(unused_mut))]
-    let mut codecs = vec![CompressionCodec::Gzip];
-    #[cfg(feature = "brotli")]
-    codecs.push(CompressionCodec::Brotli);
-    for codec in codecs {
-        let opts = ParquetWriterOptions {
-            compression: codec,
-            ..Default::default()
-        };
-        let bytes = write_parquet(&cols, &opts).unwrap();
-        let file = crate::ParquetFile::from_slice(&bytes).unwrap();
-        let proj = file.project_row_group(0, &[&["k"], &["payload"]]).unwrap();
-
-        let k_col = proj.column(&["k"]).unwrap();
-        assert_eq!(k_col.column_meta().codec, codec);
-        let r = k_col.range();
-        assert_eq!(
-            k_col
-                .decode(&bytes[r.start as usize..r.end as usize])
-                .unwrap()
-                .into_flat_i64()
-                .unwrap(),
-            vec![Some(-7), Some(0), Some(42)]
-        );
-
-        let p_col = proj.column(&["payload"]).unwrap();
-        let r = p_col.range();
-        assert_eq!(
-            p_col
-                .decode(&bytes[r.start as usize..r.end as usize])
-                .unwrap()
-                .take_flat_bytes()
-                .unwrap(),
-            vec![Some(b"abc".to_vec()), None, Some(b"xyz".to_vec())]
-        );
-    }
-}
-
+#[cfg(feature = "geoparquet")]
 #[test]
 fn geoparquet_spec_json_variants_and_wkb_encoders() {
+    use crate::geoparquet::{GeoCrs, GeoCrsState};
+    use serde_json::Value;
+
     // Explicit crs: null, no bbox, no covering
     let spec_null_crs = GeoParquetV11Spec {
         primary_column: "geom".into(),
         geometry_types: vec!["Point".into()],
         bbox: None,
         bbox_column: None,
-        crs: Some(Value::Null),
+        crs: GeoCrsState::Unknown,
     };
     let parsed: Value = serde_json::from_str(&spec_null_crs.to_json_string()).unwrap();
     assert_eq!(parsed["version"], "1.1.0");
@@ -338,6 +292,17 @@ fn geoparquet_spec_json_variants_and_wkb_encoders() {
     assert!(geom_obj.get("crs").is_some_and(Value::is_null));
     assert!(geom_obj.get("bbox").is_none());
     assert!(geom_obj.get("covering").is_none());
+
+    // Omitted (default CRS84) and declared CRSs
+    let parsed: Value =
+        serde_json::from_str(&GeoParquetV11Spec::default().to_json_string()).unwrap();
+    assert!(parsed["columns"]["geometry"].get("crs").is_none());
+    let declared = GeoParquetV11Spec {
+        crs: GeoCrsState::Declared(GeoCrs::from_json(&Value::from("EPSG:32610")).unwrap()),
+        ..GeoParquetV11Spec::default()
+    };
+    let parsed: Value = serde_json::from_str(&declared.to_json_string()).unwrap();
+    assert_eq!(parsed["columns"]["geometry"]["crs"], "EPSG:32610");
 
     // WKB Point: 1 byte order (1) + 4 byte type (1) + 2 * 8 byte f64 = 21 bytes
     let pt = encode_wkb_point(12.5, -34.25);

@@ -1,25 +1,30 @@
 //! Independent Parquet wide-integer, nullability, encoding, compression, and
 //! schema/validity parity tests (`Part of #1021`).
 //!
-//! Exercises [`ParquetFile::from_slice`] and [`ParquetFile::project_row_group`] across:
+//! Exercises [`ParquetFile::from_slice`], [`ParquetFile::plan`] and row-group decoding across:
 //! - Native `INT64` and `UINT64` wide integers above `2^53` (`9_007_199_254_740_993`,
 //!   `i64::MAX`, `i64::MIN`, `u64::MAX`) without float64 precision loss
 //! - Nullable columns with interleaved nulls, all-null pages, and non-null pages across
 //!   multiple row groups and across multi-page column chunks
 //! - Supported encodings (`PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_BINARY_PACKED`,
 //!   `DataPageV2`) and compression codecs (`UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI`)
-//! - Exact schema metadata, definition/repetition levels, and `into_flat_*` / `take_flat_bytes`
+//! - Exact schema metadata, definition/repetition levels, and `into_flat_*` / `into_flat_bytes`
 //!   validity and type-checking semantics.
 
-use mini_parquet::compact::{CompactType, CompactWriter};
-use mini_parquet::writer::{
-    ParquetWriterOptions, WriteColumn, WriteColumnData, compress_page, wrap_data_page_v1,
-    write_parquet,
-};
-use mini_parquet::{
-    ColumnOrder, CompressionCodec, Encoding, LogicalType, ParquetError, ParquetFile, PhysicalType,
-    Repetition, TypedValues,
-};
+mod common;
+
+use common::decode_path;
+use common::pages::{encode_uleb128, encode_v1_def_levels, encode_zigzag_i64, wrap_data_page_v1};
+use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+
+#[cfg(feature = "writer")]
+use common::decode_leaves;
+#[cfg(feature = "writer")]
+use mini_parquet::ParquetFile;
+#[cfg(feature = "writer")]
+use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+#[cfg(feature = "writer")]
+use std::num::NonZeroUsize;
 
 // ---------------------------------------------------------------------------
 // Low-level Parquet spec helpers for encodings/logical types not emitted by
@@ -27,117 +32,11 @@ use mini_parquet::{
 // DELTA_BINARY_PACKED, multi-page chunks, DataPageV2).
 // ---------------------------------------------------------------------------
 
-fn encode_uleb128(mut v: u32, out: &mut Vec<u8>) {
-    loop {
-        let mut byte = (v & 0x7f) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if v == 0 {
-            break;
-        }
-    }
-}
-
-fn encode_zigzag_i64(v: i64, out: &mut Vec<u8>) {
-    let mut zz = ((v << 1) ^ (v >> 63)) as u64;
-    loop {
-        let mut byte = (zz & 0x7f) as u8;
-        zz >>= 7;
-        if zz != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if zz == 0 {
-            break;
-        }
-    }
-}
-
-/// Encode 1-bit definition levels (0 = null, 1 = present) in Parquet RLE/bit-packed hybrid
-/// format (without the 4-byte length prefix).
-fn encode_rle_def_levels_1bit(present: &[bool]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < present.len() {
-        let val = present[i];
-        let mut run = 1usize;
-        while i + run < present.len() && present[i + run] == val {
-            run += 1;
-        }
-        encode_uleb128((run as u32) << 1, &mut out);
-        out.push(u8::from(val));
-        i += run;
-    }
-    out
-}
-
-/// Wrap a DictionaryPage (`page_type = 2`) with Thrift `PageHeader`.
-fn wrap_dict_page(
-    uncompressed_len: usize,
-    compressed_payload: &[u8],
-    num_values: usize,
-    encoding: Encoding,
-) -> Vec<u8> {
-    let mut hdr = CompactWriter::new();
-    let mut last = 0i16;
-    hdr.write_i32_field(&mut last, 1, 2); // PageType::DICTIONARY_PAGE
-    hdr.write_i32_field(&mut last, 2, uncompressed_len as i32);
-    hdr.write_i32_field(&mut last, 3, compressed_payload.len() as i32);
-    hdr.write_field_hdr(&mut last, 7, CompactType::Struct); // dictionary_page_header
-    let mut dl = 0i16;
-    hdr.write_i32_field(&mut dl, 1, num_values as i32);
-    hdr.write_i32_field(&mut dl, 2, encoding as i32);
-    hdr.write_stop();
-    hdr.write_stop();
-
-    let mut page = hdr.buf;
-    page.extend_from_slice(compressed_payload);
-    page
-}
-
-/// Wrap a `DataPageV2` (`page_type = 3`) with Thrift `PageHeader`.
-fn wrap_data_page_v2(
-    num_values: usize,
-    num_nulls: usize,
-    num_rows: usize,
-    encoding: Encoding,
-    def_levels_bytes: &[u8],
-    raw_values: &[u8],
-    codec: CompressionCodec,
-) -> Vec<u8> {
-    let is_compressed = codec != CompressionCodec::Uncompressed;
-    let comp_values = if is_compressed {
-        compress_page(raw_values, codec, 3).expect("compress v2 values")
-    } else {
-        raw_values.to_vec()
-    };
-    let uncompressed_page_size = def_levels_bytes.len() + raw_values.len();
-    let compressed_page_size = def_levels_bytes.len() + comp_values.len();
-
-    let mut hdr = CompactWriter::new();
-    let mut last = 0i16;
-    hdr.write_i32_field(&mut last, 1, 3); // PageType::DATA_PAGE_V2
-    hdr.write_i32_field(&mut last, 2, uncompressed_page_size as i32);
-    hdr.write_i32_field(&mut last, 3, compressed_page_size as i32);
-    hdr.write_field_hdr(&mut last, 8, CompactType::Struct); // data_page_header_v2
-    let mut v2 = 0i16;
-    hdr.write_i32_field(&mut v2, 1, num_values as i32);
-    hdr.write_i32_field(&mut v2, 2, num_nulls as i32);
-    hdr.write_i32_field(&mut v2, 3, num_rows as i32);
-    hdr.write_i32_field(&mut v2, 4, encoding as i32);
-    hdr.write_i32_field(&mut v2, 5, def_levels_bytes.len() as i32);
-    hdr.write_i32_field(&mut v2, 6, 0); // rep_levels_byte_len
-    hdr.write_bool_field(&mut v2, 7, is_compressed);
-    hdr.write_stop();
-    hdr.write_stop();
-
-    let mut page = hdr.buf;
-    page.extend_from_slice(def_levels_bytes);
-    page.extend_from_slice(&comp_values);
-    page
+#[cfg(feature = "writer")]
+fn writer_options(codec: CompressionCodec, row_group_size: usize) -> WriterOptions {
+    WriterOptions::default()
+        .with_compression(codec)
+        .with_row_group_size(NonZeroUsize::new(row_group_size).unwrap())
 }
 
 struct SingleColChunk {
@@ -163,7 +62,7 @@ fn assemble_single_column_parquet(
     codec: CompressionCodec,
     chunks: &[SingleColChunk],
 ) -> Vec<u8> {
-    use mini_parquet::fixture::{
+    use common::fixture::{
         FixtureChunk, FixtureColumnOrders, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
     };
 
@@ -222,22 +121,23 @@ fn assemble_single_column_parquet(
 // 1. Wide INT64 and UINT64 precision tests (> 2^53)
 // ---------------------------------------------------------------------------
 
+#[cfg(all(feature = "writer", feature = "zstd"))]
 #[test]
 fn wide_int64_above_2_53_preserves_bit_exact_values_and_stats() {
     // Values specifically chosen where f64 loses LSB precision (2^53 = 9_007_199_254_740_992).
     const TWO_53: i64 = 1i64 << 53;
-    let expected: Vec<Option<i64>> = vec![
-        Some(i64::MIN),
-        Some(i64::MIN + 1),
-        Some(-TWO_53 - 1),
-        Some(-TWO_53),
-        Some(-1),
-        Some(0),
-        Some(TWO_53),
-        Some(TWO_53 + 1), // 9_007_199_254_740_993 — rounds to 2^53 if cast through f64
-        Some(TWO_53 + 3),
-        Some(i64::MAX - 1),
-        Some(i64::MAX),
+    let expected: Vec<i64> = vec![
+        i64::MIN,
+        i64::MIN + 1,
+        -TWO_53 - 1,
+        -TWO_53,
+        -1,
+        0,
+        TWO_53,
+        TWO_53 + 1, // 9_007_199_254_740_993 — rounds to 2^53 if cast through f64
+        TWO_53 + 3,
+        i64::MAX - 1,
+        i64::MAX,
     ];
     let optional_expected: Vec<Option<i64>> = vec![
         Some(TWO_53 + 1),
@@ -257,46 +157,47 @@ fn wide_int64_above_2_53_preserves_bit_exact_values_and_stats() {
     assert_eq!((TWO_53 + 1) as f64 as i64, TWO_53);
 
     let cols = [
-        WriteColumn::required("req_i64", WriteColumnData::Int64(expected.clone())),
-        WriteColumn::optional("opt_i64", WriteColumnData::Int64(optional_expected.clone())),
+        Column::new(
+            "req_i64",
+            ColumnData::Int64(Values::Required(expected.clone())),
+        ),
+        Column::new(
+            "opt_i64",
+            ColumnData::Int64(Values::Optional(optional_expected.clone())),
+        ),
     ];
-    let bytes = write_parquet(
-        &cols,
-        &ParquetWriterOptions {
-            compression: CompressionCodec::Zstd,
-            row_group_size: 4,
-            ..Default::default()
-        },
-    )
-    .expect("write wide INT64 parquet");
+    let bytes = write_parquet(&cols, &writer_options(CompressionCodec::Zstd, 4))
+        .expect("write wide INT64 parquet");
 
     let file = ParquetFile::from_slice(&bytes).expect("open wide INT64 parquet");
-    assert_eq!(file.num_rows(), expected.len() as i64);
+    assert_eq!(file.num_rows(), expected.len() as u64);
     assert_eq!(file.num_row_groups(), 3);
+
+    let req_leaf = file.leaf_index(&["req_i64"]).unwrap();
+    let opt_leaf = file.leaf_index(&["opt_i64"]).unwrap();
 
     let mut got_req = Vec::new();
     let mut got_opt = Vec::new();
     for rg in 0..file.num_row_groups() {
-        let plan = file
-            .project_row_group(rg, &[&["req_i64"], &["opt_i64"]])
-            .expect("project wide INT64 row group");
+        let mut decoded =
+            decode_leaves(&bytes, rg, &[req_leaf, opt_leaf]).expect("decode wide INT64 row group");
 
-        let req_dec = plan.columns()[0]
-            .decode(plan.columns()[0].range().slice(&bytes).unwrap())
-            .expect("decode req_i64");
-        assert_eq!(req_dec.max_def_level, 0);
-        assert_eq!(req_dec.max_rep_level, 0);
+        let req_dec = decoded.take(req_leaf).expect("req_i64 decoded");
+        assert_eq!(req_dec.levels().max_def_level(), 0);
+        assert_eq!(req_dec.levels().max_rep_level(), 0);
         got_req.extend(req_dec.into_flat_i64().expect("into_flat_i64 req"));
 
-        let opt_dec = plan.columns()[1]
-            .decode(plan.columns()[1].range().slice(&bytes).unwrap())
-            .expect("decode opt_i64");
-        assert_eq!(opt_dec.max_def_level, 1);
-        assert_eq!(opt_dec.max_rep_level, 0);
+        let opt_dec = decoded.take(opt_leaf).expect("opt_i64 decoded");
+        assert_eq!(opt_dec.levels().max_def_level(), 1);
+        assert_eq!(opt_dec.levels().max_rep_level(), 0);
         got_opt.extend(opt_dec.into_flat_i64().expect("into_flat_i64 opt"));
     }
 
-    assert_eq!(got_req, expected, "required INT64 values must be bit-exact");
+    let expected_some: Vec<Option<i64>> = expected.iter().copied().map(Some).collect();
+    assert_eq!(
+        got_req, expected_some,
+        "required INT64 values must be bit-exact"
+    );
     assert_eq!(
         got_opt, optional_expected,
         "optional INT64 values and null positions must be bit-exact"
@@ -305,32 +206,31 @@ fn wide_int64_above_2_53_preserves_bit_exact_values_and_stats() {
     // Verify row-group 0 and row-group 2 statistics retain exact i64::MIN / i64::MAX bounds.
     let meta = file.metadata();
     let leaf_req = meta.leaf_by_path(&["req_i64"]).unwrap();
-    let stats_rg0 = meta.row_groups[0].columns[leaf_req.leaf_index]
-        .meta_data
-        .as_ref()
+    let stats_rg0 = meta.row_groups()[0]
+        .column(leaf_req.leaf_index())
         .unwrap()
-        .statistics
-        .as_ref()
+        .statistics()
         .unwrap();
     assert_eq!(
-        stats_rg0.min_max_i64(leaf_req, meta.column_order(leaf_req.leaf_index)),
+        stats_rg0.min_max_i64(leaf_req, meta.column_order(leaf_req.leaf_index())),
         Some((i64::MIN, -TWO_53))
     );
-    let stats_rg2 = meta.row_groups[2].columns[leaf_req.leaf_index]
-        .meta_data
-        .as_ref()
+    let stats_rg2 = meta.row_groups()[2]
+        .column(leaf_req.leaf_index())
         .unwrap()
-        .statistics
-        .as_ref()
+        .statistics()
         .unwrap();
     assert_eq!(
-        stats_rg2.min_max_i64(leaf_req, meta.column_order(leaf_req.leaf_index)),
+        stats_rg2.min_max_i64(leaf_req, meta.column_order(leaf_req.leaf_index())),
         Some((TWO_53 + 3, i64::MAX))
     );
 }
 
+#[cfg(feature = "snappy")]
 #[test]
 fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
+    use mini_parquet::{ColumnOrder, LogicalType, ParquetFile};
+
     let u64_vals: [Option<u64>; 6] = [
         Some(0),
         Some(9_007_199_254_740_993), // 2^53 + 1
@@ -341,14 +241,11 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
     ];
 
     let present: Vec<bool> = u64_vals.iter().map(Option::is_some).collect();
-    let rle_defs = encode_rle_def_levels_1bit(&present);
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&(rle_defs.len() as u32).to_le_bytes());
-    raw.extend_from_slice(&rle_defs);
+    let mut raw = encode_v1_def_levels(&present);
     for v in u64_vals.iter().flatten() {
         raw.extend_from_slice(&v.to_le_bytes());
     }
-    let comp = compress_page(&raw, CompressionCodec::Snappy, 3).unwrap();
+    let comp = common::codecs::compress(&raw, CompressionCodec::Snappy);
     let (page, uncomp_sz, comp_sz) =
         wrap_data_page_v1(raw.len(), &comp, u64_vals.len(), Encoding::Plain);
 
@@ -378,7 +275,7 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
     let file = ParquetFile::from_slice(&bytes).expect("open UINT64 parquet");
     let leaf = file.metadata().leaf_by_path(&["uid"]).unwrap();
     assert_eq!(
-        leaf.logical_type,
+        leaf.logical_type(),
         Some(LogicalType::Integer {
             bit_width: 64,
             is_signed: false
@@ -386,30 +283,28 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
     );
     assert!(leaf.is_unsigned_int());
     assert_eq!(
-        file.metadata().column_order(leaf.leaf_index),
+        file.metadata().column_order(leaf.leaf_index()),
         ColumnOrder::TypeDefinedOrder
     );
 
     // Signed stats helper must refuse to misinterpret UINT64 bounds as signed i64.
-    let stats = file.metadata().row_groups[0].columns[0]
-        .meta_data
-        .as_ref()
+    let stats = file.metadata().row_groups()[0]
+        .column(0)
         .unwrap()
-        .statistics
-        .as_ref()
+        .statistics()
         .unwrap();
     assert_eq!(
         stats.min_max_i64(leaf, file.metadata().column_order(0)),
         None,
         "min_max_i64 must not reinterpret unsigned UINT64 stats as signed"
     );
-    assert_eq!(stats.null_count, Some(1));
+    assert_eq!(stats.null_count(), Some(1));
 
-    let plan = file.project_row_group(0, &[&["uid"]]).unwrap();
-    let decoded = plan.columns()[0]
-        .decode(plan.columns()[0].range().slice(&bytes).unwrap())
-        .expect("decode UINT64 column");
-    assert_eq!(decoded.def_levels, vec![1, 1, 0, 1, 1, 1]);
+    let decoded = decode_path(&bytes, 0, &["uid"]).expect("decode UINT64 column");
+    assert_eq!(
+        decoded.levels().def_levels(),
+        Some(&[1u16, 1, 0, 1, 1, 1][..])
+    );
     let flat_u64: Vec<Option<u64>> = decoded
         .into_flat_i64()
         .expect("into_flat_i64")
@@ -423,8 +318,11 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
 // 2. Interleaved nulls, all-null pages, and non-null pages across row groups
 // ---------------------------------------------------------------------------
 
+#[cfg(all(feature = "writer", feature = "snappy"))]
 #[test]
 fn nullable_columns_interleaved_all_null_and_non_null_across_row_groups() {
+    use mini_parquet::Bounds;
+
     // 3 row groups of 4 rows each (12 total rows):
     //   RG 0: interleaved nulls [Some, None, Some, None]
     //   RG 1: all-null page     [None, None, None, None]
@@ -529,30 +427,29 @@ fn nullable_columns_interleaved_all_null_and_non_null_across_row_groups() {
     ];
 
     let cols = [
-        WriteColumn::optional("b", WriteColumnData::Bool(bools.clone())),
-        WriteColumn::optional("i32", WriteColumnData::Int32(i32s.clone())),
-        WriteColumn::optional("i64", WriteColumnData::Int64(i64s.clone())),
-        WriteColumn::optional("f32", WriteColumnData::Float32(f32s.clone())),
-        WriteColumn::optional("f64", WriteColumnData::Float64(f64s.clone())),
-        WriteColumn::optional("s", WriteColumnData::Utf8(strs.clone())),
-        WriteColumn::optional("bin", WriteColumnData::Binary(bins.clone())),
+        Column::new("b", ColumnData::Bool(Values::Optional(bools.clone()))),
+        Column::new("i32", ColumnData::Int32(Values::Optional(i32s.clone()))),
+        Column::new("i64", ColumnData::Int64(Values::Optional(i64s.clone()))),
+        Column::new("f32", ColumnData::Float(Values::Optional(f32s.clone()))),
+        Column::new("f64", ColumnData::Double(Values::Optional(f64s.clone()))),
+        Column::new("s", ColumnData::Utf8(Values::Optional(strs.clone()))),
+        Column::new("bin", ColumnData::Binary(Values::Optional(bins.clone()))),
     ];
 
-    let bytes = write_parquet(
-        &cols,
-        &ParquetWriterOptions {
-            compression: CompressionCodec::Snappy,
-            row_group_size: 4,
-            ..Default::default()
-        },
-    )
-    .expect("write nullable multi-rg parquet");
+    let bytes = write_parquet(&cols, &writer_options(CompressionCodec::Snappy, 4))
+        .expect("write nullable multi-rg parquet");
 
     let file = ParquetFile::from_slice(&bytes).expect("open nullable multi-rg parquet");
     assert_eq!(file.num_row_groups(), 3);
     assert_eq!(file.num_rows(), 12);
 
-    let expected_null_counts = [2i64, 4, 0];
+    let names = ["b", "i32", "i64", "f32", "f64", "s", "bin"];
+    let leaves: Vec<usize> = names
+        .iter()
+        .map(|n| file.leaf_index(&[n]).unwrap())
+        .collect();
+
+    let expected_null_counts = [2u64, 4, 0];
     let expected_def_levels = [
         vec![1u16, 0, 1, 0],
         vec![0u16, 0, 0, 0],
@@ -562,50 +459,39 @@ fn nullable_columns_interleaved_all_null_and_non_null_across_row_groups() {
     for rg in 0..3 {
         let lo = rg * 4;
         let hi = lo + 4;
-        let plan = file
-            .project_row_group(
-                rg,
-                &[
-                    &["b"],
-                    &["i32"],
-                    &["i64"],
-                    &["f32"],
-                    &["f64"],
-                    &["s"],
-                    &["bin"],
-                ],
-            )
-            .expect("project all 7 nullable columns");
-        assert_eq!(plan.num_rows(), 4);
+        let mut decoded =
+            decode_leaves(&bytes, rg, &leaves).expect("decode all 7 nullable columns");
+        assert_eq!(decoded.num_rows(), 4);
 
         // Verify exact null_count stats per column in this row group.
         for col_idx in 0..7 {
-            let stats = file.metadata().row_groups[rg].columns[col_idx]
-                .meta_data
-                .as_ref()
+            let stats = file.metadata().row_groups()[rg]
+                .column(col_idx)
                 .unwrap()
-                .statistics
-                .as_ref()
+                .statistics()
                 .unwrap();
             assert_eq!(
-                stats.null_count,
+                stats.null_count(),
                 Some(expected_null_counts[rg]),
                 "RG {rg} col {col_idx} null_count mismatch"
             );
             if rg == 1 {
-                assert!(
-                    stats.min_value.is_none() && stats.max_value.is_none(),
+                assert_eq!(
+                    stats.bounds(),
+                    Bounds::Missing,
                     "all-null RG {rg} col {col_idx} must have no min/max stats"
                 );
             }
         }
 
-        let decode = |i: usize| {
-            let c = &plan.columns()[i];
-            let dc = c.decode(c.range().slice(&bytes).unwrap()).unwrap();
-            assert_eq!(dc.max_def_level, 1);
-            assert_eq!(dc.max_rep_level, 0);
-            assert_eq!(dc.def_levels, expected_def_levels[rg]);
+        let mut decode = |i: usize| {
+            let dc = decoded.take(leaves[i]).unwrap();
+            assert_eq!(dc.levels().max_def_level(), 1);
+            assert_eq!(dc.levels().max_rep_level(), 0);
+            assert_eq!(
+                dc.levels().def_levels(),
+                Some(expected_def_levels[rg].as_slice())
+            );
             dc
         };
 
@@ -619,10 +505,11 @@ fn nullable_columns_interleaved_all_null_and_non_null_across_row_groups() {
         assert_eq!(decode(3).into_flat_f64().unwrap(), expected_f32_as_f64);
         assert_eq!(decode(4).into_flat_f64().unwrap(), f64s[lo..hi]);
         assert_eq!(decode(5).into_flat_strings().unwrap(), strs[lo..hi]);
-        assert_eq!(decode(6).take_flat_bytes().unwrap(), bins[lo..hi]);
+        assert_eq!(decode(6).into_flat_bytes().unwrap(), bins[lo..hi]);
     }
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn single_row_group_multi_page_chunk_concatenates_interleaved_all_null_and_dense_pages() {
     // One column chunk with 3 consecutive DataPage v1 pages:
@@ -640,14 +527,11 @@ fn single_row_group_multi_page_chunk_concatenates_interleaved_all_null_and_dense
     let mut total_comp = 0usize;
     for page_vals in pages_data {
         let present: Vec<bool> = page_vals.iter().map(Option::is_some).collect();
-        let def_rle = encode_rle_def_levels_1bit(&present);
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
-        raw.extend_from_slice(&def_rle);
+        let mut raw = encode_v1_def_levels(&present);
         for v in page_vals.iter().flatten() {
             raw.extend_from_slice(&v.to_le_bytes());
         }
-        let comp = compress_page(&raw, CompressionCodec::Zstd, 3).unwrap();
+        let comp = common::codecs::compress(&raw, CompressionCodec::Zstd);
         let (pg, u, c) = wrap_data_page_v1(raw.len(), &comp, page_vals.len(), Encoding::Plain);
         chunk_bytes.extend_from_slice(&pg);
         total_uncomp += u;
@@ -677,12 +561,11 @@ fn single_row_group_multi_page_chunk_concatenates_interleaved_all_null_and_dense
         &[chunk],
     );
 
-    let file = ParquetFile::from_slice(&bytes).expect("open multi-page parquet");
-    let plan = file.project_row_group(0, &[&["multi_page_i64"]]).unwrap();
-    let dec = plan.columns()[0]
-        .decode(plan.columns()[0].range().slice(&bytes).unwrap())
-        .expect("decode multi-page chunk");
-    assert_eq!(dec.def_levels, vec![1, 0, 1, 0, 0, 1, 1]);
+    let dec = decode_path(&bytes, 0, &["multi_page_i64"]).expect("decode multi-page chunk");
+    assert_eq!(
+        dec.levels().def_levels(),
+        Some(&[1u16, 0, 1, 0, 0, 1, 1][..])
+    );
     assert_eq!(
         dec.into_flat_i64().unwrap(),
         vec![
@@ -701,15 +584,25 @@ fn single_row_group_multi_page_chunk_concatenates_interleaved_all_null_and_dense
 // 3. Compression codecs and encodings parity
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "writer")]
 #[test]
 fn all_supported_compression_codecs_roundtrip_identically() {
-    #[cfg_attr(not(feature = "brotli"), allow(unused_mut))]
-    let mut codecs = vec![
-        CompressionCodec::Uncompressed,
-        CompressionCodec::Snappy,
-        CompressionCodec::Gzip,
-        CompressionCodec::Zstd,
-    ];
+    #[cfg_attr(
+        not(any(
+            feature = "snappy",
+            feature = "gzip",
+            feature = "zstd",
+            feature = "brotli"
+        )),
+        allow(unused_mut)
+    )]
+    let mut codecs = vec![CompressionCodec::Uncompressed];
+    #[cfg(feature = "snappy")]
+    codecs.push(CompressionCodec::Snappy);
+    #[cfg(feature = "gzip")]
+    codecs.push(CompressionCodec::Gzip);
+    #[cfg(feature = "zstd")]
+    codecs.push(CompressionCodec::Zstd);
     #[cfg(feature = "brotli")]
     codecs.push(CompressionCodec::Brotli);
 
@@ -738,54 +631,43 @@ fn all_supported_compression_codecs_roundtrip_identically() {
         Some(-89.5),
     ];
     let cols = [
-        WriteColumn::optional("id", WriteColumnData::Int64(i64_vals.clone())),
-        WriteColumn::optional("collection", WriteColumnData::Utf8(str_vals.clone())),
-        WriteColumn::optional("coord", WriteColumnData::Float64(f64_vals.clone())),
+        Column::new("id", ColumnData::Int64(Values::Optional(i64_vals.clone()))),
+        Column::new(
+            "collection",
+            ColumnData::Utf8(Values::Optional(str_vals.clone())),
+        ),
+        Column::new(
+            "coord",
+            ColumnData::Double(Values::Optional(f64_vals.clone())),
+        ),
     ];
 
     for codec in codecs {
-        let bytes = write_parquet(
-            &cols,
-            &ParquetWriterOptions {
-                compression: codec,
-                row_group_size: 2,
-                ..Default::default()
-            },
-        )
-        .unwrap_or_else(|e| panic!("write_parquet failed for codec {codec}: {e}"));
+        let bytes = write_parquet(&cols, &writer_options(codec, 2))
+            .unwrap_or_else(|e| panic!("write_parquet failed for codec {codec}: {e}"));
 
         let file = ParquetFile::from_slice(&bytes)
             .unwrap_or_else(|e| panic!("ParquetFile::from_slice failed for codec {codec}: {e}"));
         assert_eq!(file.num_row_groups(), 3);
+        let id = file.leaf_index(&["id"]).unwrap();
+        let collection = file.leaf_index(&["collection"]).unwrap();
+        let coord = file.leaf_index(&["coord"]).unwrap();
 
         let mut got_id = Vec::new();
         let mut got_col = Vec::new();
         let mut got_coord = Vec::new();
         for rg in 0..3 {
-            let plan = file
-                .project_row_group(rg, &[&["id"], &["collection"], &["coord"]])
-                .unwrap();
-            got_id.extend(
-                plan.columns()[0]
-                    .decode(plan.columns()[0].range().slice(&bytes).unwrap())
-                    .unwrap()
-                    .into_flat_i64()
-                    .unwrap(),
-            );
+            let mut decoded = decode_leaves(&bytes, rg, &[id, collection, coord])
+                .unwrap_or_else(|e| panic!("decode failed for codec {codec}: {e}"));
+            got_id.extend(decoded.take(id).unwrap().into_flat_i64().unwrap());
             got_col.extend(
-                plan.columns()[1]
-                    .decode(plan.columns()[1].range().slice(&bytes).unwrap())
+                decoded
+                    .take(collection)
                     .unwrap()
                     .into_flat_strings()
                     .unwrap(),
             );
-            got_coord.extend(
-                plan.columns()[2]
-                    .decode(plan.columns()[2].range().slice(&bytes).unwrap())
-                    .unwrap()
-                    .into_flat_f64()
-                    .unwrap(),
-            );
+            got_coord.extend(decoded.take(coord).unwrap().into_flat_f64().unwrap());
         }
 
         assert_eq!(got_id, i64_vals, "id mismatch for codec {codec}");
@@ -794,33 +676,34 @@ fn all_supported_compression_codecs_roundtrip_identically() {
     }
 }
 
+#[cfg(feature = "zstd")]
 #[test]
 fn rle_dictionary_encoding_with_nulls_and_wide_int64() {
+    use common::codecs::compress;
+    use common::pages::wrap_dict_page;
+
     // Dictionary entries: [9_007_199_254_740_993, i64::MAX, i64::MIN]
     let dict_vals = [9_007_199_254_740_993_i64, i64::MAX, i64::MIN];
     let mut dict_raw = Vec::new();
     for v in dict_vals {
         dict_raw.extend_from_slice(&v.to_le_bytes());
     }
-    let dict_comp = compress_page(&dict_raw, CompressionCodec::Zstd, 3).unwrap();
+    let dict_comp = compress(&dict_raw, CompressionCodec::Zstd);
     let dict_page = wrap_dict_page(dict_raw.len(), &dict_comp, dict_vals.len(), Encoding::Plain);
 
     // 6 rows: [Some(dict[0]), None, Some(dict[2]), Some(dict[0]), None, Some(dict[1])]
     let present = [true, false, true, true, false, true];
-    let def_rle = encode_rle_def_levels_1bit(&present);
 
     // RLE-encoded dictionary indices for the 4 non-null entries: [0, 2, 0, 1]
     // bit_width = 2 (covers 0..=3), bit-packed run of 1 group (8 values, 2 bytes):
     // header = (1 << 1) | 1 = 3; packed 2-bit values: 0 | (2 << 2) | (0 << 4) | (1 << 6) = 0x48
-    let mut data_raw = Vec::new();
-    data_raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
-    data_raw.extend_from_slice(&def_rle);
+    let mut data_raw = encode_v1_def_levels(&present);
     data_raw.push(2u8); // index bit_width
     data_raw.push(0x03u8); // bit-packed run of 1*8 values
     data_raw.push(0x48u8); // indices 0, 2, 0, 1
     data_raw.push(0x00u8); // trailing padding for the 8-value group
 
-    let data_comp = compress_page(&data_raw, CompressionCodec::Zstd, 3).unwrap();
+    let data_comp = compress(&data_raw, CompressionCodec::Zstd);
     let (data_page, _, _) = wrap_data_page_v1(
         data_raw.len(),
         &data_comp,
@@ -858,12 +741,8 @@ fn rle_dictionary_encoding_with_nulls_and_wide_int64() {
         &[chunk],
     );
 
-    let file = ParquetFile::from_slice(&bytes).expect("open RLE_DICTIONARY parquet");
-    let plan = file.project_row_group(0, &[&["dict_i64"]]).unwrap();
-    let dec = plan.columns()[0]
-        .decode(plan.columns()[0].range().slice(&bytes).unwrap())
-        .expect("decode RLE_DICTIONARY column");
-    assert_eq!(dec.def_levels, vec![1, 0, 1, 1, 0, 1]);
+    let dec = decode_path(&bytes, 0, &["dict_i64"]).expect("decode RLE_DICTIONARY column");
+    assert_eq!(dec.levels().def_levels(), Some(&[1u16, 0, 1, 1, 0, 1][..]));
     assert_eq!(
         dec.into_flat_i64().unwrap(),
         vec![
@@ -910,10 +789,7 @@ fn delta_binary_packed_and_rle_bool_and_datapage_v2_roundtrip() {
             stats_null_count: None,
         }],
     );
-    let pf = ParquetFile::from_slice(&delta_file).unwrap();
-    let plan = pf.project_row_group(0, &[&["delta_i64"]]).unwrap();
-    let vals = plan.columns()[0]
-        .decode(plan.columns()[0].range().slice(&delta_file).unwrap())
+    let vals = decode_path(&delta_file, 0, &["delta_i64"])
         .unwrap()
         .into_flat_i64()
         .unwrap();
@@ -923,10 +799,7 @@ fn delta_binary_packed_and_rle_bool_and_datapage_v2_roundtrip() {
     );
 
     // (b) RLE-encoded BOOLEAN column: [true, true, false, false, false]
-    let bool_rle = encode_rle_def_levels_1bit(&[true, true, false, false, false]);
-    let mut bool_raw = Vec::new();
-    bool_raw.extend_from_slice(&(bool_rle.len() as u32).to_le_bytes());
-    bool_raw.extend_from_slice(&bool_rle);
+    let bool_raw = encode_v1_def_levels(&[true, true, false, false, false]);
     let (bpg, bu, bc) = wrap_data_page_v1(bool_raw.len(), &bool_raw, 5, Encoding::Rle);
     let bool_file = assemble_single_column_parquet(
         "flags",
@@ -948,10 +821,7 @@ fn delta_binary_packed_and_rle_bool_and_datapage_v2_roundtrip() {
             stats_null_count: None,
         }],
     );
-    let pf = ParquetFile::from_slice(&bool_file).unwrap();
-    let plan = pf.project_row_group(0, &[&["flags"]]).unwrap();
-    let bvals = plan.columns()[0]
-        .decode(plan.columns()[0].range().slice(&bool_file).unwrap())
+    let bvals = decode_path(&bool_file, 0, &["flags"])
         .unwrap()
         .into_flat_bool()
         .unwrap();
@@ -967,125 +837,133 @@ fn delta_binary_packed_and_rle_bool_and_datapage_v2_roundtrip() {
     );
 
     // (c) DataPageV2 optional column with interleaved nulls and Snappy compression
-    let v2_present = [false, true, false, true];
-    let v2_defs = encode_rle_def_levels_1bit(&v2_present);
-    let mut v2_vals_raw = Vec::new();
-    v2_vals_raw.extend_from_slice(&(9_007_199_254_740_993_i64).to_le_bytes());
-    v2_vals_raw.extend_from_slice(&i64::MIN.to_le_bytes());
-    let v2_page = wrap_data_page_v2(
-        4,
-        2,
-        4,
-        Encoding::Plain,
-        &v2_defs,
-        &v2_vals_raw,
-        CompressionCodec::Snappy,
-    );
-    let v2_len = v2_page.len() as i64;
-    let v2_file = assemble_single_column_parquet(
-        "v2_i64",
-        PhysicalType::Int64,
-        Repetition::Optional,
-        None,
-        None,
-        CompressionCodec::Snappy,
-        &[SingleColChunk {
-            chunk_bytes: v2_page,
-            num_values: 4,
-            uncompressed_size: v2_len,
-            compressed_size: v2_len,
-            dict_page_offset: None,
-            data_page_offset_rel: 0,
-            encodings: vec![Encoding::Plain],
-            stats_min: None,
-            stats_max: None,
-            stats_null_count: Some(2),
-        }],
-    );
-    let pf = ParquetFile::from_slice(&v2_file).unwrap();
-    let plan = pf.project_row_group(0, &[&["v2_i64"]]).unwrap();
-    let dec = plan.columns()[0]
-        .decode(plan.columns()[0].range().slice(&v2_file).unwrap())
-        .unwrap();
-    assert_eq!(dec.def_levels, vec![0, 1, 0, 1]);
-    assert_eq!(
-        dec.into_flat_i64().unwrap(),
-        vec![None, Some(9_007_199_254_740_993), None, Some(i64::MIN)]
-    );
+    #[cfg(feature = "snappy")]
+    {
+        use common::pages::{encode_rle_bits, wrap_data_page_v2};
+
+        let v2_present = [false, true, false, true];
+        let v2_defs = encode_rle_bits(&v2_present);
+        let mut v2_vals_raw = Vec::new();
+        v2_vals_raw.extend_from_slice(&(9_007_199_254_740_993_i64).to_le_bytes());
+        v2_vals_raw.extend_from_slice(&i64::MIN.to_le_bytes());
+        let v2_vals_comp = common::codecs::compress(&v2_vals_raw, CompressionCodec::Snappy);
+        let v2_page = wrap_data_page_v2(
+            4,
+            2,
+            4,
+            Encoding::Plain,
+            &v2_defs,
+            &v2_vals_comp,
+            v2_vals_raw.len(),
+            true,
+        );
+        let v2_len = v2_page.len() as i64;
+        let v2_file = assemble_single_column_parquet(
+            "v2_i64",
+            PhysicalType::Int64,
+            Repetition::Optional,
+            None,
+            None,
+            CompressionCodec::Snappy,
+            &[SingleColChunk {
+                chunk_bytes: v2_page,
+                num_values: 4,
+                uncompressed_size: v2_len,
+                compressed_size: v2_len,
+                dict_page_offset: None,
+                data_page_offset_rel: 0,
+                encodings: vec![Encoding::Plain],
+                stats_min: None,
+                stats_max: None,
+                stats_null_count: Some(2),
+            }],
+        );
+        let dec = decode_path(&v2_file, 0, &["v2_i64"]).unwrap();
+        assert_eq!(dec.levels().def_levels(), Some(&[0u16, 1, 0, 1][..]));
+        assert_eq!(
+            dec.into_flat_i64().unwrap(),
+            vec![None, Some(9_007_199_254_740_993), None, Some(i64::MIN)]
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
 // 4. Schema & validity bitmap / typed-column conversion checks
 // ---------------------------------------------------------------------------
 
+#[cfg(all(feature = "writer", feature = "snappy"))]
 #[test]
 fn typed_column_conversions_enforce_type_and_utf8_validity() {
+    use mini_parquet::{ErrorKind, ParquetError, Stage, TypedValues};
+
     let cols = [
-        WriteColumn::required("i64_col", WriteColumnData::Int64(vec![Some(7), Some(8)])),
-        WriteColumn::required(
+        Column::new("i64_col", ColumnData::Int64(Values::Required(vec![7, 8]))),
+        Column::new(
             "f64_col",
-            WriteColumnData::Float64(vec![Some(1.5), Some(2.5)]),
+            ColumnData::Double(Values::Required(vec![1.5, 2.5])),
         ),
-        WriteColumn::optional(
+        Column::new(
             "raw_bin",
-            WriteColumnData::Binary(vec![Some(vec![0xff, 0xfe]), None]),
+            ColumnData::Binary(Values::Optional(vec![Some(vec![0xff, 0xfe]), None])),
         ),
     ];
-    let bytes = write_parquet(&cols, &ParquetWriterOptions::default()).unwrap();
+    let bytes = write_parquet(&cols, &WriterOptions::default()).unwrap();
     let file = ParquetFile::from_slice(&bytes).unwrap();
-    let plan = file
-        .project_row_group(0, &[&["raw_bin"], &["f64_col"], &["i64_col"]])
-        .unwrap();
+    let raw_bin = file.leaf_index(&["raw_bin"]).unwrap();
+    let f64_leaf = file.leaf_index(&["f64_col"]).unwrap();
+    let i64_leaf = file.leaf_index(&["i64_col"]).unwrap();
 
-    // Projection preserves caller order and supports named lookup.
-    assert_eq!(plan.columns()[0].path(), &["raw_bin"]);
-    assert_eq!(plan.columns()[1].path(), &["f64_col"]);
-    assert_eq!(plan.columns()[2].path(), &["i64_col"]);
-    assert!(plan.column(&["i64_col"]).is_some());
-    assert!(plan.column(&["nonexistent"]).is_none());
-
-    let raw_col = plan.columns()[0]
-        .decode(plan.columns()[0].range().slice(&bytes).unwrap())
-        .unwrap();
-    assert!(matches!(raw_col.values, TypedValues::ByteArray(ref v) if v.len() == 1));
-    // Invalid UTF-8 bytes must fail `into_flat_strings` while succeeding via `take_flat_bytes`.
-    assert!(matches!(
-        raw_col.clone().into_flat_strings(),
-        Err(ParquetError::Format(_))
-    ));
+    // Leaf indices resolve to the right schema paths; plans are sorted into schema order
+    // regardless of caller order.
+    let leaves = file.metadata().leaves();
+    assert_eq!(leaves[raw_bin].path(), ["raw_bin"]);
+    assert_eq!(leaves[f64_leaf].path(), ["f64_col"]);
+    assert_eq!(leaves[i64_leaf].path(), ["i64_col"]);
+    let plan = file.plan(0, &[raw_bin, f64_leaf, i64_leaf]).unwrap();
     assert_eq!(
-        raw_col.take_flat_bytes().unwrap(),
+        plan.leaves().collect::<Vec<_>>(),
+        vec![i64_leaf, f64_leaf, raw_bin]
+    );
+
+    let mut decoded = decode_leaves(&bytes, 0, &[raw_bin, f64_leaf, i64_leaf]).unwrap();
+    assert!(decoded.column(i64_leaf).is_some());
+    assert!(decoded.column(leaves.len()).is_none());
+
+    let raw_col = decoded.take(raw_bin).unwrap();
+    assert!(matches!(raw_col.values(), TypedValues::ByteArray(v) if v.len() == 1));
+    // Invalid UTF-8 bytes must fail `into_flat_strings` while succeeding via `into_flat_bytes`.
+    let err = raw_col.clone().into_flat_strings().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert_eq!(err.stage(), Some(Stage::Encoding));
+    assert_eq!(
+        raw_col.into_flat_bytes().unwrap(),
         vec![Some(vec![0xff, 0xfe]), None]
     );
 
-    // Cross-type mismatches must return `ParquetError::Format`.
-    let f64_col = plan.columns()[1]
-        .decode(plan.columns()[1].range().slice(&bytes).unwrap())
-        .unwrap();
-    assert!(matches!(
-        f64_col.clone().into_flat_i64(),
-        Err(ParquetError::Format(_))
-    ));
-    assert!(matches!(
-        f64_col.into_flat_bool(),
-        Err(ParquetError::Format(_))
-    ));
+    // Cross-type mismatches must return `ErrorKind::InvalidInput`.
+    let f64_col = decoded.take(f64_leaf).unwrap();
+    assert_eq!(
+        f64_col.clone().into_flat_i64().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        f64_col.into_flat_bool().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
 
-    let i64_col = plan.columns()[2]
-        .decode(plan.columns()[2].range().slice(&bytes).unwrap())
-        .unwrap();
-    assert!(matches!(
-        i64_col.clone().into_flat_f64(),
-        Err(ParquetError::Format(_))
-    ));
-    assert!(matches!(
-        i64_col.into_flat_strings(),
-        Err(ParquetError::Format(_))
-    ));
+    let i64_col = decoded.take(i64_leaf).unwrap();
+    assert_eq!(
+        i64_col.clone().into_flat_f64().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        i64_col.into_flat_strings().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
 
     // Unknown column path must return `ParquetError::UnknownColumn`.
     assert!(matches!(
-        file.project_row_group(0, &[&["does_not_exist"]]),
+        file.leaf_index(&["does_not_exist"]),
         Err(ParquetError::UnknownColumn { path }) if path == vec!["does_not_exist"]
     ));
 }

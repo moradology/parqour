@@ -1,7 +1,10 @@
-//! Minimal Thrift Parquet fixture builder for tests across workspace crates.
+//! Minimal Thrift Parquet fixture builder for hand-crafted (including hostile) files.
 
-use crate::compact::{CompactType, CompactWriter};
-use crate::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
+use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+
+use super::thrift::{CompactType, CompactWriter};
+
+const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
 /// Logical type annotation for [`FixtureSchema::TypedLeaf`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,21 +1,31 @@
 use super::*;
 use crate::compact::{CompactType, CompactWriter};
+use crate::metadata::{StoredBounds, parse_file_metadata};
+#[cfg(all(feature = "snappy", feature = "zstd"))]
+use crate::test_common::{codecs::compress, pages::wrap_data_page_v1};
 
+#[cfg(all(feature = "snappy", feature = "zstd"))]
 fn write_plain_bytes_page(strings: &[&[u8]], codec: CompressionCodec) -> (Vec<u8>, usize, usize) {
     let mut raw = Vec::new();
     for s in strings {
         raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
         raw.extend_from_slice(s);
     }
-    writer::encode_data_page_v1(&raw, strings.len(), Encoding::Plain, codec).unwrap()
+    wrap_data_page_v1(
+        raw.len(),
+        &compress(&raw, codec),
+        strings.len(),
+        Encoding::Plain,
+    )
 }
 
+#[cfg(all(feature = "snappy", feature = "zstd"))]
 #[test]
 fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     // Construct a valid minimal Parquet file with:
     // col0: "path" (REQUIRED BYTE_ARRAY, SNAPPY, PLAIN)
     // col1: "offset" (OPTIONAL INT64, ZSTD, RLE_DICTIONARY)
-    let mut file = Vec::from(*PARQUET_MAGIC);
+    let mut file = Vec::from(*crate::metadata::PARQUET_MAGIC);
 
     let path_off = file.len() as i64;
     let (path_page, p_uncomp, p_comp) = write_plain_bytes_page(
@@ -29,7 +39,7 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     let mut dict_raw = Vec::new();
     dict_raw.extend_from_slice(&100i64.to_le_bytes());
     dict_raw.extend_from_slice(&500i64.to_le_bytes());
-    let dict_comp = crate::codec::zstd_compress(&dict_raw, 3).unwrap();
+    let dict_comp = compress(&dict_raw, CompressionCodec::Zstd);
     let mut d_hdr = CompactWriter::new();
     let mut l = 0;
     d_hdr.write_i32_field(&mut l, 1, 2); // DICTIONARY_PAGE
@@ -54,7 +64,7 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     // RLE_DICTIONARY: bit_width = 1, 1 value (index 0) -> RLE repeat (count 1 -> hdr=2, byte 0x00)
     dp_raw.push(1);
     dp_raw.extend_from_slice(&[0x02, 0x00]);
-    let dp_comp = crate::codec::zstd_compress(&dp_raw, 3).unwrap();
+    let dp_comp = compress(&dp_raw, CompressionCodec::Zstd);
 
     let mut dp_hdr = CompactWriter::new();
     let mut l = 0;
@@ -73,7 +83,7 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     file.extend_from_slice(&dp_comp);
     let col1_total_comp = file.len() as i64 - dict_off;
 
-    use crate::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+    use crate::test_common::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
     let mut builder = ParquetFixtureBuilder::from_prefix(file);
     builder.set_schema(vec![
         FixtureSchema::group("schema", Repetition::Required, 2),
@@ -117,42 +127,30 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     builder.add_kv("geo", r#"{"primary_column":"geometry"}"#);
     let file = builder.finish().0;
 
-    let fsize = file.len() as u64;
-    let FooterParse::Complete(parsed) = parse_footer_from_tail(&file, fsize).unwrap() else {
-        panic!("expected complete footer");
-    };
-    assert_eq!(parsed.num_rows, 2);
+    let parsed = ParquetFile::from_slice(&file).unwrap();
+    assert_eq!(parsed.num_rows(), 2);
     assert_eq!(
-        parsed.key_value_metadata.get("geo").unwrap(),
+        parsed.metadata().key_value_metadata().get("geo").unwrap(),
         r#"{"primary_column":"geometry"}"#
     );
 
-    let rg = &parsed.row_groups[0];
-    let cm0 = rg.columns[0].meta_data.as_ref().unwrap();
-    let (s0, e0) = cm0.byte_range(fsize).unwrap();
-    let dc0 = decode_column_chunk(
-        parsed.leaf_by_path(&["path"]).unwrap(),
-        cm0,
-        &file[s0 as usize..e0 as usize],
-    )
-    .unwrap();
     assert_eq!(
-        dc0.into_flat_strings().unwrap(),
+        crate::test_common::decode_path(&file, 0, &["path"])
+            .unwrap()
+            .into_flat_strings()
+            .unwrap(),
         vec![
             Some("https://cdn/granule.nc".to_string()),
             Some("https://cdn/granule.nc".to_string()),
         ]
     );
-
-    let cm1 = rg.columns[1].meta_data.as_ref().unwrap();
-    let (s1, e1) = cm1.byte_range(fsize).unwrap();
-    let dc1 = decode_column_chunk(
-        parsed.leaf_by_path(&["offset"]).unwrap(),
-        cm1,
-        &file[s1 as usize..e1 as usize],
-    )
-    .unwrap();
-    assert_eq!(dc1.into_flat_i64().unwrap(), vec![Some(100), None]);
+    assert_eq!(
+        crate::test_common::decode_path(&file, 0, &["offset"])
+            .unwrap()
+            .into_flat_i64()
+            .unwrap(),
+        vec![Some(100), None]
+    );
 }
 
 #[test]
@@ -245,7 +243,7 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
     fmd.write_stop();
 
     let meta = parse_file_metadata(&fmd.buf).unwrap();
-    assert_eq!(meta.leaves.len(), 5);
+    assert_eq!(meta.leaves().len(), 5);
     assert_eq!(
         meta.leaves[0].logical_type,
         Some(LogicalType::Timestamp {
@@ -267,11 +265,12 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // Negative pre-1970 INT64 bounds decode cleanly with signed i64::from_le_bytes
     let st_ts = ColumnStats {
-        min_value: Some((-86_400_000_000_000i64).to_le_bytes().to_vec()),
-        max_value: Some(1_000_000_000i64.to_le_bytes().to_vec()),
+        bounds: StoredBounds::Exact(
+            (-86_400_000_000_000i64).to_le_bytes().to_vec(),
+            1_000_000_000i64.to_le_bytes().to_vec(),
+        ),
         null_count: Some(0),
         nan_count: None,
-        is_legacy_min_max: false,
     };
     assert_eq!(
         st_ts.min_max_i64(&meta.leaves[0], meta.column_order(0)),
@@ -280,7 +279,10 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // Legacy min/max (fields 1/2) must conservatively return None
     let st_legacy = ColumnStats {
-        is_legacy_min_max: true,
+        bounds: match st_ts.bounds() {
+            Bounds::Exact { min, max } => StoredBounds::Legacy(min.to_vec(), max.to_vec()),
+            other => panic!("{other:?}"),
+        },
         ..st_ts.clone()
     };
     assert_eq!(
@@ -290,11 +292,9 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // BYTE_ARRAY string stats require TypeDefinedOrder and valid UTF-8
     let st_str = ColumnStats {
-        min_value: Some(b"sentinel-2a".to_vec()),
-        max_value: Some(b"sentinel-2b".to_vec()),
+        bounds: StoredBounds::Exact(b"sentinel-2a".to_vec(), b"sentinel-2b".to_vec()),
         null_count: Some(0),
         nan_count: None,
-        is_legacy_min_max: false,
     };
     assert_eq!(
         st_str.min_max_str(&meta.leaves[2], ColumnOrder::TypeDefinedOrder),
@@ -307,11 +307,12 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // NaN float/double bounds must return None
     let st_nan = ColumnStats {
-        min_value: Some(f64::NAN.to_le_bytes().to_vec()),
-        max_value: Some(15.0f64.to_le_bytes().to_vec()),
+        bounds: StoredBounds::Exact(
+            f64::NAN.to_le_bytes().to_vec(),
+            15.0f64.to_le_bytes().to_vec(),
+        ),
         null_count: Some(0),
         nan_count: Some(1),
-        is_legacy_min_max: false,
     };
     assert_eq!(
         st_nan.min_max_f64(&meta.leaves[3], meta.column_order(3)),
@@ -320,11 +321,9 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // ColumnOrder::Undefined rejects bool stats
     let st_bool = ColumnStats {
-        min_value: Some(vec![0]),
-        max_value: Some(vec![1]),
+        bounds: StoredBounds::Exact(vec![0], vec![1]),
         null_count: Some(0),
         nan_count: None,
-        is_legacy_min_max: false,
     };
     assert_eq!(
         st_bool.min_max_bool(&meta.leaves[4], meta.column_order(4)),
@@ -336,72 +335,77 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
     );
 }
 
+#[cfg(feature = "writer")]
 #[test]
-fn file_metadata_column_meta_by_name_and_column_byte_range() {
-    use crate::writer::{ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet};
+fn leaf_index_and_plan_ranges_are_checked_and_sorted() {
+    use crate::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
 
     let cols = [
-        WriteColumn::required(
-            "id",
-            WriteColumnData::Int64(vec![Some(10), Some(20), Some(30)]),
-        ),
-        WriteColumn::optional(
+        Column::new("id", ColumnData::Int64(Values::Required(vec![10, 20, 30]))),
+        Column::new(
             "name",
-            WriteColumnData::Utf8(vec![Some("alpha".into()), None, Some("gamma".into())]),
+            ColumnData::Utf8(Values::Optional(vec![
+                Some("alpha".into()),
+                None,
+                Some("gamma".into()),
+            ])),
         ),
     ];
-    let bytes = write_parquet(&cols, &ParquetWriterOptions::default()).unwrap();
-    let FooterParse::Complete(meta) = parse_footer_from_tail(&bytes, bytes.len() as u64).unwrap()
-    else {
-        panic!("expected complete footer");
-    };
+    let opts = WriterOptions::default().with_compression(CompressionCodec::Uncompressed);
+    let bytes = write_parquet(&cols, &opts).unwrap();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
 
-    // Flat column lookup and decode via column_byte_range
-    let cm_id = meta.column_meta_by_name(0, "id").unwrap();
-    let (start, end) = meta.column_byte_range(0, "id").unwrap();
-    assert!(end > start && end <= bytes.len() as u64);
-    let leaf_id = meta.leaf_by_path(&["id"]).unwrap();
-    let dec = decode_column_chunk(leaf_id, cm_id, &bytes[start as usize..end as usize]).unwrap();
-    assert!(matches!(dec.values, TypedValues::Int64(ref v) if v == &[10, 20, 30]));
+    let id = file.leaf_index(&["id"]).unwrap();
+    let name = file.leaf_index(&["name"]).unwrap();
+    // Requested order and duplicates do not matter: plans are sorted and deduplicated.
+    let plan = file.plan(0, &[name, id, name]).unwrap();
+    assert_eq!(plan.leaves().collect::<Vec<_>>(), [id, name]);
+    let ranges: Vec<ByteRange> = plan.ranges().collect();
+    assert!(ranges[0].end() <= ranges[1].start());
+    assert!(ranges[1].end() <= file.file_len());
+    assert_eq!(plan.num_rows(), 3);
 
-    // Second column lookup
-    let (s2, e2) = meta.column_byte_range(0, "name").unwrap();
-    assert!(e2 > s2 && s2 >= end);
-
-    // Missing column / out-of-range row group return None
-    assert!(meta.column_meta_by_name(0, "missing").is_none());
-    assert!(meta.column_byte_range(0, "missing").is_none());
-    assert!(meta.column_meta_by_name(1, "id").is_none());
-    assert!(meta.column_byte_range(1, "id").is_none());
-
-    // Dotted nested path fallback (e.g. "bbox.xmin")
-    let mut nested_meta = meta.clone();
-    nested_meta.leaves[0].path = vec!["bbox".into(), "xmin".into()];
-    assert!(nested_meta.column_meta_by_name(0, "bbox.xmin").is_some());
-    assert_eq!(
-        nested_meta.column_byte_range(0, "bbox.xmin"),
-        Some((start, end))
+    let decoded = crate::test_common::decode_leaves(&bytes, 0, &[id]).unwrap();
+    assert!(
+        matches!(decoded.column(id).unwrap().values(), TypedValues::Int64(v) if v == &[10, 20, 30])
     );
-    assert!(nested_meta.column_byte_range(0, "bbox.missing").is_none());
+    assert!(decoded.column(name).is_none());
+
+    assert_eq!(
+        file.leaf_index(&["missing"]).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        file.plan(1, &[id]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        file.plan(0, &[7]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
 }
 
 #[test]
 fn parquet_error_kind_classifies_every_variant() {
     let cases: &[(ParquetError, ErrorKind)] = &[
         (
-            ParquetError::Format("bad PAR1 magic".into()),
+            ParquetError::footer("bad PAR1 magic".into()),
             ErrorKind::Corrupt,
         ),
         (
-            ParquetError::Thrift("truncated varint".into()),
+            ParquetError::page_header("truncated varint".into()),
             ErrorKind::Corrupt,
         ),
         (
-            ParquetError::Codec("snappy decode failed".into()),
+            ParquetError::codec("snappy decode failed".into()),
             ErrorKind::Corrupt,
         ),
         (
-            ParquetError::Unsupported("LZ4_RAW".into()),
+            Unsupported::Codec("LZ4_RAW".into()).into(),
+            ErrorKind::Unsupported,
+        ),
+        (
+            Unsupported::FeatureDisabled("zstd").into(),
             ErrorKind::Unsupported,
         ),
         (
@@ -410,9 +414,24 @@ fn parquet_error_kind_classifies_every_variant() {
             },
             ErrorKind::NotFound,
         ),
+        (
+            ParquetError::InvalidInput("row group 9".into()),
+            ErrorKind::InvalidInput,
+        ),
+        (
+            MemoryError::too_large(10, 5).into(),
+            ErrorKind::LimitExceeded,
+        ),
+        (MemoryError::busy(10, 50).into(), ErrorKind::Busy),
+        (ParquetError::Cancelled, ErrorKind::Cancelled),
     ];
 
     for (err, expected) in cases {
         assert_eq!(err.kind(), *expected, "unexpected kind for {err:?}");
     }
+    assert_eq!(
+        ParquetError::page_header("x".into()).stage(),
+        Some(Stage::PageHeader)
+    );
+    assert_eq!(ParquetError::Cancelled.stage(), None);
 }

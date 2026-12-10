@@ -2,16 +2,16 @@
 
 use std::collections::HashMap;
 
-use crate::ParquetError;
 use crate::compact::{CompactReader, CompactType};
+use crate::{ByteRange, ParquetError, Unsupported};
 
 /// Magic bytes that open and close every Parquet file.
-pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
+pub(crate) const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 /// Maximum accepted Thrift footer (`FileMetaData`) length in bytes, applied by every metadata entry point.
 pub const MAX_FOOTER_METADATA_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum Parquet schema nesting depth below the root message element.
 pub const MAX_SCHEMA_DEPTH: usize = 128;
-/// Maximum aggregate bytes of materialized leaf schema paths (`LeafColumn::path`) per footer.
+/// Maximum aggregate bytes of materialized leaf schema paths ([`LeafColumn::path`]) per footer.
 ///
 /// Every leaf owns a copy of its full ancestor path, so a long shared ancestor name
 /// multiplies by the leaf count. The serialized footer cap does not bound that product;
@@ -23,11 +23,9 @@ pub const MAX_SCHEMA_PATH_BYTES: usize = 32 * 1024 * 1024;
 /// An empty row group serializes to a single byte, so the footer byte cap alone still
 /// permits tens of millions of entries (hundreds of MB of decoded metadata).
 pub const MAX_ROW_GROUPS: usize = 1 << 20;
-/// Suggested suffix length for a speculative 1-RTT footer read.
-pub const SPECULATIVE_FOOTER_BYTES: u64 = 65536;
 
 /// Parquet physical (storage) type of a leaf column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PhysicalType {
     /// Single-bit boolean.
     Boolean = 0,
@@ -58,25 +56,24 @@ impl PhysicalType {
             5 => Ok(Self::Double),
             6 => Ok(Self::ByteArray),
             7 => Ok(Self::FixedLenByteArray),
-            other => Err(ParquetError::Unsupported(format!(
-                "Parquet physical type {other}"
-            ))),
+            other => Err(Unsupported::Type(format!("physical type id {other}")).into()),
         }
     }
 }
 
 /// Page compression codec supported by this crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum CompressionCodec {
     /// No compression.
     Uncompressed = 0,
-    /// Snappy (raw block format).
+    /// Snappy (raw block format); needs the `snappy` feature.
     Snappy = 1,
-    /// Gzip (DEFLATE with gzip framing).
+    /// Gzip (DEFLATE with gzip framing); needs the `gzip` feature.
     Gzip = 2,
-    /// Brotli.
+    /// Brotli; needs the `brotli` feature.
     Brotli = 4,
-    /// Zstandard.
+    /// Zstandard; needs the `zstd` feature.
     Zstd = 6,
 }
 
@@ -99,9 +96,10 @@ impl CompressionCodec {
             2 => Ok(Self::Gzip),
             4 => Ok(Self::Brotli),
             6 => Ok(Self::Zstd),
-            other => Err(ParquetError::Unsupported(format!(
-                "Parquet compression codec {other}"
-            ))),
+            3 => Err(Unsupported::Codec("LZO".into()).into()),
+            5 => Err(Unsupported::Codec("LZ4".into()).into()),
+            7 => Err(Unsupported::Codec("LZ4_RAW".into()).into()),
+            other => Err(Unsupported::Codec(format!("id {other}")).into()),
         }
     }
 }
@@ -115,6 +113,7 @@ impl std::fmt::Display for CompressionCodec {
 impl std::str::FromStr for CompressionCodec {
     type Err = ParquetError;
 
+    /// Parse a case-insensitive codec name (`none` is accepted for `uncompressed`).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "uncompressed" | "none" => Ok(Self::Uncompressed),
@@ -122,15 +121,17 @@ impl std::str::FromStr for CompressionCodec {
             "gzip" => Ok(Self::Gzip),
             "brotli" => Ok(Self::Brotli),
             "zstd" => Ok(Self::Zstd),
-            _ => Err(ParquetError::Unsupported(format!(
-                "unknown Parquet compression codec '{s}' (expected one of: uncompressed, snappy, gzip, brotli, zstd)"
-            ))),
+            _ => Err(Unsupported::Codec(format!(
+                "'{s}' (expected one of: uncompressed, snappy, gzip, brotli, zstd)"
+            ))
+            .into()),
         }
     }
 }
 
 /// Parquet value or level encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Encoding {
     /// `PLAIN`: values stored back-to-back.
     Plain = 0,
@@ -161,15 +162,14 @@ impl Encoding {
             6 => Ok(Self::DeltaLengthByteArray),
             7 => Ok(Self::DeltaByteArray),
             8 => Ok(Self::RleDictionary),
-            other => Err(ParquetError::Unsupported(format!(
-                "Parquet encoding {other}"
-            ))),
+            9 => Err(Unsupported::Encoding("BYTE_STREAM_SPLIT".into()).into()),
+            other => Err(Unsupported::Encoding(format!("id {other}")).into()),
         }
     }
 }
 
 /// Schema field repetition.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Repetition {
     /// Exactly one value per parent.
     Required = 0,
@@ -185,7 +185,7 @@ impl Repetition {
             0 => Ok(Self::Required),
             1 => Ok(Self::Optional),
             2 => Ok(Self::Repeated),
-            other => Err(ParquetError::Thrift(format!(
+            other => Err(ParquetError::footer(format!(
                 "invalid Parquet repetition type {other}"
             ))),
         }
@@ -193,7 +193,7 @@ impl Repetition {
 }
 
 /// Time resolution of `TIME` / `TIMESTAMP` logical types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimeUnit {
     /// Milliseconds.
     Millis,
@@ -204,7 +204,8 @@ pub enum TimeUnit {
 }
 
 /// Parquet `LogicalType` annotation on a schema element.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LogicalType {
     /// UTF-8 string.
     String,
@@ -254,12 +255,12 @@ pub enum LogicalType {
     Uuid,
     /// IEEE-754 half-precision float.
     Float16,
-    /// Logical type this crate does not recognize, or no recognized annotation.
+    /// Logical type this crate does not recognize.
     Other,
 }
 
 /// Sort order that column statistics were computed with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColumnOrder {
     /// Statistics follow the type-defined order; min/max are usable.
     TypeDefinedOrder,
@@ -267,48 +268,119 @@ pub enum ColumnOrder {
     Undefined,
 }
 
-/// One element of the flattened, depth-first `FileMetaData.schema` list.
+/// One element of the flattened, depth-first schema list.
 #[derive(Debug, Clone)]
 pub struct SchemaElement {
-    /// Field name (the first element is the root message).
-    pub name: String,
-    /// Physical type; `None` for group elements.
-    pub physical_type: Option<PhysicalType>,
-    /// Byte width for `FIXED_LEN_BYTE_ARRAY`.
-    pub type_length: Option<i32>,
-    /// Repetition; `None` for the root (treated as required).
-    pub repetition: Option<Repetition>,
-    /// Number of child elements for groups.
-    pub num_children: Option<i32>,
-    /// Raw legacy `ConvertedType` value, if any.
-    pub converted_type: Option<i32>,
-    /// Logical type annotation, if any.
-    pub logical_type: Option<LogicalType>,
+    pub(crate) name: String,
+    pub(crate) physical_type: Option<PhysicalType>,
+    pub(crate) type_length: Option<i32>,
+    pub(crate) repetition: Option<Repetition>,
+    pub(crate) num_children: Option<i32>,
+    pub(crate) converted_type: Option<i32>,
+    pub(crate) logical_type: Option<LogicalType>,
 }
 
-/// Flattened leaf descriptor built from `FileMetaData.schema`, tracking exact repetition and
-/// definition depths so nested STRUCT / MAP / LIST columns decode cleanly row-by-row.
+impl SchemaElement {
+    /// Field name (the first element is the root message).
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Physical type; `None` for group elements.
+    pub fn physical_type(&self) -> Option<PhysicalType> {
+        self.physical_type
+    }
+
+    /// Byte width for `FIXED_LEN_BYTE_ARRAY`.
+    pub fn type_length(&self) -> Option<i32> {
+        self.type_length
+    }
+
+    /// Repetition; `None` for the root (treated as required).
+    pub fn repetition(&self) -> Option<Repetition> {
+        self.repetition
+    }
+
+    /// Number of child elements for groups.
+    pub fn num_children(&self) -> Option<i32> {
+        self.num_children
+    }
+
+    /// Raw legacy `ConvertedType` value, if any.
+    pub fn converted_type(&self) -> Option<i32> {
+        self.converted_type
+    }
+
+    /// Logical type annotation, if any.
+    pub fn logical_type(&self) -> Option<LogicalType> {
+        self.logical_type
+    }
+}
+
+/// Flattened leaf descriptor built from the schema, tracking exact repetition and definition
+/// depths so nested STRUCT / MAP / LIST columns decode cleanly row-by-row.
 #[derive(Debug, Clone)]
 pub struct LeafColumn {
-    /// Zero-based index among leaf columns; matches the column chunk index in each row group.
-    pub leaf_index: usize,
-    /// Full schema path from below the root to this leaf.
-    pub path: Vec<String>,
-    /// Physical storage type.
-    pub physical_type: PhysicalType,
-    /// Byte width for `FIXED_LEN_BYTE_ARRAY`.
-    pub type_length: Option<i32>,
-    /// Maximum definition level (number of optional/repeated ancestors, inclusive).
-    pub max_def_level: u16,
-    /// Maximum repetition level (number of repeated ancestors, inclusive).
-    pub max_rep_level: u16,
-    /// Raw legacy `ConvertedType` value, if any.
-    pub converted_type: Option<i32>,
-    /// Logical type annotation, if any.
-    pub logical_type: Option<LogicalType>,
+    pub(crate) leaf_index: usize,
+    pub(crate) path: Vec<String>,
+    pub(crate) physical_type: PhysicalType,
+    pub(crate) type_length: Option<i32>,
+    pub(crate) max_def_level: u16,
+    pub(crate) max_rep_level: u16,
+    pub(crate) converted_type: Option<i32>,
+    pub(crate) logical_type: Option<LogicalType>,
 }
 
 impl LeafColumn {
+    /// Zero-based index among leaf columns; matches the column chunk index in each row group.
+    pub fn leaf_index(&self) -> usize {
+        self.leaf_index
+    }
+
+    /// Full schema path from below the root to this leaf.
+    pub fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    /// Physical storage type.
+    pub fn physical_type(&self) -> PhysicalType {
+        self.physical_type
+    }
+
+    /// Byte width for `FIXED_LEN_BYTE_ARRAY`.
+    pub fn type_length(&self) -> Option<i32> {
+        self.type_length
+    }
+
+    /// Maximum definition level (number of optional/repeated ancestors, inclusive).
+    pub fn max_def_level(&self) -> u16 {
+        self.max_def_level
+    }
+
+    /// Maximum repetition level (number of repeated ancestors, inclusive).
+    pub fn max_rep_level(&self) -> u16 {
+        self.max_rep_level
+    }
+
+    /// Returns `true` when this leaf has a repeated ancestor or is itself repeated.
+    pub fn is_repeated(&self) -> bool {
+        self.max_rep_level > 0
+    }
+
+    /// Raw legacy `ConvertedType` value, if any.
+    pub fn converted_type(&self) -> Option<i32> {
+        self.converted_type
+    }
+
+    /// Logical type annotation, if any.
+    pub fn logical_type(&self) -> Option<LogicalType> {
+        self.logical_type
+    }
+
+    pub(crate) fn path_matches(&self, path: &[&str]) -> bool {
+        self.path.len() == path.len() && self.path.iter().zip(path).all(|(a, b)| a == b)
+    }
+
     /// Returns `(TimeUnit, is_adjusted_to_utc)` when this column is a Parquet `TIMESTAMP`.
     pub fn timestamp_unit(&self) -> Option<(TimeUnit, bool)> {
         if let Some(LogicalType::Timestamp {
@@ -356,35 +428,82 @@ impl LeafColumn {
     }
 }
 
+/// Plain-encoded column-chunk bounds, labelled by which Thrift fields they came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bounds<'a> {
+    /// No complete min/max pair was recorded.
+    Missing,
+    /// Deprecated `Statistics.min`/`max` (fields 2/1), whose sort order is writer-defined.
+    /// Never use these for pruning.
+    Legacy {
+        /// Plain-encoded minimum.
+        min: &'a [u8],
+        /// Plain-encoded maximum.
+        max: &'a [u8],
+    },
+    /// `Statistics.min_value`/`max_value` (fields 6/5).
+    Exact {
+        /// Plain-encoded minimum.
+        min: &'a [u8],
+        /// Plain-encoded maximum.
+        max: &'a [u8],
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) enum StoredBounds {
+    #[default]
+    Missing,
+    Legacy(Vec<u8>, Vec<u8>),
+    Exact(Vec<u8>, Vec<u8>),
+}
+
 /// Column-chunk statistics from Thrift `Statistics`.
 #[derive(Debug, Clone, Default)]
 pub struct ColumnStats {
-    /// Plain-encoded minimum value.
-    pub min_value: Option<Vec<u8>>,
-    /// Plain-encoded maximum value.
-    pub max_value: Option<Vec<u8>>,
-    /// Number of null values, when recorded.
-    pub null_count: Option<i64>,
-    /// Count of NaN values in the column chunk (Parquet Thrift `Statistics.nan_count`, field 9).
-    /// Only present for floating-point columns; per PARQUET-2249, `None` means NaNs may be present.
-    pub nan_count: Option<i64>,
-    /// True when `min_value` or `max_value` fell back to deprecated v1 `Statistics.min`/`max`
-    /// (Thrift fields 2/1) rather than v2 `min_value`/`max_value` (fields 6/5).
-    pub is_legacy_min_max: bool,
+    pub(crate) bounds: StoredBounds,
+    pub(crate) null_count: Option<u64>,
+    pub(crate) nan_count: Option<u64>,
 }
 
 impl ColumnStats {
-    /// Decode signed `i64` bounds (`INT32`, `INT64`, `DATE`, `TIMESTAMP`) when `min_value`/`max_value`
-    /// and `ColumnOrder::TypeDefinedOrder` guarantee valid ordering.
+    /// Min/max bounds and the Thrift fields they came from.
+    pub fn bounds(&self) -> Bounds<'_> {
+        match &self.bounds {
+            StoredBounds::Missing => Bounds::Missing,
+            StoredBounds::Legacy(min, max) => Bounds::Legacy { min, max },
+            StoredBounds::Exact(min, max) => Bounds::Exact { min, max },
+        }
+    }
+
+    /// Number of null values, when recorded (negative counts are treated as unrecorded).
+    pub fn null_count(&self) -> Option<u64> {
+        self.null_count
+    }
+
+    /// Count of NaN values (Thrift `Statistics.nan_count`). Per PARQUET-2249, `None` means NaNs
+    /// may be present.
+    pub fn nan_count(&self) -> Option<u64> {
+        self.nan_count
+    }
+
+    fn exact(&self, order: ColumnOrder) -> Option<(&[u8], &[u8])> {
+        match (self.bounds(), order) {
+            (Bounds::Exact { min, max }, ColumnOrder::TypeDefinedOrder) => Some((min, max)),
+            _ => None,
+        }
+    }
+
+    /// Decode signed `i64` bounds (`INT32`, `INT64`, `DATE`, `TIMESTAMP`) when exact bounds and
+    /// `ColumnOrder::TypeDefinedOrder` guarantee valid ordering.
     pub fn min_max_i64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(i64, i64)> {
-        if self.is_legacy_min_max || order != ColumnOrder::TypeDefinedOrder || leaf.is_decimal() {
+        if leaf.is_decimal() {
             return None;
         }
-        let min_b = self.min_value.as_deref()?;
-        let max_b = self.max_value.as_deref()?;
+        let (min_b, max_b) = self.exact(order)?;
         let decode = |raw: &[u8]| -> Option<i64> {
             match leaf.physical_type {
-                PhysicalType::Int32 if raw.len() == 4 => {
+                PhysicalType::Int32 => {
                     let b: [u8; 4] = raw.try_into().ok()?;
                     if leaf.is_unsigned_int() {
                         Some(u32::from_le_bytes(b) as i64)
@@ -392,7 +511,7 @@ impl ColumnStats {
                         Some(i32::from_le_bytes(b) as i64)
                     }
                 }
-                PhysicalType::Int64 if raw.len() == 8 => {
+                PhysicalType::Int64 => {
                     let b: [u8; 8] = raw.try_into().ok()?;
                     if leaf.is_unsigned_int() {
                         i64::try_from(u64::from_le_bytes(b)).ok()
@@ -408,22 +527,14 @@ impl ColumnStats {
         (lo <= hi).then_some((lo, hi))
     }
 
-    /// Decode finite IEEE-754 `f64` bounds (`FLOAT`, `DOUBLE`) when `min_value`/`max_value` and
+    /// Decode finite IEEE-754 `f64` bounds (`FLOAT`, `DOUBLE`) when exact bounds and
     /// `ColumnOrder::TypeDefinedOrder` guarantee valid ordering and neither bound is `NaN`/infinite.
     pub fn min_max_f64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(f64, f64)> {
-        if self.is_legacy_min_max || order != ColumnOrder::TypeDefinedOrder {
-            return None;
-        }
-        let min_b = self.min_value.as_deref()?;
-        let max_b = self.max_value.as_deref()?;
+        let (min_b, max_b) = self.exact(order)?;
         let decode = |raw: &[u8]| -> Option<f64> {
             match leaf.physical_type {
-                PhysicalType::Float if raw.len() == 4 => {
-                    Some(f32::from_le_bytes(raw.try_into().ok()?) as f64)
-                }
-                PhysicalType::Double if raw.len() == 8 => {
-                    Some(f64::from_le_bytes(raw.try_into().ok()?))
-                }
+                PhysicalType::Float => Some(f32::from_le_bytes(raw.try_into().ok()?) as f64),
+                PhysicalType::Double => Some(f64::from_le_bytes(raw.try_into().ok()?)),
                 _ => None,
             }
         };
@@ -432,74 +543,103 @@ impl ColumnStats {
         (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
     }
 
-    /// Decode UTF-8 string bounds (`BYTE_ARRAY`) only when `min_value`/`max_value` and explicit
+    /// Decode UTF-8 string bounds (`BYTE_ARRAY`) only when exact bounds and explicit
     /// `ColumnOrder::TypeDefinedOrder` guarantee valid UTF-8 lexicographic ordering.
     pub fn min_max_str(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(&str, &str)> {
-        if self.is_legacy_min_max
-            || order != ColumnOrder::TypeDefinedOrder
-            || leaf.physical_type != PhysicalType::ByteArray
-        {
+        if leaf.physical_type != PhysicalType::ByteArray {
             return None;
         }
-        let lo = std::str::from_utf8(self.min_value.as_deref()?).ok()?;
-        let hi = std::str::from_utf8(self.max_value.as_deref()?).ok()?;
+        let (min_b, max_b) = self.exact(order)?;
+        let lo = std::str::from_utf8(min_b).ok()?;
+        let hi = std::str::from_utf8(max_b).ok()?;
         (lo <= hi).then_some((lo, hi))
     }
 
-    /// Decode `BOOLEAN` bounds when `min_value`/`max_value` and `ColumnOrder::TypeDefinedOrder`
-    /// guarantee valid ordering.
+    /// Decode `BOOLEAN` bounds when exact bounds and `ColumnOrder::TypeDefinedOrder` guarantee
+    /// valid ordering.
     pub fn min_max_bool(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(bool, bool)> {
-        if self.is_legacy_min_max
-            || order != ColumnOrder::TypeDefinedOrder
-            || leaf.physical_type != PhysicalType::Boolean
-        {
+        if leaf.physical_type != PhysicalType::Boolean {
             return None;
         }
-        let min_b = self.min_value.as_deref()?;
-        let max_b = self.max_value.as_deref()?;
-        if min_b.len() != 1 || max_b.len() != 1 {
+        let (&[lo], &[hi]) = self.exact(order)? else {
             return None;
-        }
-        let lo = min_b[0] != 0;
-        let hi = max_b[0] != 0;
+        };
+        let (lo, hi) = (lo != 0, hi != 0);
         (lo <= hi).then_some((lo, hi))
     }
 }
 
 /// Per-chunk column metadata (Thrift `ColumnMetaData`).
+///
+/// Counts, sizes and offsets are validated non-negative when the footer is parsed.
 #[derive(Debug, Clone)]
 pub struct ColumnMetaData {
-    /// Physical type of the column.
-    pub physical_type: PhysicalType,
-    /// Encodings used across this chunk's pages.
-    pub encodings: Vec<Encoding>,
-    /// Schema path of the column.
-    pub path_in_schema: Vec<String>,
-    /// Page compression codec.
-    pub codec: CompressionCodec,
-    /// Number of level entries (values including nulls) in the chunk.
-    pub num_values: i64,
-    /// Total uncompressed bytes of all pages, including headers.
-    pub total_uncompressed_size: i64,
-    /// Total compressed bytes of all pages, including headers.
-    pub total_compressed_size: i64,
-    /// File offset of the first data page.
-    pub data_page_offset: i64,
-    /// File offset of the index page, if any.
-    pub index_page_offset: Option<i64>,
-    /// File offset of the dictionary page, if any.
-    pub dictionary_page_offset: Option<i64>,
-    /// Chunk statistics, if any.
-    pub statistics: Option<ColumnStats>,
+    pub(crate) physical_type: PhysicalType,
+    pub(crate) encodings: Vec<Encoding>,
+    pub(crate) path_in_schema: Vec<String>,
+    pub(crate) codec: CompressionCodec,
+    pub(crate) num_values: u64,
+    pub(crate) total_uncompressed_size: u64,
+    pub(crate) total_compressed_size: u64,
+    pub(crate) data_page_offset: u64,
+    pub(crate) dictionary_page_offset: Option<u64>,
+    pub(crate) statistics: Option<ColumnStats>,
 }
 
 impl ColumnMetaData {
-    /// Validate and return the half-open [`crate::ByteRange`] needed to read all pages
-    /// (dictionary + data) of this column chunk within `file_size`.
-    ///
-    /// Rejects negative page offsets, negative compressed sizes, arithmetic overflow,
-    /// and byte ranges extending past `file_size`.
-    pub fn checked_byte_range(&self, file_size: u64) -> Result<crate::ByteRange, ParquetError> {
+    /// Physical type of the column.
+    pub fn physical_type(&self) -> PhysicalType {
+        self.physical_type
+    }
+
+    /// Encodings used across this chunk's pages.
+    pub fn encodings(&self) -> &[Encoding] {
+        &self.encodings
+    }
+
+    /// Schema path of the column.
+    pub fn path_in_schema(&self) -> &[String] {
+        &self.path_in_schema
+    }
+
+    /// Page compression codec.
+    pub fn codec(&self) -> CompressionCodec {
+        self.codec
+    }
+
+    /// Number of level entries (values including nulls) in the chunk.
+    pub fn num_values(&self) -> u64 {
+        self.num_values
+    }
+
+    /// Total uncompressed bytes of all pages, including headers.
+    pub fn total_uncompressed_size(&self) -> u64 {
+        self.total_uncompressed_size
+    }
+
+    /// Total compressed bytes of all pages, including headers.
+    pub fn total_compressed_size(&self) -> u64 {
+        self.total_compressed_size
+    }
+
+    /// File offset of the first data page.
+    pub fn data_page_offset(&self) -> u64 {
+        self.data_page_offset
+    }
+
+    /// File offset of the dictionary page, if any.
+    pub fn dictionary_page_offset(&self) -> Option<u64> {
+        self.dictionary_page_offset
+    }
+
+    /// Chunk statistics, if any.
+    pub fn statistics(&self) -> Option<&ColumnStats> {
+        self.statistics.as_ref()
+    }
+
+    /// Validate and return the half-open range covering all pages (dictionary + data) of this
+    /// column chunk within `file_len`.
+    pub(crate) fn byte_range(&self, file_len: u64) -> Result<ByteRange, ParquetError> {
         let col_label = || {
             if self.path_in_schema.is_empty() {
                 String::new()
@@ -507,157 +647,149 @@ impl ColumnMetaData {
                 format!(" for '{}'", self.path_in_schema.join("."))
             }
         };
-        if self.data_page_offset < 0 || self.total_compressed_size < 0 {
-            return Err(ParquetError::Format(format!(
-                "negative Parquet column offset or compressed size{}",
-                col_label()
-            )));
-        }
-        let data_off = self.data_page_offset as u64;
-        let len = self.total_compressed_size as u64;
+        let data_off = self.data_page_offset;
+        let len = self.total_compressed_size;
         let mut start = data_off;
         if let Some(dict_off) = self.dictionary_page_offset {
-            if dict_off < 0 {
-                return Err(ParquetError::Format(format!(
-                    "negative Parquet dictionary page offset{}",
+            if len > 0 && dict_off >= data_off {
+                return Err(ParquetError::plan(format!(
+                    "Parquet dictionary page offset {dict_off} does not precede data page offset {data_off}{}",
                     col_label()
                 )));
             }
-            let dict_u64 = dict_off as u64;
-            if len > 0 && dict_u64 >= data_off {
-                return Err(ParquetError::Format(format!(
-                    "Parquet dictionary page offset {dict_u64} does not precede data page offset {data_off}{}",
-                    col_label()
-                )));
-            }
-            if dict_off > 0 && dict_u64 < start {
-                start = dict_u64;
+            if dict_off > 0 && dict_off < start {
+                start = dict_off;
             }
         }
-        let range = crate::ByteRange::from_offset_len(start, len).ok_or_else(|| {
-            ParquetError::Format(format!("Parquet column byte range overflow{}", col_label()))
+        let range = ByteRange::from_offset_len(start, len).ok_or_else(|| {
+            ParquetError::plan(format!("Parquet column byte range overflow{}", col_label()))
         })?;
-        if range.end > file_size {
-            return Err(ParquetError::Format(format!(
-                "Parquet column{} byte range {}..{} exceeds file length {file_size}",
+        if range.end() > file_len {
+            return Err(ParquetError::plan(format!(
+                "Parquet column{} byte range {}..{} exceeds file length {file_len}",
                 col_label(),
-                range.start,
-                range.end
+                range.start(),
+                range.end()
             )));
         }
-        if len > 0 && (data_off < range.start || data_off >= range.end) {
-            return Err(ParquetError::Format(format!(
+        if len > 0 && (data_off < range.start() || data_off >= range.end()) {
+            return Err(ParquetError::plan(format!(
                 "Parquet data page offset {data_off} outside column byte range {}..{}{}",
-                range.start,
-                range.end,
+                range.start(),
+                range.end(),
                 col_label()
             )));
         }
         Ok(range)
-    }
-
-    /// Half-open byte span `(start, end)` (`[start, end)`) needed to read all pages
-    /// (dictionary + data) of this column chunk.
-    ///
-    /// Delegates to [`Self::checked_byte_range`] so negative offsets, overflow, and out-of-bounds
-    /// ranges past `file_size` are rejected consistently. Prefer [`Self::checked_byte_range`] for
-    /// a typed [`crate::ByteRange`].
-    pub fn byte_range(&self, file_size: u64) -> Result<(u64, u64), ParquetError> {
-        let range = self.checked_byte_range(file_size)?;
-        Ok((range.start, range.end))
     }
 }
 
 /// One column chunk within a row group (Thrift `ColumnChunk`).
 #[derive(Debug, Clone)]
 pub struct ColumnChunkMetaData {
+    pub(crate) file_path: Option<String>,
+    pub(crate) meta_data: Option<ColumnMetaData>,
+}
+
+impl ColumnChunkMetaData {
     /// External file holding the chunk; `None` means this file.
-    pub file_path: Option<String>,
-    /// Deprecated offset of the chunk's `ColumnMetaData`.
-    pub file_offset: i64,
+    pub fn file_path(&self) -> Option<&str> {
+        self.file_path.as_deref()
+    }
+
     /// Inline column metadata, when present.
-    pub meta_data: Option<ColumnMetaData>,
+    pub fn meta_data(&self) -> Option<&ColumnMetaData> {
+        self.meta_data.as_ref()
+    }
 }
 
 /// Row-group metadata (Thrift `RowGroup`).
 #[derive(Debug, Clone)]
 pub struct RowGroupMetaData {
+    pub(crate) columns: Vec<ColumnChunkMetaData>,
+    pub(crate) total_byte_size: u64,
+    pub(crate) num_rows: u64,
+}
+
+impl RowGroupMetaData {
     /// Column chunks, one per leaf column in schema order.
-    pub columns: Vec<ColumnChunkMetaData>,
+    pub fn columns(&self) -> &[ColumnChunkMetaData] {
+        &self.columns
+    }
+
+    /// Inline [`ColumnMetaData`] for leaf `leaf_index`, if present.
+    pub fn column(&self, leaf_index: usize) -> Option<&ColumnMetaData> {
+        self.columns.get(leaf_index)?.meta_data.as_ref()
+    }
+
     /// Total uncompressed byte size of all column data.
-    pub total_byte_size: i64,
+    pub fn total_byte_size(&self) -> u64 {
+        self.total_byte_size
+    }
+
     /// Number of rows in this row group.
-    pub num_rows: i64,
+    pub fn num_rows(&self) -> u64 {
+        self.num_rows
+    }
 }
 
 /// Parsed Parquet footer (Thrift `FileMetaData`) plus derived leaf descriptors.
 #[derive(Debug, Clone)]
 pub struct FileMetaData {
-    /// Format version written by the producer.
-    pub version: i32,
-    /// Flattened depth-first schema, root first.
-    pub schema: Vec<SchemaElement>,
-    /// Leaf columns derived from `schema`, in column-chunk order.
-    pub leaves: Vec<LeafColumn>,
-    /// Total number of rows in the file.
-    pub num_rows: i64,
-    /// Row groups in file order.
-    pub row_groups: Vec<RowGroupMetaData>,
-    /// Footer key/value metadata (entries with no value are dropped).
-    pub key_value_metadata: HashMap<String, String>,
-    /// Per-leaf statistics sort orders; empty when the writer omitted them.
-    pub column_orders: Vec<ColumnOrder>,
+    pub(crate) version: i32,
+    pub(crate) schema: Vec<SchemaElement>,
+    pub(crate) leaves: Vec<LeafColumn>,
+    pub(crate) num_rows: u64,
+    pub(crate) row_groups: Vec<RowGroupMetaData>,
+    pub(crate) key_value_metadata: HashMap<String, String>,
+    pub(crate) column_orders: Vec<ColumnOrder>,
 }
 
 impl FileMetaData {
+    /// Format version written by the producer.
+    pub fn version(&self) -> i32 {
+        self.version
+    }
+
+    /// Flattened depth-first schema, root first.
+    pub fn schema(&self) -> &[SchemaElement] {
+        &self.schema
+    }
+
+    /// Leaf columns derived from the schema, in column-chunk order.
+    pub fn leaves(&self) -> &[LeafColumn] {
+        &self.leaves
+    }
+
+    /// Total number of rows in the file.
+    pub fn num_rows(&self) -> u64 {
+        self.num_rows
+    }
+
+    /// Row groups in file order.
+    pub fn row_groups(&self) -> &[RowGroupMetaData] {
+        &self.row_groups
+    }
+
+    /// Footer key/value metadata (entries with no value are dropped).
+    pub fn key_value_metadata(&self) -> &HashMap<String, String> {
+        &self.key_value_metadata
+    }
+
+    /// Per-leaf statistics sort orders as written; empty when the writer omitted them.
+    /// Prefer [`Self::column_order`].
+    pub fn column_orders(&self) -> &[ColumnOrder] {
+        &self.column_orders
+    }
+
     /// Find the leaf column whose full schema path equals `path`.
     pub fn leaf_by_path(&self, path: &[&str]) -> Option<&LeafColumn> {
-        self.leaves.iter().find(|leaf| {
-            leaf.path.len() == path.len() && leaf.path.iter().zip(path).all(|(a, b)| a == b)
-        })
+        self.leaves.iter().find(|leaf| leaf.path_matches(path))
     }
 
-    fn leaf_by_name(&self, name: &str) -> Option<&LeafColumn> {
-        if let Some(leaf) = self.leaf_by_path(&[name]) {
-            return Some(leaf);
-        }
-        if name.contains('.') {
-            let parts: Vec<&str> = name.split('.').collect();
-            return self.leaf_by_path(&parts);
-        }
-        None
-    }
-
-    /// Look up the [`ColumnMetaData`] for column `name` in row group `rg_idx`.
-    ///
-    /// Matches flat column names (e.g. `"id"`) directly and falls back to dot-separated nested
-    /// paths (e.g. `"bbox.xmin"`). Returns `None` if `rg_idx` is out of range, no leaf matches
-    /// `name`, or the column chunk has no inline `ColumnMetaData`.
-    pub fn column_meta_by_name(&self, rg_idx: usize, name: &str) -> Option<&ColumnMetaData> {
-        let leaf = self.leaf_by_name(name)?;
-        self.row_groups
-            .get(rg_idx)?
-            .columns
-            .get(leaf.leaf_index)?
-            .meta_data
-            .as_ref()
-    }
-
-    /// Return the `[start, end)` byte range needed to read all pages (dictionary + data) of
-    /// column `name` in row group `rg_idx`.
-    ///
-    /// Matches flat column names (e.g. `"id"`) directly and falls back to dot-separated nested
-    /// paths (e.g. `"bbox.xmin"`). Returns `None` if the row group or column is missing or its
-    /// offset/length metadata is invalid.
-    pub fn column_byte_range(&self, rg_idx: usize, name: &str) -> Option<(u64, u64)> {
-        self.column_meta_by_name(rg_idx, name)?
-            .byte_range(u64::MAX)
-            .ok()
-    }
-
-    /// Resolve effective [`ColumnOrder`] for `leaf_index`, honoring `FileMetaData.column_orders`
+    /// Resolve effective [`ColumnOrder`] for `leaf_index`, honoring the footer `column_orders`
     /// when present and conservatively treating `BYTE_ARRAY`/`INT96`/`FIXED_LEN_BYTE_ARRAY` as
-    /// `Undefined` when `column_orders` was omitted by the writer.
+    /// `Undefined` when the writer omitted them.
     pub fn column_order(&self, leaf_index: usize) -> ColumnOrder {
         if !self.column_orders.is_empty() {
             return self
@@ -681,23 +813,17 @@ impl FileMetaData {
 
 /// Outcome of inspecting a suffix tail of a Parquet file.
 #[derive(Debug)]
-pub enum FooterParse {
+pub(crate) enum FooterParse {
     /// The tail contained the whole footer, which parsed successfully.
     Complete(FileMetaData),
-    /// The footer starts before the tail; fetch exactly `length` bytes at `offset` and pass
-    /// them to [`parse_file_metadata`].
-    NeedBytes {
-        /// Absolute file offset where the Thrift footer begins.
-        offset: u64,
-        /// Thrift footer length in bytes.
-        length: u64,
-    },
+    /// The Thrift footer starts before the tail; fetch exactly this range.
+    NeedBytes(ByteRange),
 }
 
 /// Shared footer-size limit applied by every metadata entry point.
 fn check_footer_len(meta_len: usize) -> Result<(), ParquetError> {
     if meta_len == 0 || meta_len > MAX_FOOTER_METADATA_BYTES {
-        return Err(ParquetError::Format(format!(
+        return Err(ParquetError::footer(format!(
             "invalid Parquet footer length {meta_len} bytes"
         )));
     }
@@ -707,57 +833,68 @@ fn check_footer_len(meta_len: usize) -> Result<(), ParquetError> {
 /// Validate that a fetched footer buffer is exactly the `expected` length requested.
 pub(crate) fn check_fetched_footer_len(actual: usize, expected: u64) -> Result<(), ParquetError> {
     if actual as u64 != expected {
-        return Err(ParquetError::Format(format!(
+        return Err(ParquetError::footer(format!(
             "fetched Parquet footer is {actual} bytes, expected exactly {expected}"
         )));
     }
     Ok(())
 }
 
-/// Parse a Parquet `FileMetaData` from a suffix slice `tail` ending at `file_size`.
-pub fn parse_footer_from_tail(tail: &[u8], file_size: u64) -> Result<FooterParse, ParquetError> {
-    if file_size < 12 {
-        return Err(ParquetError::Format(format!(
-            "Parquet file too small ({file_size} bytes)"
+/// Parse a Parquet `FileMetaData` from a suffix slice `tail` ending at `file_len`.
+pub(crate) fn parse_footer_from_tail(
+    tail: &[u8],
+    file_len: u64,
+) -> Result<FooterParse, ParquetError> {
+    if file_len < 12 {
+        return Err(ParquetError::footer(format!(
+            "Parquet file too small ({file_len} bytes)"
         )));
     }
-    if tail.len() < 8 {
-        return Err(ParquetError::Format("Parquet tail buffer < 8 bytes".into()));
+    if tail.len() as u64 > file_len {
+        return Err(ParquetError::invalid(format!(
+            "tail of {} bytes is longer than the {file_len}-byte file",
+            tail.len()
+        )));
     }
-    if &tail[tail.len() - 4..] != PARQUET_MAGIC {
-        return Err(ParquetError::Format(
+    let Some((&len_bytes, magic)) = tail
+        .len()
+        .checked_sub(8)
+        .and_then(|at| tail[at..].split_first_chunk::<4>())
+    else {
+        return Err(ParquetError::footer("Parquet tail buffer < 8 bytes".into()));
+    };
+    if magic != PARQUET_MAGIC {
+        return Err(ParquetError::footer(
             "missing trailing PAR1 magic bytes".into(),
         ));
     }
-    let len_bytes: [u8; 4] = tail[tail.len() - 8..tail.len() - 4]
-        .try_into()
-        .map_err(|_| ParquetError::Format("Parquet tail buffer < 8 bytes".into()))?;
     let meta_len = u32::from_le_bytes(len_bytes) as usize;
     check_footer_len(meta_len)?;
-    let needed_tail = meta_len
-        .checked_add(8)
-        .ok_or_else(|| ParquetError::Format("footer length overflow".into()))?;
-    if (needed_tail as u64) > file_size {
-        return Err(ParquetError::Format(format!(
-            "Parquet footer length {needed_tail} exceeds file size {file_size}"
+    let needed_tail = meta_len + 8;
+    if (needed_tail as u64) > file_len {
+        return Err(ParquetError::footer(format!(
+            "Parquet footer length {needed_tail} exceeds file size {file_len}"
         )));
     }
     if tail.len() < needed_tail {
-        return Ok(FooterParse::NeedBytes {
-            offset: file_size - needed_tail as u64,
-            length: meta_len as u64,
-        });
+        let range = ByteRange::from_offset_len(file_len - needed_tail as u64, meta_len as u64)
+            .ok_or_else(|| ParquetError::footer("footer range overflow".into()))?;
+        return Ok(FooterParse::NeedBytes(range));
     }
     let meta_slice = &tail[tail.len() - needed_tail..tail.len() - 8];
     let meta = parse_file_metadata(meta_slice)?;
     Ok(FooterParse::Complete(meta))
 }
 
+fn non_negative(v: i64, what: &str) -> Result<u64, ParquetError> {
+    u64::try_from(v).map_err(|_| ParquetError::footer(format!("negative Parquet {what}: {v}")))
+}
+
 /// Parse a Thrift-encoded Parquet `FileMetaData` (the footer body without length or magic).
 ///
 /// Rejects inputs larger than [`MAX_FOOTER_METADATA_BYTES`], the same limit
-/// [`parse_footer_from_tail`] enforces on the declared footer length.
-pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
+/// `parse_footer_from_tail` enforces on the declared footer length.
+pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
     check_footer_len(bytes.len())?;
     let mut r = CompactReader::new(bytes);
     let mut version = 0i32;
@@ -774,7 +911,7 @@ pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
             (2, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct {
-                    return Err(ParquetError::Thrift(
+                    return Err(ParquetError::footer(
                         "schema list must contain structs".into(),
                     ));
                 }
@@ -787,12 +924,12 @@ pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
             (4, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct {
-                    return Err(ParquetError::Thrift(
+                    return Err(ParquetError::footer(
                         "row_groups must contain structs".into(),
                     ));
                 }
                 if count > MAX_ROW_GROUPS {
-                    return Err(ParquetError::Thrift(format!(
+                    return Err(ParquetError::footer(format!(
                         "row group count {count} exceeds limit {MAX_ROW_GROUPS}"
                     )));
                 }
@@ -804,7 +941,7 @@ pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
             (5, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct {
-                    return Err(ParquetError::Thrift(
+                    return Err(ParquetError::footer(
                         "key_value_metadata must contain structs".into(),
                     ));
                 }
@@ -818,7 +955,7 @@ pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
             (7, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct {
-                    return Err(ParquetError::Thrift(
+                    return Err(ParquetError::footer(
                         "column_orders must contain structs".into(),
                     ));
                 }
@@ -836,7 +973,7 @@ pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
         version,
         schema,
         leaves,
-        num_rows,
+        num_rows: non_negative(num_rows, "file num_rows")?,
         row_groups,
         key_value_metadata: kv,
         column_orders,
@@ -1048,7 +1185,7 @@ fn read_row_group(r: &mut CompactReader<'_>) -> Result<RowGroupMetaData, Parquet
             (1, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct {
-                    return Err(ParquetError::Thrift("columns must contain structs".into()));
+                    return Err(ParquetError::footer("columns must contain structs".into()));
                 }
                 columns.reserve(count.min(4096));
                 for _ in 0..count {
@@ -1063,27 +1200,24 @@ fn read_row_group(r: &mut CompactReader<'_>) -> Result<RowGroupMetaData, Parquet
 
     Ok(RowGroupMetaData {
         columns,
-        total_byte_size,
-        num_rows,
+        total_byte_size: non_negative(total_byte_size, "row group total_byte_size")?,
+        num_rows: non_negative(num_rows, "row group num_rows")?,
     })
 }
 
 fn read_column_chunk(r: &mut CompactReader<'_>) -> Result<ColumnChunkMetaData, ParquetError> {
     let mut last = 0i16;
     let mut file_path = None;
-    let mut file_offset = 0i64;
     let mut meta_data = None;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::Binary) => file_path = Some(r.read_string()?),
-            (2, CompactType::I64) => file_offset = r.read_i64()?,
             (3, CompactType::Struct) => meta_data = Some(read_column_metadata(r)?),
             (_, w) => r.skip_value(w)?,
         }
     }
     Ok(ColumnChunkMetaData {
         file_path,
-        file_offset,
         meta_data,
     })
 }
@@ -1098,7 +1232,6 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
     let mut total_uncompressed_size = 0i64;
     let mut total_compressed_size = 0i64;
     let mut data_page_offset = 0i64;
-    let mut index_page_offset = None;
     let mut dictionary_page_offset = None;
     let mut statistics = None;
 
@@ -1108,7 +1241,7 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
             (2, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::I32 {
-                    return Err(ParquetError::Thrift("encodings list must be I32".into()));
+                    return Err(ParquetError::footer("encodings list must be I32".into()));
                 }
                 for _ in 0..count {
                     encodings.push(Encoding::from_i32(r.read_i32()?)?);
@@ -1117,7 +1250,7 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
             (3, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Binary {
-                    return Err(ParquetError::Thrift("path_in_schema must be Binary".into()));
+                    return Err(ParquetError::footer("path_in_schema must be Binary".into()));
                 }
                 for _ in 0..count {
                     path_in_schema.push(r.read_string()?);
@@ -1128,7 +1261,6 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
             (6, CompactType::I64) => total_uncompressed_size = r.read_i64()?,
             (7, CompactType::I64) => total_compressed_size = r.read_i64()?,
             (9, CompactType::I64) => data_page_offset = r.read_i64()?,
-            (10, CompactType::I64) => index_page_offset = Some(r.read_i64()?),
             (11, CompactType::I64) => dictionary_page_offset = Some(r.read_i64()?),
             (12, CompactType::Struct) => statistics = Some(read_statistics(r)?),
             (_, w) => r.skip_value(w)?,
@@ -1140,12 +1272,13 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
         encodings,
         path_in_schema,
         codec,
-        num_values,
-        total_uncompressed_size,
-        total_compressed_size,
-        data_page_offset,
-        index_page_offset,
-        dictionary_page_offset,
+        num_values: non_negative(num_values, "column num_values")?,
+        total_uncompressed_size: non_negative(total_uncompressed_size, "uncompressed column size")?,
+        total_compressed_size: non_negative(total_compressed_size, "compressed column size")?,
+        data_page_offset: non_negative(data_page_offset, "data page offset")?,
+        dictionary_page_offset: dictionary_page_offset
+            .map(|o| non_negative(o, "dictionary page offset"))
+            .transpose()?,
         statistics,
     })
 }
@@ -1172,20 +1305,23 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
     }
 
     // Bounds come from exactly one source: the v2 `min_value`/`max_value` pair when either is
-    // present, otherwise the deprecated `min`/`max` pair. Never mix the two, and only flag the
-    // result legacy when legacy bounds were actually used.
-    let (min_value, max_value, is_legacy_min_max) = if min_value.is_some() || max_value.is_some() {
-        (min_value, max_value, false)
+    // present, otherwise the deprecated `min`/`max` pair. Never mix the two; a pair missing
+    // either half carries no usable bounds.
+    let bounds = if min_value.is_some() || max_value.is_some() {
+        match (min_value, max_value) {
+            (Some(min), Some(max)) => StoredBounds::Exact(min, max),
+            _ => StoredBounds::Missing,
+        }
     } else {
-        let legacy = old_min.is_some() || old_max.is_some();
-        (old_min, old_max, legacy)
+        match (old_min, old_max) {
+            (Some(min), Some(max)) => StoredBounds::Legacy(min, max),
+            _ => StoredBounds::Missing,
+        }
     };
     Ok(ColumnStats {
-        min_value,
-        max_value,
-        null_count,
-        nan_count,
-        is_legacy_min_max,
+        bounds,
+        null_count: null_count.and_then(|n| u64::try_from(n).ok()),
+        nan_count: nan_count.and_then(|n| u64::try_from(n).ok()),
     })
 }
 
@@ -1200,15 +1336,15 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
     for elem in schema {
         if let Some(n_kids) = elem.num_children {
             let n = usize::try_from(n_kids).map_err(|_| {
-                ParquetError::Format(format!("negative Parquet schema num_children: {n_kids}"))
+                ParquetError::footer(format!("negative Parquet schema num_children: {n_kids}"))
             })?;
             total_children = total_children.checked_add(n).ok_or_else(|| {
-                ParquetError::Format("Parquet schema num_children total overflow".into())
+                ParquetError::footer("Parquet schema num_children total overflow".into())
             })?;
         }
     }
     if total_children > schema.len() - 1 {
-        return Err(ParquetError::Format(format!(
+        return Err(ParquetError::footer(format!(
             "Parquet schema declares {total_children} children across {} elements",
             schema.len()
         )));
@@ -1258,23 +1394,23 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
 
         let elem = schema
             .get(idx)
-            .ok_or_else(|| ParquetError::Format("truncated Parquet schema tree".into()))?;
+            .ok_or_else(|| ParquetError::footer("truncated Parquet schema tree".into()))?;
         idx += 1;
 
         let (d, r) = match elem.repetition.unwrap_or(Repetition::Required) {
             Repetition::Required => (parent_def, parent_rep),
             Repetition::Optional => (
                 parent_def.checked_add(1).ok_or_else(|| {
-                    ParquetError::Format("Parquet schema definition level overflow".into())
+                    ParquetError::footer("Parquet schema definition level overflow".into())
                 })?,
                 parent_rep,
             ),
             Repetition::Repeated => (
                 parent_def.checked_add(1).ok_or_else(|| {
-                    ParquetError::Format("Parquet schema definition level overflow".into())
+                    ParquetError::footer("Parquet schema definition level overflow".into())
                 })?,
                 parent_rep.checked_add(1).ok_or_else(|| {
-                    ParquetError::Format("Parquet schema repetition level overflow".into())
+                    ParquetError::footer("Parquet schema repetition level overflow".into())
                 })?,
             ),
         };
@@ -1283,7 +1419,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
             && n_kids > 0
         {
             if depth >= MAX_SCHEMA_DEPTH {
-                return Err(ParquetError::Format(format!(
+                return Err(ParquetError::footer(format!(
                     "Parquet schema nesting depth exceeds limit {MAX_SCHEMA_DEPTH}"
                 )));
             }
@@ -1301,7 +1437,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                 .checked_add(leaf_path_bytes)
                 .filter(|&t| t <= MAX_SCHEMA_PATH_BYTES)
                 .ok_or_else(|| {
-                    ParquetError::Format(format!(
+                    ParquetError::footer(format!(
                         "Parquet schema leaf paths exceed aggregate limit {MAX_SCHEMA_PATH_BYTES} bytes"
                     ))
                 })?;
@@ -1324,72 +1460,56 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
     Ok(leaves)
 }
 
-/// Parquet page type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PageType {
-    /// Data page (v1).
-    DataPage = 0,
-    /// Index page (skipped).
-    IndexPage = 1,
-    /// Dictionary page.
-    DictionaryPage = 2,
-    /// Data page (v2).
-    DataPageV2 = 3,
+enum PageType {
+    DataPage,
+    IndexPage,
+    DictionaryPage,
+    DataPageV2,
 }
 
-/// Type-specific page header fields.
+/// Parsed Thrift `PageHeader` body. The variant is the page type, so a header can never carry
+/// a type tag that disagrees with its body.
 #[derive(Debug, Clone)]
-pub enum PageHeaderKind {
+pub(crate) enum PageHeaderKind {
     /// `DataPageHeader` (v1).
     Data {
-        /// Definition-level encoding.
         def_encoding: Encoding,
-        /// Repetition-level encoding.
         rep_encoding: Encoding,
-        /// Number of level entries (values including nulls).
         num_values: usize,
-        /// Value encoding.
         encoding: Encoding,
     },
     /// `DictionaryPageHeader`.
     Dictionary {
-        /// Number of dictionary entries.
         num_values: usize,
-        /// Dictionary value encoding.
         encoding: Encoding,
     },
     /// `DataPageHeaderV2`.
     DataV2 {
-        /// Number of level entries (values including nulls).
         num_values: usize,
-        /// Value encoding.
         encoding: Encoding,
-        /// Byte length of the uncompressed definition levels.
         def_levels_byte_len: usize,
-        /// Byte length of the uncompressed repetition levels.
         rep_levels_byte_len: usize,
-        /// Whether the values section is compressed.
         is_compressed: bool,
     },
-    /// Index page or other page without a decoded body header.
-    Other,
+    /// Index page (skipped).
+    Index,
 }
 
 /// Parsed Thrift `PageHeader`.
 #[derive(Debug, Clone)]
-pub struct PageHeader {
-    /// Page type.
-    pub page_type: PageType,
-    /// Uncompressed page body size in bytes.
-    pub uncompressed_page_size: usize,
-    /// Compressed page body size in bytes.
-    pub compressed_page_size: usize,
-    /// Type-specific header fields.
-    pub kind: PageHeaderKind,
+pub(crate) struct PageHeader {
+    pub(crate) uncompressed_page_size: usize,
+    pub(crate) compressed_page_size: usize,
+    pub(crate) kind: PageHeaderKind,
 }
 
 /// Parse a Thrift `PageHeader` from the start of `bytes`, returning it and the number of header bytes consumed.
-pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetError> {
+pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetError> {
+    read_page_header_inner(bytes).map_err(|e| e.at_stage(crate::Stage::PageHeader))
+}
+
+fn read_page_header_inner(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetError> {
     let mut r = CompactReader::new(bytes);
     let mut page_type = None;
     let mut uncompressed_page_size = 0i32;
@@ -1406,9 +1526,7 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
                     2 => PageType::DictionaryPage,
                     3 => PageType::DataPageV2,
                     other => {
-                        return Err(ParquetError::Unsupported(format!(
-                            "Parquet page type {other}"
-                        )));
+                        return Err(Unsupported::Type(format!("page type {other}")).into());
                     }
                 });
             }
@@ -1416,7 +1534,7 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
             (3, CompactType::I32) => compressed_page_size = r.read_i32()?,
             (5..=8, CompactType::Struct) => {
                 if body.is_some() {
-                    return Err(ParquetError::Format(
+                    return Err(ParquetError::page_header(
                         "multiple Parquet page header bodies".into(),
                     ));
                 }
@@ -1424,7 +1542,7 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
                     5 | 7 => read_v1_or_dict_page_header(&mut r, fid == 7)?,
                     6 => {
                         r.skip_value(wire)?;
-                        PageHeaderKind::Other
+                        PageHeaderKind::Index
                     }
                     _ => read_data_page_header_v2(&mut r)?,
                 });
@@ -1433,21 +1551,26 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
         }
     }
 
-    if uncompressed_page_size < 0 || compressed_page_size < 0 {
-        return Err(ParquetError::Format("negative Parquet page size".into()));
-    }
-    let (page_type, kind) = match (page_type, body) {
-        (Some(tag @ PageType::DataPage), Some(kind @ PageHeaderKind::Data { .. }))
-        | (Some(tag @ PageType::DictionaryPage), Some(kind @ PageHeaderKind::Dictionary { .. }))
-        | (Some(tag @ PageType::DataPageV2), Some(kind @ PageHeaderKind::DataV2 { .. })) => {
-            (tag, kind)
+    let (Ok(uncompressed_page_size), Ok(compressed_page_size)) = (
+        usize::try_from(uncompressed_page_size),
+        usize::try_from(compressed_page_size),
+    ) else {
+        return Err(ParquetError::page_header(
+            "negative Parquet page size".into(),
+        ));
+    };
+    let kind = match (page_type, body) {
+        (Some(PageType::DataPage), Some(kind @ PageHeaderKind::Data { .. }))
+        | (Some(PageType::DictionaryPage), Some(kind @ PageHeaderKind::Dictionary { .. }))
+        | (Some(PageType::DataPageV2), Some(kind @ PageHeaderKind::DataV2 { .. })) => kind,
+        (Some(PageType::IndexPage), None | Some(PageHeaderKind::Index)) => PageHeaderKind::Index,
+        (None, _) => {
+            return Err(ParquetError::page_header(
+                "missing Parquet page type".into(),
+            ));
         }
-        (Some(PageType::IndexPage), None | Some(PageHeaderKind::Other)) => {
-            (PageType::IndexPage, PageHeaderKind::Other)
-        }
-        (None, _) => return Err(ParquetError::Format("missing Parquet page type".into())),
         (Some(tag), _) => {
-            return Err(ParquetError::Format(format!(
+            return Err(ParquetError::page_header(format!(
                 "missing or mismatched header for {tag:?}"
             )));
         }
@@ -1455,9 +1578,8 @@ pub fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetErro
 
     Ok((
         PageHeader {
-            page_type,
-            uncompressed_page_size: uncompressed_page_size as usize,
-            compressed_page_size: compressed_page_size as usize,
+            uncompressed_page_size,
+            compressed_page_size,
             kind,
         },
         r.pos(),
@@ -1489,7 +1611,7 @@ fn read_v1_or_dict_page_header(
         }
     }
     let num_values = usize::try_from(num_values).map_err(|_| {
-        ParquetError::Format(format!("negative Parquet page num_values: {num_values}"))
+        ParquetError::page_header(format!("negative Parquet page num_values: {num_values}"))
     })?;
     Ok(if dictionary {
         PageHeaderKind::Dictionary {
@@ -1525,17 +1647,17 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
         }
     }
     let num_values = usize::try_from(num_values).map_err(|_| {
-        ParquetError::Format(format!(
+        ParquetError::page_header(format!(
             "negative Parquet DataPageV2 num_values: {num_values}"
         ))
     })?;
     let def_levels_byte_len = usize::try_from(def_len).map_err(|_| {
-        ParquetError::Format(format!(
+        ParquetError::page_header(format!(
             "negative Parquet DataPageV2 def_levels_byte_len: {def_len}"
         ))
     })?;
     let rep_levels_byte_len = usize::try_from(rep_len).map_err(|_| {
-        ParquetError::Format(format!(
+        ParquetError::page_header(format!(
             "negative Parquet DataPageV2 rep_levels_byte_len: {rep_len}"
         ))
     })?;
