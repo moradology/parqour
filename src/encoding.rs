@@ -468,7 +468,11 @@ fn extend_dict_bytes(
                 dst.end_after(bytes)?;
                 match &padded {
                     // Short runs of short values: fixed-size stores beat doubling copies.
-                    Some(padded) if entry.len() <= SHORT_ENTRY && bytes <= 1024 => {
+                    Some(padded)
+                        if entry.len() <= SHORT_ENTRY
+                            && bytes <= 1024
+                            && dst.end_after(bytes + SHORT_ENTRY).is_ok() =>
+                    {
                         let entries = std::iter::repeat_n(value as usize, count);
                         push_short_entries(dst, padded, &dict.offsets, entries, bytes);
                     }
@@ -479,13 +483,18 @@ fn extend_dict_bytes(
                 let (bytes, longest) =
                     batch.iter().try_fold((0usize, 0usize), |(sum, hi), &i| {
                         let len = dict.value_len(i as usize).ok_or_else(|| oob(i))?;
-                        Ok::<_, ParquetError>((sum + len, hi.max(len)))
+                        Ok::<_, ParquetError>((sum.saturating_add(len), hi.max(len)))
                     })?;
                 charges.charge(bytes, batch.len())?;
                 // The final offset bounds every intermediate one.
                 dst.end_after(bytes)?;
                 match &padded {
-                    Some(padded) if longest <= SHORT_ENTRY => {
+                    Some(padded)
+                        if longest <= SHORT_ENTRY
+                            && bytes
+                                .checked_add(SHORT_ENTRY)
+                                .is_some_and(|n| dst.end_after(n).is_ok()) =>
+                    {
                         let entries = batch.iter().map(|&i| i as usize);
                         push_short_entries(dst, padded, &dict.offsets, entries, bytes);
                     }

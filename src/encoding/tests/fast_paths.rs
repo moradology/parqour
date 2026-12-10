@@ -731,3 +731,42 @@ fn column_pre_reservation_stays_within_the_admitted_limit() {
         }
     }
 }
+
+#[test]
+fn literal_batch_large_byte_dictionary_saturates_and_rejects_before_pool_growth() {
+    // 256-value bit-packed literal batch referencing a 1 MiB dictionary entry -> 256 MiB >
+    // MAX_UNCOMPRESSED_PAGE_BYTES. Must fail with LimitExceeded before growing the pool, and
+    // must use saturating addition so 32-bit targets cannot wrap on >=16 MiB entries × 256.
+    let mut dict = ByteArrayBuffer::new();
+    dict.push(&vec![0xAB; 1 << 20]).unwrap();
+    dict.push(b"x").unwrap();
+
+    // bit-packed header for 32 groups (256 values) at bit_width = 1: (32 << 1) | 1 = 65,
+    // followed by 32 zero bytes (all index 0).
+    let mut src = Vec::with_capacity(33);
+    src.push((32u8 << 1) | 1);
+    src.extend_from_slice(&[0u8; 32]);
+
+    let pool = BoundedPool::new(16);
+    let mut res = Reservation::reserve(&pool, 16).unwrap();
+    let mut adm = Admission {
+        reservation: &mut res,
+        reserved: 16,
+        observed: 0,
+        grown: 0,
+    };
+    let mut dst = ByteArrayBuffer::new();
+    let mut decoded_bytes = 0usize;
+    let err = extend_dict_bytes(
+        &mut dst,
+        &dict,
+        runs(&src, 1, 256),
+        &mut adm,
+        &mut decoded_bytes,
+        DEFAULT_MAX_COLUMN_BYTES,
+        src.len(),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
+    assert_eq!(res.bytes(), 16, "pool reservation must not grow on cap hit");
+}
