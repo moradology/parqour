@@ -433,6 +433,25 @@ fn decode_row_group_leaves_inner<B: AsRef<[u8]>>(
             rg.num_rows
         )));
     }
+    let base = lease.as_ref().map(|l| l.bytes());
+    let result = decode_planned_columns(meta, rg, planned, raw_chunks, lease.as_deref_mut(), probe);
+    if result.is_err()
+        && let (Some(lease), Some(base)) = (lease, base)
+    {
+        // Don't leave expansion charged for pages/columns whose output is being discarded.
+        lease.shrink_to(base);
+    }
+    result
+}
+
+fn decode_planned_columns<B: AsRef<[u8]>>(
+    meta: &FileMetaData,
+    rg: &metadata::RowGroupMetaData,
+    planned: &[PlannedColumnChunk],
+    raw_chunks: &[B],
+    mut lease: Option<&mut work::WorkingMemoryLease>,
+    probe: &work::CancelProbe,
+) -> Result<HashMap<usize, DecodedColumn>, ParquetError> {
     let mut decoded = HashMap::with_capacity(planned.len());
     for (plan, raw) in planned.iter().zip(raw_chunks.iter()) {
         let leaf = meta.leaves.get(plan.leaf_index).ok_or_else(|| {

@@ -13,16 +13,29 @@ pub const MAX_UNCOMPRESSED_PAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum cumulative decoded value bytes allowed across all pages of one Parquet column chunk (#1688).
 pub const MAX_DECODED_COLUMN_BYTES: usize = 512 * 1024 * 1024;
 
+/// Per-column working-memory admission state. `base` is the lease size when the column started
+/// and `reserved` the headroom the up-front reservation already covers for this column.
+struct Admission<'a> {
+    lease: &'a mut crate::work::WorkingMemoryLease,
+    base: u64,
+    reserved: u64,
+    decoded: u64,
+}
+
 // Compact dictionaries and repeated delta prefixes can produce much more WKB/string
-// data than the uncompressed column size. Admit the actual expansion before copying.
+// data than the uncompressed column size. Admit the actual expansion before copying, but
+// only the part not already covered by the reservation, and idempotently: the lease is grown
+// to a target derived from the column's cumulative decoded bytes rather than incremented.
 fn charge_expansion(
-    lease: Option<&mut crate::work::WorkingMemoryLease>,
+    admission: Option<&mut Admission<'_>>,
     decoded: usize,
     encoded: usize,
 ) -> Result<(), ParquetError> {
-    if let Some(lease) = lease {
+    if let Some(a) = admission {
         let extra = (decoded.saturating_sub(encoded) as u64).saturating_mul(2);
-        lease.try_grow_to(lease.bytes().saturating_add(extra))?;
+        a.decoded = a.decoded.saturating_add(extra);
+        let needed = a.decoded.saturating_sub(a.reserved);
+        a.lease.try_grow_to(a.base.saturating_add(needed))?;
     }
     Ok(())
 }
@@ -465,6 +478,14 @@ pub(crate) fn decode_column_chunk_admitted(
     lease: Option<&mut crate::work::WorkingMemoryLease>,
     probe: &crate::work::CancelProbe,
 ) -> Result<DecodedColumn, ParquetError> {
+    let mut admission = lease.map(|lease| Admission {
+        base: lease.bytes(),
+        reserved: u64::try_from(col_meta.total_uncompressed_size)
+            .unwrap_or(0)
+            .saturating_mul(2),
+        decoded: 0,
+        lease,
+    });
     let mut dict: Option<TypedValues> = None;
     let mut def_levels = Vec::new();
     let mut rep_levels = Vec::new();
@@ -492,7 +513,7 @@ pub(crate) fn decode_column_chunk_admitted(
         values: &mut values,
         decoded_bytes: &mut decoded_bytes,
         max_column_bytes,
-        lease,
+        admission: admission.as_mut(),
     };
 
     while pos < chunk_bytes.len()
@@ -509,15 +530,11 @@ pub(crate) fn decode_column_chunk_admitted(
         let compressed_slice = &chunk_bytes[pos..payload_end];
         pos = payload_end;
 
-        if out.lease.is_some() {
-            remaining_plain = remaining_plain
-                .checked_sub(hdr.uncompressed_page_size as u64)
-                .ok_or_else(|| {
-                    ParquetError::Format(
-                        "page sizes exceed declared uncompressed column size".into(),
-                    )
-                })?;
-        }
+        remaining_plain = remaining_plain
+            .checked_sub(hdr.uncompressed_page_size as u64)
+            .ok_or_else(|| {
+                ParquetError::Format("page sizes exceed declared uncompressed column size".into())
+            })?;
         if hdr.uncompressed_page_size > MAX_UNCOMPRESSED_PAGE_BYTES {
             return Err(ParquetError::Format(format!(
                 "Parquet page uncompressed size {} exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}",
@@ -530,6 +547,11 @@ pub(crate) fn decode_column_chunk_admitted(
                 num_values,
                 encoding,
             } => {
+                if dict.is_some() {
+                    return Err(ParquetError::Format(
+                        "multiple dictionary pages in one column chunk".into(),
+                    ));
+                }
                 if num_values > MAX_PAGE_VALUES {
                     return Err(ParquetError::Format(format!(
                         "Parquet dictionary page num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
@@ -544,6 +566,11 @@ pub(crate) fn decode_column_chunk_admitted(
                             leaf.type_length,
                             &raw,
                             num_values,
+                        )?;
+                        charge_decoded_bytes(
+                            out.decoded_bytes,
+                            parsed.payload_bytes(),
+                            out.max_column_bytes,
                         )?;
                         dict = Some(parsed);
                     }
@@ -715,7 +742,7 @@ fn decode_page_values(
     out: &mut TypedValues,
     decoded_bytes: &mut usize,
     max_column_bytes: usize,
-    lease: Option<&mut crate::work::WorkingMemoryLease>,
+    admission: Option<&mut Admission<'_>>,
 ) -> Result<(), ParquetError> {
     if non_null == 0 && (src.is_empty() || encoding != Encoding::DeltaBinaryPacked) {
         return Ok(());
@@ -734,14 +761,14 @@ fn decode_page_values(
                 .first()
                 .ok_or_else(|| ParquetError::Format("empty RLE dictionary page".into()))?;
             let indices = decode_rle_hybrid(&src[1..], bit_width, non_null)?;
-            if let (Some(lease), TypedValues::ByteArray(entries)) = (lease, dict_vals) {
+            if let (Some(admission), TypedValues::ByteArray(entries)) = (admission, dict_vals) {
                 let bytes = indices.iter().try_fold(0usize, |sum, &idx| {
                     let value = entries
                         .get(idx as usize)
                         .ok_or_else(|| dict_oob(idx, entries.len()))?;
                     Ok::<_, ParquetError>(sum.saturating_add(value.len()))
                 })?;
-                charge_expansion(Some(lease), bytes, src.len())?;
+                charge_expansion(Some(admission), bytes, src.len())?;
             }
             out.extend_from_dict(dict_vals, &indices, decoded_bytes, max_column_bytes)
         }
@@ -800,7 +827,7 @@ fn decode_page_values(
             )
         }
         Encoding::DeltaByteArray => {
-            let vals = decode_delta_byte_array(src, non_null, lease)?;
+            let vals = decode_delta_byte_array(src, non_null, admission)?;
             out.append(
                 TypedValues::ByteArray(vals),
                 decoded_bytes,
@@ -892,7 +919,7 @@ struct DataPageSlices<'a> {
 }
 
 struct PageOut<'a> {
-    lease: Option<&'a mut crate::work::WorkingMemoryLease>,
+    admission: Option<&'a mut Admission<'a>>,
     def_levels: &'a mut Vec<u16>,
     rep_levels: &'a mut Vec<u16>,
     values: &'a mut TypedValues,
@@ -995,7 +1022,7 @@ fn decode_and_append_data_page(
         out.values,
         out.decoded_bytes,
         out.max_column_bytes,
-        out.lease.as_deref_mut(),
+        out.admission.as_deref_mut(),
     )?;
     if leaf.max_def_level == 0 {
         out.def_levels.extend(std::iter::repeat_n(0, num_values));
@@ -1400,11 +1427,11 @@ fn decode_delta_length_byte_array(src: &[u8], count: usize) -> Result<Vec<Vec<u8
 fn decode_delta_byte_array(
     src: &[u8],
     count: usize,
-    lease: Option<&mut crate::work::WorkingMemoryLease>,
+    admission: Option<&mut Admission<'_>>,
 ) -> Result<Vec<Vec<u8>>, ParquetError> {
     let (prefixes, used_p) = decode_delta_binary_packed(src, count)?;
     let suffixes = decode_delta_length_byte_array(&src[used_p..], count)?;
-    if let Some(lease) = lease {
+    if let Some(admission) = admission {
         let bytes = prefixes
             .iter()
             .zip(&suffixes)
@@ -1413,7 +1440,7 @@ fn decode_delta_byte_array(
                     .map_err(|_| ParquetError::Format("negative DELTA_BYTE_ARRAY prefix".into()))?;
                 Ok::<_, ParquetError>(sum.saturating_add(prefix).saturating_add(suffix.len()))
             })?;
-        charge_expansion(Some(lease), bytes, src.len())?;
+        charge_expansion(Some(admission), bytes, src.len())?;
     }
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(suffixes.len());
     let mut total_bytes = 0usize;

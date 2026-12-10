@@ -86,6 +86,29 @@ fn build_single_page_with_levels(
     dp_hdr.write_stop();
     file.extend_from_slice(&dp_hdr.buf);
     file.extend_from_slice(page_raw);
+    finish_pages_file(file, data_off, data_off, None, None, spec)
+}
+
+/// Append footer metadata for a file whose column chunk (all pages, headers included) spans
+/// `chunk_start..file.len()`. `declared_uncompressed` overrides `total_uncompressed_size`.
+fn finish_pages_file(
+    mut file: Vec<u8>,
+    chunk_start: i64,
+    data_page_off: i64,
+    dict_off: Option<i64>,
+    declared_uncompressed: Option<i64>,
+    spec: SinglePageSpec,
+) -> Vec<u8> {
+    let SinglePageSpec {
+        rg_num_rows,
+        col_num_values,
+        repetition,
+        physical_type,
+        type_length,
+        encoding,
+        ..
+    } = spec;
+    let data_off = chunk_start;
     let total_comp = file.len() as i64 - data_off;
 
     let mut fmd = CompactWriter::new();
@@ -127,9 +150,12 @@ fn build_single_page_with_levels(
     fmd.write_binary(b"geometry");
     fmd.write_i32_field(&mut cm, 4, CompressionCodec::Uncompressed as i32);
     fmd.write_i64_field(&mut cm, 5, col_num_values);
-    fmd.write_i64_field(&mut cm, 6, total_comp);
+    fmd.write_i64_field(&mut cm, 6, declared_uncompressed.unwrap_or(total_comp));
     fmd.write_i64_field(&mut cm, 7, total_comp);
-    fmd.write_i64_field(&mut cm, 9, data_off);
+    fmd.write_i64_field(&mut cm, 9, data_page_off);
+    if let Some(d) = dict_off {
+        fmd.write_i64_field(&mut cm, 11, d);
+    }
     fmd.write_stop();
     fmd.write_stop();
     fmd.write_i64_field(&mut rl, 2, total_comp);
@@ -466,4 +492,175 @@ fn cumulative_dict_byte_array_cap_and_uncompressed_len_check_1688() {
     };
     let err = validate_scalar_cardinality(&leaf, &short, 2).unwrap_err();
     assert!(err.to_string().contains("decoded 1 slots, expected 2 rows"));
+}
+
+// ---- Phase 1 state-machine regressions ----
+
+fn page_hdr(
+    page_type: i32,
+    size: usize,
+    body: impl FnOnce(&mut CompactWriter, &mut i16),
+) -> Vec<u8> {
+    let mut h = CompactWriter::new();
+    let mut l = 0i16;
+    h.write_i32_field(&mut l, 1, page_type);
+    h.write_i32_field(&mut l, 2, size as i32);
+    h.write_i32_field(&mut l, 3, size as i32);
+    body(&mut h, &mut l);
+    h.write_stop();
+    h.buf
+}
+
+fn dict_page(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for e in entries {
+        raw.extend_from_slice(&(e.len() as u32).to_le_bytes());
+        raw.extend_from_slice(e);
+    }
+    let mut out = page_hdr(2, raw.len(), |h, l| {
+        h.write_field_hdr(l, 7, CompactType::Struct);
+        let mut d = 0i16;
+        h.write_i32_field(&mut d, 1, entries.len() as i32);
+        h.write_i32_field(&mut d, 2, Encoding::Plain as i32);
+        h.write_stop();
+    });
+    out.extend_from_slice(&raw);
+    out
+}
+
+/// Required BYTE_ARRAY data page: `count` copies of dictionary index 0.
+fn dict_index_page(count: u32) -> Vec<u8> {
+    let mut raw = vec![1u8];
+    encode_uleb128(count << 1, &mut raw);
+    raw.push(0);
+    let mut out = page_hdr(0, raw.len(), |h, l| {
+        h.write_field_hdr(l, 5, CompactType::Struct);
+        let mut d = 0i16;
+        h.write_i32_field(&mut d, 1, count as i32);
+        h.write_i32_field(&mut d, 2, Encoding::RleDictionary as i32);
+        h.write_i32_field(&mut d, 3, Encoding::Rle as i32);
+        h.write_i32_field(&mut d, 4, Encoding::Rle as i32);
+        h.write_stop();
+    });
+    out.extend_from_slice(&raw);
+    out
+}
+
+fn dict_file(pages: &[Vec<u8>], rows: i64, declared_uncompressed: Option<i64>) -> Vec<u8> {
+    let mut file = Vec::from(*PARQUET_MAGIC);
+    let start = file.len() as i64;
+    let dict_len = pages[0].len();
+    for p in pages {
+        file.extend_from_slice(p);
+    }
+    finish_pages_file(
+        file,
+        start,
+        start + dict_len as i64,
+        Some(start),
+        declared_uncompressed,
+        SinglePageSpec {
+            rg_num_rows: rows,
+            col_num_values: rows,
+            page_num_values: 0,
+            repetition: Repetition::Required,
+            physical_type: PhysicalType::ByteArray,
+            type_length: None,
+            encoding: Encoding::RleDictionary,
+        },
+    )
+}
+
+fn parse(file: &[u8]) -> crate::FileMetaData {
+    let FooterParse::Complete(meta) = parse_footer_from_tail(file, file.len() as u64).unwrap()
+    else {
+        panic!("expected complete footer");
+    };
+    meta
+}
+
+fn chunk_of<'a>(meta: &crate::FileMetaData, file: &'a [u8]) -> (&'a [u8], ColumnMetaData) {
+    let cm = meta.row_groups[0].columns[0].meta_data.clone().unwrap();
+    let r = cm.checked_byte_range(file.len() as u64).unwrap();
+    (&file[r.start as usize..r.end as usize], cm)
+}
+
+#[test]
+fn remaining_plain_is_enforced_without_a_lease() {
+    let d = dict_page(&[b"abc".to_vec()]);
+    let i = dict_index_page(2);
+    let file = dict_file(&[d, i], 2, Some(8));
+    let meta = parse(&file);
+    let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+    assert!(
+        err.to_string().contains("exceed declared uncompressed"),
+        "{err}"
+    );
+}
+
+#[test]
+fn rejects_second_dictionary_page() {
+    let d = dict_page(&[b"abc".to_vec()]);
+    let file = dict_file(&[d.clone(), d, dict_index_page(2)], 2, None);
+    let meta = parse(&file);
+    let err = decode_row_group_leaves_from_slice(&meta, 0, &file, &[0]).unwrap_err();
+    assert!(
+        err.to_string().contains("multiple dictionary pages"),
+        "{err}"
+    );
+}
+
+#[test]
+fn dictionary_bytes_count_against_column_cap() {
+    let d = dict_page(&[vec![7u8; 4096]]);
+    let file = dict_file(&[d, dict_index_page(1)], 1, None);
+    let meta = parse(&file);
+    let leaf = &meta.leaves[0];
+    let (chunk, cm) = chunk_of(&meta, &file);
+    // Cap below the dictionary payload: must fail on the dictionary page itself.
+    let err = decode_column_chunk_with_cap(leaf, &cm, chunk, 1024).unwrap_err();
+    assert!(err.to_string().contains("exceed cap"), "{err}");
+    decode_column_chunk_with_cap(leaf, &cm, chunk, 1 << 20).unwrap();
+}
+
+#[test]
+fn charge_expansion_is_idempotent_and_respects_reserved_headroom() {
+    use crate::work::WorkingMemoryBudget;
+    let budget = std::sync::Arc::new(WorkingMemoryBudget::new(1 << 20));
+    let mut lease = budget.try_acquire(1000).unwrap();
+    let mut a = Admission {
+        base: lease.bytes(),
+        reserved: 600,
+        decoded: 0,
+        lease: &mut lease,
+    };
+    // extra = (400 - 100) * 2 = 600: fully covered by reserved headroom.
+    charge_expansion(Some(&mut a), 400, 100).unwrap();
+    assert_eq!(a.lease.bytes(), 1000);
+    // A second equal page needs 600 beyond reserved; grown once, not 1200 on top.
+    charge_expansion(Some(&mut a), 400, 100).unwrap();
+    assert_eq!(a.lease.bytes(), 1600);
+    assert_eq!(budget.live_bytes(), 1600);
+}
+
+#[test]
+fn admitted_decode_rolls_back_lease_growth_on_error() {
+    use crate::work::WorkingMemoryBudget;
+    // Page 1 expands a dictionary (growing the lease); page 2 is truncated, so the column fails.
+    let d = dict_page(&[vec![7u8; 1024]]);
+    let mut bad = dict_index_page(1);
+    bad.truncate(bad.len() - 1);
+    let file = dict_file(&[d, dict_index_page(500), bad], 501, None);
+    let meta = parse(&file);
+    let budget = std::sync::Arc::new(WorkingMemoryBudget::new(1 << 30));
+    let mut lease = budget.try_acquire(64).unwrap();
+    let planned = crate::plan_row_group_leaves(&meta, 0, file.len() as u64, &[0]).unwrap();
+    let raw = [file[planned[0].offset as usize..planned[0].end() as usize].to_vec()];
+    crate::decode_admitted_row_group(&meta, 0, &planned, &raw, &mut lease).unwrap_err();
+    assert_eq!(
+        lease.bytes(),
+        64,
+        "failed decode must release expansion growth"
+    );
+    assert_eq!(budget.live_bytes(), 64);
 }

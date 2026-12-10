@@ -292,6 +292,18 @@ impl WorkingMemoryLease {
         self.bytes
     }
 
+    /// Release growth back down to `target_bytes` (rollback after a failed decode). No-op if
+    /// already at most that large; host-backed grants cannot shrink and keep their size.
+    pub(crate) fn shrink_to(&mut self, target_bytes: u64) {
+        if target_bytes >= self.bytes {
+            return;
+        }
+        if let LeaseInner::Counter(budget) = &self.inner {
+            budget.release(self.bytes - target_bytes);
+            self.bytes = target_bytes;
+        }
+    }
+
     /// Grow to `target_bytes`, reserving only the delta. No-op if already at least that large,
     /// and always a no-op on an inert lease.
     pub fn try_grow_to(&mut self, target_bytes: u64) -> Result<(), WorkError> {
