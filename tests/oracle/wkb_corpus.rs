@@ -36,17 +36,13 @@ pub fn cases() -> Vec<Case> {
         ];
         let hole = vec![h0, h1, h2, h3, h0];
         let poly_with_hole = vec![outer.clone(), hole.clone()];
-        let poly_with_hole_verts: Vec<WkbCoord> =
-            outer.iter().chain(&hole).copied().collect();
+        let poly_with_hole_verts: Vec<WkbCoord> = outer.iter().chain(&hole).copied().collect();
         let line = vec![b, a];
         let ring = vec![a, b, c, a];
         let polygon = vec![ring.clone()];
         let multi_poly_rings = vec![poly_with_hole.clone(), polygon.clone()];
-        let multi_poly_rings_verts: Vec<WkbCoord> = poly_with_hole_verts
-            .iter()
-            .chain(&ring)
-            .copied()
-            .collect();
+        let multi_poly_rings_verts: Vec<WkbCoord> =
+            poly_with_hole_verts.iter().chain(&ring).copied().collect();
         let point = G::Point(Some(c));
         for (name, kind, geometry, vertices, srid) in [
             ("point", 1, point.clone(), vec![c], None),
