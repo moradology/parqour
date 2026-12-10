@@ -18,7 +18,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
-      - run: cargo build --example parquet_oracle_dump --example writer_interop_emit --example geo_oracle_probe
+      - run: cargo build --release --all-features --example parquet_oracle_dump --example writer_interop_emit --example geo_oracle_probe
+      - run: |
+          echo "MINI_PARQUET_DUMP=$PWD/target/release/examples/parquet_oracle_dump" >> "$GITHUB_ENV"
+          echo "MINI_PARQUET_EMIT=$PWD/target/release/examples/writer_interop_emit" >> "$GITHUB_ENV"
       - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
       - name: Check out pinned Apache corpus
         run: |
@@ -35,3 +38,6 @@ jobs:
       - run: |
           sudo apt-get update && sudo apt-get install -y gdal-bin || true
           uv run --no-project --with geopandas --with pyarrow --with shapely python tests/oracle/geo_oracle.py
+      - run: uv run --no-project --with pyarrow==26.0.1 --with polars tests/oracle/polars_oracle.py
+      - run: uv run --no-project --with pyarrow==26.0.1 --with duckdb tests/oracle/duckdb_oracle.py
+      - run: uv run --no-project --with pyarrow==26.0.1 --with fastparquet --with 'pandas>=2,<3' tests/oracle/fastparquet_oracle.py

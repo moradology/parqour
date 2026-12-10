@@ -1185,7 +1185,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
             (3, CompactType::I64) => num_rows = r.read_i64()?,
             (4, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
-                if elem != CompactType::Struct {
+                if elem != CompactType::Struct && !(count == 0 && elem == CompactType::Stop) {
                     return Err(ParquetError::footer(
                         "row_groups must contain structs".into(),
                     ));
@@ -1202,7 +1202,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
             }
             (5, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
-                if elem != CompactType::Struct {
+                if elem != CompactType::Struct && !(count == 0 && elem == CompactType::Stop) {
                     return Err(ParquetError::footer(
                         "key_value_metadata must contain structs".into(),
                     ));
@@ -1220,7 +1220,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
             (6, CompactType::Binary) => created_by = Some(r.read_string()?),
             (7, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
-                if elem != CompactType::Struct {
+                if elem != CompactType::Struct && !(count == 0 && elem == CompactType::Stop) {
                     return Err(ParquetError::footer(
                         "column_orders must contain structs".into(),
                     ));
@@ -1577,7 +1577,7 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
             (1, CompactType::I32) => physical_type = PhysicalType::from(r.read_i32()?),
             (2, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
-                if elem != CompactType::I32 {
+                if elem != CompactType::I32 && !(count == 0 && elem == CompactType::Stop) {
                     return Err(ParquetError::footer("encodings list must be I32".into()));
                 }
                 for _ in 0..count {
@@ -1634,7 +1634,7 @@ fn read_geospatial_statistics(
             (1, CompactType::Struct) => stats.bbox = Some(read_geo_bbox(r)?),
             (2, CompactType::List) => {
                 let (elem, len) = r.read_list_header()?;
-                if elem != CompactType::I32 {
+                if elem != CompactType::I32 && !(len == 0 && elem == CompactType::Stop) {
                     return Err(ParquetError::footer("geospatial_types must be I32".into()));
                 }
                 for _ in 0..len {
