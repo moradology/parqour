@@ -203,8 +203,51 @@ pub enum TimeUnit {
     Nanos,
 }
 
-/// Parquet `LogicalType` annotation on a schema element.
+/// Edge interpolation for a Parquet GEOGRAPHY column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EdgeInterpolationAlgorithm {
+    /// Spherical interpolation.
+    Spherical,
+    /// Vincenty interpolation.
+    Vincenty,
+    /// Thomas interpolation.
+    Thomas,
+    /// Andoyer interpolation.
+    Andoyer,
+    /// Karney interpolation.
+    Karney,
+    /// Unrecognized wire value retained for round trips.
+    Unknown(i32),
+}
+
+impl From<i32> for EdgeInterpolationAlgorithm {
+    fn from(value: i32) -> Self {
+        match value {
+            0 => Self::Spherical,
+            1 => Self::Vincenty,
+            2 => Self::Thomas,
+            3 => Self::Andoyer,
+            4 => Self::Karney,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+impl From<EdgeInterpolationAlgorithm> for i32 {
+    fn from(value: EdgeInterpolationAlgorithm) -> Self {
+        match value {
+            EdgeInterpolationAlgorithm::Spherical => 0,
+            EdgeInterpolationAlgorithm::Vincenty => 1,
+            EdgeInterpolationAlgorithm::Thomas => 2,
+            EdgeInterpolationAlgorithm::Andoyer => 3,
+            EdgeInterpolationAlgorithm::Karney => 4,
+            EdgeInterpolationAlgorithm::Unknown(v) => v,
+        }
+    }
+}
+
+/// Parquet `LogicalType` annotation on a schema element.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LogicalType {
     /// UTF-8 string.
@@ -255,6 +298,18 @@ pub enum LogicalType {
     Uuid,
     /// IEEE-754 half-precision float.
     Float16,
+    /// WKB with planar edges.
+    Geometry {
+        /// CRS declaration, defaulting to OGC:CRS84 when absent.
+        crs: Option<String>,
+    },
+    /// WKB with geodesic edges.
+    Geography {
+        /// CRS declaration, defaulting to OGC:CRS84 when absent.
+        crs: Option<String>,
+        /// Edge algorithm, defaulting to spherical when absent.
+        algorithm: Option<EdgeInterpolationAlgorithm>,
+    },
     /// Logical type this crate does not recognize.
     Other,
 }
@@ -313,7 +368,7 @@ impl SchemaElement {
 
     /// Logical type annotation, if any.
     pub fn logical_type(&self) -> Option<LogicalType> {
-        self.logical_type
+        self.logical_type.clone()
     }
 }
 
@@ -374,7 +429,7 @@ impl LeafColumn {
 
     /// Logical type annotation, if any.
     pub fn logical_type(&self) -> Option<LogicalType> {
-        self.logical_type
+        self.logical_type.clone()
     }
 
     pub(crate) fn path_matches(&self, path: &[&str]) -> bool {
@@ -569,6 +624,36 @@ impl ColumnStats {
     }
 }
 
+/// Coordinate bounds recorded in native geospatial statistics.
+#[derive(Debug, Copy, Clone, PartialEq)]
+pub struct GeoBoundingBox {
+    /// Minimum X ordinate.
+    pub xmin: f64,
+    /// Maximum X ordinate.
+    pub xmax: f64,
+    /// Minimum Y ordinate.
+    pub ymin: f64,
+    /// Maximum Y ordinate.
+    pub ymax: f64,
+    /// Minimum Z ordinate.
+    pub zmin: Option<f64>,
+    /// Maximum Z ordinate.
+    pub zmax: Option<f64>,
+    /// Minimum M ordinate.
+    pub mmin: Option<f64>,
+    /// Maximum M ordinate.
+    pub mmax: Option<f64>,
+}
+
+/// Native spatial statistics for a column chunk.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GeospatialStatistics {
+    /// Bounds of the geometry coordinates, if supplied.
+    pub bbox: Option<GeoBoundingBox>,
+    /// ISO WKB type codes present in this chunk.
+    pub geospatial_types: Vec<i32>,
+}
+
 /// Per-chunk column metadata (Thrift `ColumnMetaData`).
 ///
 /// Counts, sizes and offsets are validated non-negative when the footer is parsed.
@@ -584,9 +669,15 @@ pub struct ColumnMetaData {
     pub(crate) data_page_offset: u64,
     pub(crate) dictionary_page_offset: Option<u64>,
     pub(crate) statistics: Option<ColumnStats>,
+    pub(crate) geospatial_statistics: Option<Box<GeospatialStatistics>>,
 }
 
 impl ColumnMetaData {
+    /// Parquet 2.11 native spatial statistics, if supplied.
+    pub fn geospatial_statistics(&self) -> Option<&GeospatialStatistics> {
+        self.geospatial_statistics.as_deref()
+    }
+
     /// Physical type of the column.
     pub fn physical_type(&self) -> PhysicalType {
         self.physical_type
@@ -791,6 +882,14 @@ impl FileMetaData {
     /// when present and conservatively treating `BYTE_ARRAY`/`INT96`/`FIXED_LEN_BYTE_ARRAY` as
     /// `Undefined` when the writer omitted them.
     pub fn column_order(&self, leaf_index: usize) -> ColumnOrder {
+        if self.leaves.get(leaf_index).is_some_and(|l| {
+            matches!(
+                l.logical_type,
+                Some(LogicalType::Geometry { .. } | LogicalType::Geography { .. })
+            )
+        }) {
+            return ColumnOrder::Undefined;
+        }
         if !self.column_orders.is_empty() {
             return self
                 .column_orders
@@ -1143,6 +1242,25 @@ fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetEr
                 r.skip_value(wire)?;
                 out = LogicalType::Float16;
             }
+            (17 | 18, CompactType::Struct) => {
+                let mut nested = 0;
+                let mut crs = None;
+                let mut algorithm = None;
+                while let Some(field) = r.read_field_header(&mut nested)? {
+                    match field {
+                        (1, CompactType::Binary) => crs = Some(r.read_string()?),
+                        (2, CompactType::I32) if fid == 18 => {
+                            algorithm = Some(r.read_i32()?.into())
+                        }
+                        (_, w) => r.skip_value(w)?,
+                    }
+                }
+                out = if fid == 17 {
+                    LogicalType::Geometry { crs }
+                } else {
+                    LogicalType::Geography { crs, algorithm }
+                };
+            }
             (_, w) => r.skip_value(w)?,
         }
     }
@@ -1259,6 +1377,7 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
     let mut data_page_offset = 0i64;
     let mut dictionary_page_offset = None;
     let mut statistics = None;
+    let mut geospatial_statistics = None;
 
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
@@ -1288,6 +1407,9 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
             (9, CompactType::I64) => data_page_offset = r.read_i64()?,
             (11, CompactType::I64) => dictionary_page_offset = Some(r.read_i64()?),
             (12, CompactType::Struct) => statistics = Some(read_statistics(r)?),
+            (17, CompactType::Struct) => {
+                geospatial_statistics = Some(Box::new(read_geospatial_statistics(r)?))
+            }
             (_, w) => r.skip_value(w)?,
         }
     }
@@ -1305,6 +1427,69 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
             .map(|o| non_negative(o, "dictionary page offset"))
             .transpose()?,
         statistics,
+        geospatial_statistics,
+    })
+}
+
+fn read_geospatial_statistics(
+    r: &mut CompactReader<'_>,
+) -> Result<GeospatialStatistics, ParquetError> {
+    let mut stats = GeospatialStatistics::default();
+    let mut last = 0;
+    while let Some(field) = r.read_field_header(&mut last)? {
+        match field {
+            (1, CompactType::Struct) => stats.bbox = Some(read_geo_bbox(r)?),
+            (2, CompactType::List) => {
+                let (elem, len) = r.read_list_header()?;
+                if elem != CompactType::I32 {
+                    return Err(ParquetError::footer("geospatial_types must be I32".into()));
+                }
+                for _ in 0..len {
+                    stats.geospatial_types.push(r.read_i32()?);
+                }
+            }
+            (_, w) => r.skip_value(w)?,
+        }
+    }
+    Ok(stats)
+}
+
+fn read_geo_bbox(r: &mut CompactReader<'_>) -> Result<GeoBoundingBox, ParquetError> {
+    let mut axes = [None; 8];
+    let mut last = 0;
+    while let Some((id, wire)) = r.read_field_header(&mut last)? {
+        if (1..=8).contains(&id) && wire == CompactType::Double {
+            let mut word = [0; 8];
+            word.copy_from_slice(r.read_bytes(8)?);
+            axes[(id - 1) as usize] = Some(f64::from_le_bytes(word));
+        } else {
+            r.skip_value(wire)?;
+        }
+    }
+    let [
+        Some(xmin),
+        Some(xmax),
+        Some(ymin),
+        Some(ymax),
+        zmin,
+        zmax,
+        mmin,
+        mmax,
+    ] = axes
+    else {
+        return Err(ParquetError::footer(
+            "missing required geospatial bbox ordinate".into(),
+        ));
+    };
+    Ok(GeoBoundingBox {
+        xmin,
+        xmax,
+        ymin,
+        ymax,
+        zmin,
+        zmax,
+        mmin,
+        mmax,
     })
 }
 
@@ -1476,7 +1661,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                 max_def_level: d,
                 max_rep_level: r,
                 converted_type: elem.converted_type,
-                logical_type: elem.logical_type,
+                logical_type: elem.logical_type.clone(),
             });
             path.pop();
         }

@@ -86,8 +86,8 @@ pub use file::{
 pub use memory::{BoundedPool, MemoryError, MemoryPool, MemoryReservation, Reservation, Unbounded};
 pub use metadata::{
     Bounds, ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec,
-    Encoding, FileMetaData, LeafColumn, LogicalType, PhysicalType, Repetition, RowGroupMetaData,
-    SchemaElement, TimeUnit,
+    EdgeInterpolationAlgorithm, Encoding, FileMetaData, GeoBoundingBox, GeospatialStatistics,
+    LeafColumn, LogicalType, PhysicalType, Repetition, RowGroupMetaData, SchemaElement, TimeUnit,
 };
 pub use range::ByteRange;
 

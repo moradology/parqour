@@ -1,25 +1,7 @@
 use super::{WkbCoord, WkbCoordIter, WkbDecodeError, WkbDims, WkbKind, WkbVisitor, walk_wkb};
 
 /// Finite axis-aligned coordinate bounds.
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub struct WkbBounds {
-    /// Minimum X ordinate.
-    pub xmin: f64,
-    /// Maximum X ordinate.
-    pub xmax: f64,
-    /// Minimum Y ordinate.
-    pub ymin: f64,
-    /// Maximum Y ordinate.
-    pub ymax: f64,
-    /// Minimum Z ordinate.
-    pub zmin: Option<f64>,
-    /// Maximum Z ordinate.
-    pub zmax: Option<f64>,
-    /// Minimum M ordinate.
-    pub mmin: Option<f64>,
-    /// Maximum M ordinate.
-    pub mmax: Option<f64>,
-}
+pub type WkbBounds = crate::GeoBoundingBox;
 
 /// Envelope and sorted unique ISO type codes of top-level geometry values.
 #[derive(Debug, Default, Clone, PartialEq)]

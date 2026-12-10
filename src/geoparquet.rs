@@ -1,11 +1,11 @@
-//! GeoParquet 1.0 & 1.1 `"geo"` metadata parser and row-group bbox pruning helpers.
+//! GeoParquet legacy and native metadata parser and row-group bbox pruning helpers.
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
 use crate::metadata::{FileMetaData, PhysicalType, RowGroupMetaData};
-use crate::{ParquetError, Stage};
+use crate::{EdgeInterpolationAlgorithm, LogicalType, ParquetError, Stage};
 
 /// Leaf column indices of a GeoParquet 1.1 `covering.bbox` or conventional `bbox.{xmin,ymin,xmax,ymax}` struct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +27,7 @@ pub struct BboxCols {
 /// or deciding whether a spatial query can prune a file, partition, or row group.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SpatialBoundEvidence {
-    /// Unit is proven to contain zero rows and can always be skipped spatially.
+    /// Unit is proven to contain no non-null geometries and can always be skipped spatially.
     Empty,
     /// Unit has a proven outer 2D bounding box `[xmin, ymin, xmax, ymax]` covering all rows.
     /// Geographic bounds can cross the antimeridian (west > east).
@@ -343,6 +343,29 @@ pub enum Edges {
     Planar,
     /// Shortest paths on the sphere.
     Spherical,
+    /// Vincenty geodesic interpolation.
+    Vincenty,
+    /// Thomas geodesic interpolation.
+    Thomas,
+    /// Andoyer geodesic interpolation.
+    Andoyer,
+    /// Karney geodesic interpolation.
+    Karney,
+    /// Unrecognized native edge algorithm.
+    Unknown(i32),
+}
+
+impl From<EdgeInterpolationAlgorithm> for Edges {
+    fn from(value: EdgeInterpolationAlgorithm) -> Self {
+        match value {
+            EdgeInterpolationAlgorithm::Spherical => Self::Spherical,
+            EdgeInterpolationAlgorithm::Vincenty => Self::Vincenty,
+            EdgeInterpolationAlgorithm::Thomas => Self::Thomas,
+            EdgeInterpolationAlgorithm::Andoyer => Self::Andoyer,
+            EdgeInterpolationAlgorithm::Karney => Self::Karney,
+            EdgeInterpolationAlgorithm::Unknown(v) => Self::Unknown(v),
+        }
+    }
 }
 
 /// Parsed per-column entry in GeoParquet `"geo"` `columns.<name>`.
@@ -388,7 +411,7 @@ impl GeoColumnMeta {
     }
 }
 
-/// Parsed GeoParquet `"geo"` file-level key-value metadata.
+/// Geometry column metadata resolved from legacy JSON and native annotations.
 #[derive(Debug, Clone)]
 pub struct GeoParquetMeta {
     version: Option<String>,
@@ -440,14 +463,79 @@ fn parse_bbox_json(v: &Value) -> Option<[f64; 4]> {
     bbox.iter().all(|c| c.is_finite()).then_some(bbox)
 }
 
-/// Parse the Parquet `"geo"` key-value metadata JSON, if present.
-///
-/// Returns `Ok(None)` when the footer has no `"geo"` key, and
-/// [`ParquetError::Corrupt`] at [`Stage::GeoMetadata`] when it is not valid GeoParquet JSON.
+/// Resolve native annotations and legacy GeoParquet metadata. Legacy metadata
+/// selects the primary column and covering. Native annotations define edges and
+/// CRS, with legacy PROJJSON preferred over a native authority identifier.
 pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>, ParquetError> {
-    let Some(geo_raw) = meta.key_value_metadata.get("geo") else {
-        return Ok(None);
-    };
+    let mut result = meta
+        .key_value_metadata
+        .get("geo")
+        .map(|s| parse_legacy_geo(s))
+        .transpose()?;
+    let native_only = result.is_none();
+    for leaf in &meta.leaves {
+        let [name] = leaf.path.as_slice() else {
+            continue;
+        };
+        let (crs, edges) = match &leaf.logical_type {
+            Some(LogicalType::Geometry { crs }) => (crs, Edges::Planar),
+            Some(LogicalType::Geography { crs, algorithm }) => (
+                crs,
+                algorithm
+                    .unwrap_or(EdgeInterpolationAlgorithm::Spherical)
+                    .into(),
+            ),
+            _ => continue,
+        };
+        let geo = result.get_or_insert_with(|| GeoParquetMeta {
+            version: Some("2.0.0".into()),
+            primary_column: name.clone(),
+            columns: HashMap::new(),
+        });
+        if native_only && name == "geometry" {
+            geo.primary_column = name.clone();
+        }
+        let col = geo
+            .columns
+            .entry(name.clone())
+            .or_insert_with(|| GeoColumnMeta {
+                encoding: "WKB".into(),
+                geometry_types: Vec::new(),
+                edges,
+                crs_state: GeoCrsState::DefaultCrs84,
+                bbox: None,
+                covering_bbox: None,
+            });
+        col.edges = edges;
+        if let Some(raw) = crs {
+            let value = if raw.trim_start().starts_with('{') {
+                serde_json::from_str(raw).map_err(|e| {
+                    ParquetError::corrupt(
+                        Stage::GeoMetadata,
+                        format!("invalid native CRS for {name}: {e}"),
+                    )
+                })?
+            } else if col
+                .crs_state
+                .declared()
+                .is_some_and(|c| c.raw().is_object())
+            {
+                continue;
+            } else {
+                Value::String(raw.clone())
+            };
+            col.crs_state = GeoCrsState::Declared(GeoCrs::parse_declared(&value).map_err(|e| {
+                ParquetError::corrupt(
+                    Stage::GeoMetadata,
+                    format!("invalid native CRS for {name}: {e}"),
+                )
+            })?);
+        }
+    }
+    Ok(result)
+}
+
+fn parse_legacy_geo(geo_raw: &str) -> Result<GeoParquetMeta, ParquetError> {
     let val: Value = serde_json::from_str(geo_raw).map_err(|e| {
         ParquetError::corrupt(
             Stage::GeoMetadata,
@@ -535,11 +623,11 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
         }
     }
 
-    Ok(Some(GeoParquetMeta {
+    Ok(GeoParquetMeta {
         version,
         primary_column,
         columns,
-    }))
+    })
 }
 
 /// Locate the 4 scalar leaf indices (`xmin`, `ymin`, `xmax`, `ymax`) from `covering.bbox`,
@@ -615,6 +703,29 @@ fn find_bbox_cols_with_geo(
         }
     }
     None
+}
+
+/// Spatial evidence from the primary geometry chunk's native statistics.
+pub fn extract_rg_geospatial_evidence(
+    rg: &RowGroupMetaData,
+    geom_leaf_idx: usize,
+    _meta: &FileMetaData,
+) -> SpatialBoundEvidence {
+    if rg.num_rows == 0 {
+        return SpatialBoundEvidence::Empty;
+    }
+    let Some(cm) = rg.column(geom_leaf_idx) else {
+        return SpatialBoundEvidence::Unknown;
+    };
+    if let Some(b) = cm.geospatial_statistics().and_then(|s| s.bbox) {
+        let coords = [b.xmin, b.ymin, b.xmax, b.ymax];
+        if coords.iter().all(|x| x.is_finite()) && b.ymin <= b.ymax {
+            return SpatialBoundEvidence::KnownOuterBound(coords);
+        }
+    } else if cm.statistics().and_then(|s| s.null_count()) == Some(cm.num_values()) {
+        return SpatialBoundEvidence::Empty;
+    }
+    SpatialBoundEvidence::Unknown
 }
 
 /// Per-row-group [`SpatialBoundEvidence`] from `bbox` column-chunk statistics.
@@ -700,10 +811,26 @@ impl GeoParquetSpatialIndex {
         let primary_meta = geo_meta.as_ref().and_then(GeoParquetMeta::primary);
         let covering = primary_meta.and_then(GeoColumnMeta::covering_bbox);
         let bbox_cols = find_bbox_cols_with_geo(meta, covering, Some(geo_meta.as_ref()));
+        let primary_leaf = geo_meta
+            .as_ref()
+            .and_then(|g| meta.leaf_by_path(&[g.primary_column()]));
         let rg_bounds: Vec<SpatialBoundEvidence> = meta
             .row_groups
             .iter()
-            .map(|rg| extract_rg_bbox_evidence(rg, bbox_cols, meta))
+            .map(|rg| {
+                if let Some(leaf) = primary_leaf
+                    && rg
+                        .column(leaf.leaf_index)
+                        .and_then(|cm| cm.geospatial_statistics())
+                        .is_some()
+                {
+                    let evidence = extract_rg_geospatial_evidence(rg, leaf.leaf_index, meta);
+                    if evidence != SpatialBoundEvidence::Unknown {
+                        return evidence;
+                    }
+                }
+                extract_rg_bbox_evidence(rg, bbox_cols, meta)
+            })
             .collect();
         let file_bounds = match primary_meta.and_then(GeoColumnMeta::bbox) {
             Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
@@ -717,7 +844,7 @@ impl GeoParquetSpatialIndex {
         })
     }
 
-    /// Parsed `geo` key-value metadata, if present.
+    /// Resolved GeoParquet metadata, if present.
     pub fn geo_meta(&self) -> Option<&GeoParquetMeta> {
         self.geo_meta.as_ref()
     }
@@ -729,12 +856,12 @@ impl GeoParquetSpatialIndex {
             .map_or("geometry", GeoParquetMeta::primary_column)
     }
 
-    /// The primary geometry column's metadata, if `geo` metadata was present.
+    /// Metadata for the primary geometry column, if present.
     pub fn primary_meta(&self) -> Option<&GeoColumnMeta> {
         self.geo_meta.as_ref()?.primary()
     }
 
-    /// The primary geometry column's CRS state, if declared in `geo` metadata.
+    /// CRS state of the primary geometry column, if present.
     pub fn crs_state(&self) -> Option<&GeoCrsState> {
         self.primary_meta().map(GeoColumnMeta::crs_state)
     }
