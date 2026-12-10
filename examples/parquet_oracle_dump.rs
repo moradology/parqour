@@ -1,27 +1,13 @@
-//! Dump schema metadata, native column values, and null validity from a Parquet file
-//! as JSON for independent PyArrow / Apache `parquet-testing` reference comparison (`#1021`).
+//! Lossless per-row-group, per-leaf JSON oracle (schema version 2).
+//! Level arrays contain one entry per slot, including implicit zero levels.
+//! Values are packed: only slots at the maximum definition level consume a value.
 
-use std::env;
-use std::error::Error;
-use std::fs;
-use std::process;
+use std::{env, error::Error, fs, process::ExitCode};
 
-use mini_parquet::{DecodeOptions, LogicalType, ParquetFile, TypedValues, Unbounded};
-use serde_json::{Map, Value, json};
-
-fn float_to_json(v: f64) -> Value {
-    if v.is_nan() {
-        json!({ "__float__": "NaN" })
-    } else if v.is_infinite() {
-        if v.is_sign_positive() {
-            json!({ "__float__": "Inf" })
-        } else {
-            json!({ "__float__": "-Inf" })
-        }
-    } else {
-        json!(v)
-    }
-}
+use mini_parquet::{
+    DecodeOptions, LeafColumn, ParquetError, ParquetFile, TypedValues, Unbounded, Unsupported,
+};
+use serde_json::{Value, json};
 
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -33,160 +19,217 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn logical_type_label(lt: Option<&LogicalType>) -> Value {
-    match lt {
-        None => Value::Null,
-        Some(other) => Value::String(format!("{other:?}")),
-    }
-}
-
-fn is_unsigned_int(lt: Option<&LogicalType>, expected_bits: i8) -> bool {
-    matches!(
-        lt,
-        Some(LogicalType::Integer {
-            bit_width,
-            is_signed: false
-        }) if *bit_width == expected_bits
-    )
-}
-
-fn is_string_logical(lt: Option<&LogicalType>) -> bool {
-    matches!(lt, Some(LogicalType::String))
-}
-
-fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
-    let bytes = fs::read(path)?;
-    let file = ParquetFile::from_slice(&bytes)?;
-    let meta = file.metadata();
-
-    let scalar_leaves: Vec<_> = meta
-        .leaves()
-        .iter()
-        .filter(|leaf| !leaf.is_repeated())
-        .collect();
-
-    let initial_cap = meta.num_rows().min(4096) as usize;
-    let mut column_values: Vec<Vec<Value>> = scalar_leaves
-        .iter()
-        .map(|_| Vec::with_capacity(initial_cap))
-        .collect();
-    let leaf_indices: Vec<usize> = scalar_leaves.iter().map(|l| l.leaf_index()).collect();
-
-    for rg_idx in 0..file.num_row_groups() {
-        let mut decoded_rg = file
-            .plan(rg_idx, &leaf_indices)?
-            .admit(&Unbounded)?
-            .decode_file_bytes(&bytes, &DecodeOptions::default())?;
-        for (col_idx, leaf) in scalar_leaves.iter().enumerate() {
-            let decoded = decoded_rg.take(leaf.leaf_index()).ok_or_else(|| {
-                format!(
-                    "missing decoded column '{}' in row group {rg_idx}",
-                    leaf.path().join(".")
-                )
-            })?;
-            let out = &mut column_values[col_idx];
-            let unsigned_i64 = is_unsigned_int(leaf.logical_type().as_ref(), 64);
-            let unsigned_i32 = is_unsigned_int(leaf.logical_type().as_ref(), 32);
-            let as_utf8 = is_string_logical(leaf.logical_type().as_ref());
-
-            let max_def = decoded.levels().max_def_level();
-            let present: Vec<bool> = match decoded.levels().def_levels() {
-                Some(def) => def.iter().map(|&d| d == max_def).collect(),
-                None => vec![true; decoded.num_slots()],
-            };
-            let mut val_idx = 0usize;
-            for is_present in present {
-                if !is_present {
-                    out.push(Value::Null);
-                    continue;
-                }
-                let val = match decoded.values() {
-                    TypedValues::Boolean(vs) => json!(vs[val_idx]),
-                    TypedValues::Int32(vs) => {
-                        if unsigned_i32 {
-                            json!(vs[val_idx] as u32)
-                        } else {
-                            json!(vs[val_idx])
-                        }
-                    }
-                    TypedValues::Int64(vs) => {
-                        if unsigned_i64 {
-                            json!(vs[val_idx] as u64)
-                        } else {
-                            json!(vs[val_idx])
-                        }
-                    }
-                    TypedValues::Int96(vs) => json!({ "__bytes_hex__": hex_encode(&vs[val_idx]) }),
-                    TypedValues::Float(vs) => float_to_json(f64::from(vs[val_idx])),
-                    TypedValues::Double(vs) => float_to_json(vs[val_idx]),
-                    TypedValues::ByteArray(vs) => {
-                        if as_utf8 {
-                            match std::str::from_utf8(&vs[val_idx]) {
-                                Ok(s) => Value::String(s.to_string()),
-                                Err(_) => json!({ "__bytes_hex__": hex_encode(&vs[val_idx]) }),
-                            }
-                        } else {
-                            json!({ "__bytes_hex__": hex_encode(&vs[val_idx]) })
-                        }
-                    }
-                    other => return Err(format!("unsupported value type {other:?}").into()),
-                };
-                val_idx += 1;
-                out.push(val);
-            }
+fn encode_values(leaf: &LeafColumn, values: &TypedValues) -> Result<Value, ParquetError> {
+    Ok(match values {
+        TypedValues::Boolean(v) => json!(v),
+        TypedValues::Int32(v) if leaf.is_unsigned_int() => {
+            v.iter().map(|&x| json!(x as u32)).collect()
         }
-    }
+        TypedValues::Int64(v) if leaf.is_unsigned_int() => {
+            v.iter().map(|&x| json!(x as u64)).collect()
+        }
+        TypedValues::Int32(v) => json!(v),
+        TypedValues::Int64(v) => json!(v),
+        TypedValues::Int96(v) => v
+            .iter()
+            .map(|x| json!({"int96_hex": hex_encode(x)}))
+            .collect(),
+        TypedValues::Float(v) => v.iter().map(|x| json!({"f32_bits": x.to_bits()})).collect(),
+        TypedValues::Double(v) => v.iter().map(|x| json!({"f64_bits": x.to_bits()})).collect(),
+        TypedValues::ByteArray(v) => v
+            .iter()
+            .map(|x| {
+                if leaf.is_string()
+                    && let Ok(s) = std::str::from_utf8(x)
+                {
+                    return json!(s);
+                }
+                json!({"bytes_hex": hex_encode(x)})
+            })
+            .collect(),
+        _ => return Err(Unsupported::Type(leaf.physical_type().to_string()).into()),
+    })
+}
 
-    let mut cols_json = Vec::with_capacity(scalar_leaves.len());
-    for (leaf, values) in scalar_leaves.iter().zip(column_values) {
-        let mut obj = Map::new();
-        obj.insert("name".into(), Value::String(leaf.path().join(".")));
-        obj.insert("path".into(), json!(leaf.path()));
-        obj.insert(
-            "physical_type".into(),
-            Value::String(leaf.physical_type().to_string()),
-        );
-        obj.insert(
-            "logical_type".into(),
-            logical_type_label(leaf.logical_type().as_ref()),
-        );
-        obj.insert("max_def_level".into(), json!(leaf.max_def_level()));
-        obj.insert("max_rep_level".into(), json!(leaf.max_rep_level()));
-        obj.insert("values".into(), Value::Array(values));
-        cols_json.push(Value::Object(obj));
-    }
+fn dump_leaf(file: &ParquetFile, bytes: &[u8], rg: usize, leaf: &LeafColumn) -> Value {
+    let index = leaf.leaf_index();
+    let decode = || {
+        let plan = file.plan(rg, &[index]).map_err(|e| ("plan", e))?;
+        let admitted = plan.admit(&Unbounded).map_err(|e| ("admit", e))?;
+        let group = admitted
+            .decode_file_bytes(bytes, &DecodeOptions::default())
+            .map_err(|e| ("decode", e))?;
+        let col = group.column(index).ok_or_else(|| {
+            (
+                "decode",
+                ParquetError::InvalidInput("missing planned leaf".into()),
+            )
+        })?;
+        let levels = col.levels();
+        let explicit = |levels: Option<&[u16]>| match levels {
+            Some(v) => json!(v),
+            None => json!(vec![0u16; col.num_slots()]),
+        };
+        Ok(json!({
+            "leaf_index": index, "path": leaf.path(), "ok": true,
+            "max_def_level": levels.max_def_level(), "max_rep_level": levels.max_rep_level(),
+            "def_levels": explicit(levels.def_levels()), "rep_levels": explicit(levels.rep_levels()),
+            "values": encode_values(leaf, col.values()).map_err(|e| ("serialize", e))?,
+        }))
+    };
+    decode().unwrap_or_else(|(stage, e): (&str, ParquetError)| {
+        json!({
+            "leaf_index": index, "path": leaf.path(), "ok": false,
+            "stage": e.stage().map_or_else(|| stage.to_owned(), |s| s.to_string()),
+            "error_kind": format!("{:?}", e.kind()), "error": e.to_string(),
+        })
+    })
+}
 
+enum Projection {
+    Index(usize),
+    Path(String),
+}
+
+fn dump(bytes: &[u8], projection: Option<&Projection>) -> Result<Value, Box<dyn Error>> {
+    let file = ParquetFile::from_slice(bytes)?;
+    let meta = file.metadata();
+    let all = meta.leaves();
+    let selected = match projection {
+        None => all,
+        Some(projection) => {
+            let index = match projection {
+                Projection::Index(i) => *i,
+                Projection::Path(s) => file.leaf_index(&s.split('/').collect::<Vec<_>>())?,
+            };
+            std::slice::from_ref(
+                all.get(index)
+                    .ok_or_else(|| format!("unknown leaf index {index}"))?,
+            )
+        }
+    };
+    let leaves: Vec<_> = selected.iter().map(|l| json!({
+        "leaf_index": l.leaf_index(), "path": l.path(), "physical_type": l.physical_type().to_string(),
+        "type_length": l.type_length(), "logical_type": l.logical_type().map(|t| format!("{t:?}")),
+        "converted_type": l.converted_type(), "max_def_level": l.max_def_level(), "max_rep_level": l.max_rep_level(),
+    })).collect();
+    let row_groups: Vec<_> = meta.row_groups().iter().enumerate().map(|(i, rg)| json!({
+        "rg_index": i, "num_rows": rg.num_rows(),
+        "leaves": selected.iter().map(|l| dump_leaf(&file, bytes, i, l)).collect::<Vec<_>>(),
+    })).collect();
     Ok(json!({
-        "path": path,
-        "num_rows": meta.num_rows(),
-        "num_row_groups": file.num_row_groups(),
-        "columns": cols_json,
-        "skipped_columns": [],
+        "schema_version": 2, "num_rows": meta.num_rows(), "num_row_groups": row_groups.len(),
+        "leaves": leaves, "row_groups": row_groups,
     }))
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() {
-        eprintln!("usage: parquet_oracle_dump <file.parquet> [more.parquet...]");
-        process::exit(2);
-    }
-
-    let mut results = Vec::with_capacity(args.len());
-    for path in &args {
-        match dump_parquet_file(path) {
-            Ok(v) => results.push(v),
-            Err(err) => {
-                eprintln!("error reading {path}: {err}");
-                process::exit(1);
+fn run() -> Result<(), Box<dyn Error>> {
+    let mut args = env::args().skip(1);
+    let mut paths = Vec::new();
+    let mut projection = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--mode" if args.next().as_deref() == Some("v2") => (),
+            "--leaf" | "--path" => {
+                if projection.is_some() {
+                    return Err("specify a single projection".into());
+                }
+                let value = args.next().ok_or("missing projection argument")?;
+                projection = Some(if arg == "--leaf" {
+                    Projection::Index(value.parse()?)
+                } else {
+                    Projection::Path(value)
+                });
             }
+            "--" => {
+                paths.extend(args);
+                break;
+            }
+            flag if flag.starts_with('-') => return Err(format!("invalid option {flag}").into()),
+            _ => paths.push(arg),
         }
     }
-
+    if paths.is_empty() {
+        return Err(
+            "usage: parquet_oracle_dump [--mode v2] [--leaf INDEX | --path SEG/SEG] FILE...".into(),
+        );
+    }
+    let mut results = Vec::new();
+    for path in paths {
+        results.push(
+            dump(&fs::read(&path)?, projection.as_ref()).map_err(|e| format!("{path}: {e}"))?,
+        );
+    }
     let output = if results.len() == 1 {
         results.remove(0)
     } else {
         Value::Array(results)
     };
     println!("{output}");
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_projection() {
+        let doc = dump(
+            include_bytes!("../tests/fixtures/repeated_projection.parquet"),
+            Some(&Projection::Path("values/list/element".into())),
+        )
+        .unwrap();
+        assert_eq!(doc["leaves"].as_array().unwrap().len(), 1);
+        let leaf = &doc["row_groups"][0]["leaves"][0];
+        assert_eq!(leaf["path"], json!(["values", "list", "element"]));
+        assert_eq!(leaf["def_levels"], json!([3, 3, 0, 1, 3]));
+        assert_eq!(leaf["rep_levels"], json!([0, 1, 0, 0, 0]));
+        assert_eq!(leaf["values"], json!([12, 13, 19]));
+    }
+
+    #[test]
+    fn one_bad_chunk_preserves_sibling_results() {
+        let mut bytes = include_bytes!("../tests/fixtures/repeated_projection.parquet").to_vec();
+        let file = ParquetFile::from_slice(&bytes).unwrap();
+        let plan = file.plan(0, &[1]).unwrap();
+        let chunk = plan.ranges().next().unwrap();
+        bytes[chunk.start() as usize] = 0; // Empty Thrift page header.
+        let doc = dump(&bytes, None).unwrap();
+        let leaves = doc["row_groups"][0]["leaves"].as_array().unwrap();
+        assert_eq!(leaves.len(), 3);
+        assert_eq!(leaves[0]["ok"], true);
+        assert_eq!(leaves[1]["leaf_index"], 1);
+        assert_eq!(leaves[1]["path"], json!(["scalar"]));
+        assert_eq!(leaves[1]["ok"], false);
+        assert_eq!(leaves[1]["error_kind"], "Corrupt");
+        assert_eq!(leaves[1]["stage"], "page header");
+        assert!(!leaves[1]["error"].as_str().unwrap().is_empty());
+        assert_eq!(leaves[2]["ok"], true);
+    }
+
+    #[cfg(feature = "writer")]
+    #[test]
+    fn signed_zeros_at_literal_dot_path() {
+        use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+        let col = Column::new("a.b", ColumnData::Double(Values::Required(vec![-0.0, 0.0])));
+        let bytes = write_parquet(&[col], &WriterOptions::default()).unwrap();
+        let doc = dump(&bytes, Some(&Projection::Path("a.b".into()))).unwrap();
+        let leaf = &doc["row_groups"][0]["leaves"][0];
+        assert_eq!(leaf["path"], json!(["a.b"]));
+        assert_eq!(
+            leaf["values"],
+            json!([{"f64_bits": 1u64 << 63}, {"f64_bits": 0}])
+        );
+    }
 }

@@ -63,3 +63,7 @@ required-features = ["geoparquet"]
 [[example]]
 name = "writer_interop_emit"
 required-features = ["writer", "geoparquet", "snappy", "gzip", "zstd", "brotli", "lz4"]
+
+[[example]]
+name = "parquet_oracle_dump"
+test = true
