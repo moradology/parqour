@@ -186,6 +186,8 @@ wire_enum! {
         DeltaByteArray = 7,
         /// `RLE_DICTIONARY`: dictionary page + RLE/bit-packed indices.
         RleDictionary = 8,
+        /// Fixed-width values split into one byte stream per byte position.
+        ByteStreamSplit = 9,
     }
 }
 
@@ -201,7 +203,7 @@ impl Encoding {
             Self::DeltaLengthByteArray => "DELTA_LENGTH_BYTE_ARRAY",
             Self::DeltaByteArray => "DELTA_BYTE_ARRAY",
             Self::RleDictionary => "RLE_DICTIONARY",
-            Self::Unknown(9) => "BYTE_STREAM_SPLIT",
+            Self::ByteStreamSplit => "BYTE_STREAM_SPLIT",
             Self::Unknown(_) => "unknown",
         }
     }
@@ -1915,6 +1917,8 @@ fn read_v1_or_dict_page_header(
 fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind, ParquetError> {
     let mut last = 0i16;
     let mut num_values = 0i32;
+    let mut num_nulls = 0;
+    let mut num_rows = 0;
     let mut encoding = Encoding::Plain;
     let mut def_len = 0i32;
     let mut rep_len = 0i32;
@@ -1922,6 +1926,8 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::I32) => num_values = r.read_i32()?,
+            (2, CompactType::I32) => num_nulls = r.read_i32()?,
+            (3, CompactType::I32) => num_rows = r.read_i32()?,
             (4, CompactType::I32) => encoding = Encoding::read_page_encoding(r)?,
             (5, CompactType::I32) => def_len = r.read_i32()?,
             (6, CompactType::I32) => rep_len = r.read_i32()?,
@@ -1930,11 +1936,11 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
             (_, w) => r.skip_value(w)?,
         }
     }
-    let num_values = usize::try_from(num_values).map_err(|_| {
-        ParquetError::page_header(format!(
-            "negative Parquet DataPageV2 num_values: {num_values}"
-        ))
-    })?;
+    if !(0..=num_values).contains(&num_nulls) || !(0..=num_values).contains(&num_rows) {
+        return Err(ParquetError::page_header(format!(
+            "inconsistent DataPageV2 counts: num_values={num_values}, num_nulls={num_nulls}, num_rows={num_rows}"
+        )));
+    }
     let def_levels_byte_len = usize::try_from(def_len).map_err(|_| {
         ParquetError::page_header(format!(
             "negative Parquet DataPageV2 def_levels_byte_len: {def_len}"
@@ -1946,7 +1952,7 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
         ))
     })?;
     Ok(PageHeaderKind::DataV2 {
-        num_values,
+        num_values: num_values as usize,
         encoding,
         def_levels_byte_len,
         rep_levels_byte_len,

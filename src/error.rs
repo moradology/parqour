@@ -43,7 +43,7 @@ pub enum Unsupported {
     Codec(String),
     /// A value or level encoding in the position it appeared.
     Encoding(String),
-    /// A physical type, page type or schema construct (e.g. `INT96`).
+    /// A physical type, page type or schema construct.
     Type(String),
     /// Support compiled out of this build; names the Cargo feature that enables it.
     FeatureDisabled(&'static str),

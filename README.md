@@ -58,15 +58,17 @@ All on by default; disable them with `default-features = false`.
 | Area | Supported | Not supported |
 | :--- | :--- | :--- |
 | Page types | Data page v1, v2, dictionary page | Index pages, bloom filters, page indexes |
-| Encodings | `PLAIN`, `PLAIN_DICTIONARY` / `RLE_DICTIONARY`, `RLE`, `DELTA_*` | `BYTE_STREAM_SPLIT`, other unlisted encodings |
-| Physical types | `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY` | `INT96` |
+| Encodings | `PLAIN`, `PLAIN_DICTIONARY` / `RLE_DICTIONARY`, `RLE`, `DELTA_*`, `BYTE_STREAM_SPLIT` | Other unlisted encodings |
+| Physical types | `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY`, `INT96` (raw 12-byte values) | — |
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI`, `LZ4_RAW`, legacy `LZ4` (read-only) (each behind its default feature) | `LZO` |
 | Nesting | Optional/required leaves, `STRUCT`, `MAP`, repeated leaves | Full Dremel record assembly into row objects |
 | Encryption | — | Parquet modular encryption |
 
+The reader exposes legacy `INT96` values in wire order. Use `DecodedColumn::into_flat_int96` to preserve null positions and `int96_to_unix_nanos` for checked timestamp conversion.
+
 **Caveats:**
 - The writer is minimal (meant for manifests and test fixtures). Its pure-Rust `ruzstd` encoder always writes at the `Fastest` (~level 1) setting; decompression handles all standard zstd frames.
-- A differential oracle (`tests/oracle/pyarrow_oracle.py`, run in CI by `oracle.yml`) compares decoded values and nulls against PyArrow 26.0.1 across codecs, data page v1/v2, dictionary/plain/`DELTA_*`/`RLE` encodings and nested structs, and checks that `BYTE_STREAM_SPLIT` fails with an explicit `Unsupported` error. Run locally: `cargo build --example parquet_oracle_dump && uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
+- A differential oracle (`tests/oracle/pyarrow_oracle.py`, run in CI by `oracle.yml`) compares decoded values and nulls against PyArrow 26.0.1 across codecs, data page v1/v2, dictionary/plain/`DELTA_*`/`RLE`/`BYTE_STREAM_SPLIT` encodings and nested structs. Run locally: `cargo build --example parquet_oracle_dump && uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
 - Fixtures from DuckDB, Polars, and GeoPandas writers are not yet covered by the oracle.
 
 ## License
