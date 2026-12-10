@@ -10,7 +10,16 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
-mini-parquet = { path = ".." }
+mini-parquet = { path = "..", features = ["lzo"] }
+lzokay-native = "0.2.1"
+wkb = "0.9.3"
+geo-traits = "0.3.0"
+geo-types = "0.7.21"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-decode", "safe-encode"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+snap = "1"
+brotli = { version = "8", default-features = false, features = ["std"] }
 
 # Keep the fuzz crate out of any parent workspace.
 [workspace]
@@ -31,6 +40,27 @@ bench = false
 [[bin]]
 name = "page_and_rows"
 path = "fuzz_targets/page_and_rows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lzo_diff"
+path = "fuzz_targets/lzo_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wkb_diff"
+path = "fuzz_targets/wkb_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encodings_and_v2"
+path = "fuzz_targets/encodings_and_v2.rs"
 test = false
 doc = false
 bench = false
