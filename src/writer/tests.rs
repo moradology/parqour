@@ -394,11 +394,11 @@ fn column_chunk_file_offset_is_zero_and_pages_are_checked() {
     assert!(ParquetFile::from_slice(&bytes).is_ok());
 
     // A page above the reader's value cap is rejected rather than written unreadably.
-    let err = wrap_data_page_v1(8, &[0; 8], MAX_PAGE_VALUES + 1, Encoding::Plain).unwrap_err();
+    let err = data_page_v1_header(8, 8, MAX_PAGE_VALUES + 1, Encoding::Plain).unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
-    let err = wrap_data_page_v1(usize::MAX, &[], 1, Encoding::Plain).unwrap_err();
+    let err = data_page_v1_header(usize::MAX, 0, 1, Encoding::Plain).unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
-    assert!(wrap_data_page_v1(8, &[0; 8], 2, Encoding::Plain).is_ok());
+    assert!(data_page_v1_header(8, 8, 2, Encoding::Plain).is_ok());
 
     let big = vec![0i32; MAX_PAGE_VALUES + 1];
     let err = write_parquet(

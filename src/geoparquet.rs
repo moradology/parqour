@@ -1152,6 +1152,17 @@ pub fn extract_rg_bbox_evidence(
     bbox_cols: Option<BboxCols>,
     meta: &FileMetaData,
 ) -> SpatialBoundEvidence {
+    covering_evidence(rg, bbox_cols, meta, CrsSemantics::Unresolved, None, false)
+}
+
+fn covering_evidence(
+    rg: &RowGroupMetaData,
+    bbox_cols: Option<BboxCols>,
+    meta: &FileMetaData,
+    crs: CrsSemantics,
+    file_longitudes: Option<[f64; 4]>,
+    connected: bool,
+) -> SpatialBoundEvidence {
     if rg.num_rows == 0 {
         return SpatialBoundEvidence::Empty;
     }
@@ -1188,9 +1199,37 @@ pub fn extract_rg_bbox_evidence(
     ) else {
         return SpatialBoundEvidence::Unknown;
     };
-    // Independent extrema enclose every row only if no west endpoint can exceed its east.
-    if max_west > min_east || ymin > ymax {
+    if ymin > ymax {
         return SpatialBoundEvidence::Unknown;
+    }
+    if max_west > min_east {
+        match crs {
+            CrsSemantics::Planar if xmin <= xmax => {}
+            CrsSemantics::GeographicDegrees => {
+                if !valid_geographic([xmin, ymin, max_west, ymax])
+                    || !valid_geographic([min_east, ymin, xmax, ymax])
+                {
+                    return SpatialBoundEvidence::Unknown;
+                }
+                // Every west endpoint exceeds every east endpoint. The union
+                // stays within the two dateline intervals cut at xmin and xmax.
+                if xmin > xmax {
+                    return SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax]);
+                }
+                let [west, _, east, _] = file_longitudes.unwrap_or([-180., ymin, 180., ymax]);
+                // A connected feature cannot cross the dateline inside a file
+                // extent that excludes it. Compare both endpoints numerically
+                // so -180 and +180 remain distinct here.
+                if !(connected
+                    && (west > -180. || east < 180.)
+                    && west <= xmin.min(min_east)
+                    && max_west.max(xmax) <= east)
+                {
+                    return SpatialBoundEvidence::KnownOuterBound([west, ymin, east, ymax]);
+                }
+            }
+            _ => return SpatialBoundEvidence::Unknown,
+        }
     }
     SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax])
 }
@@ -1211,6 +1250,7 @@ pub fn aggregate_spatial_bounds(evidence: &[SpatialBoundEvidence]) -> SpatialBou
 #[derive(Debug, Clone)]
 pub struct GeoParquetSpatialIndex {
     column_name: String,
+    crs_semantics: CrsSemantics,
     geo_meta: Option<GeoParquetMeta>,
     bbox_cols: Option<BboxCols>,
     rg_bounds: Vec<SpatialBoundEvidence>,
@@ -1265,6 +1305,24 @@ impl GeoParquetSpatialIndex {
         let geometry_leaf = column
             .and_then(|_| meta.leaf_by_path(&[&column_name]))
             .filter(|leaf| leaf.max_rep_level == 0);
+        let crs_semantics = column
+            .map(|c| c.crs_state.pruning_semantics())
+            .unwrap_or(CrsSemantics::Unresolved);
+        let file_bbox = column.and_then(GeoColumnMeta::bbox);
+        // A connected geometry spanning the dateline reaches that meridian.
+        // A disconnected geometry (e.g. points at +179 and -179) can have
+        // a wrapping envelope even when the file excludes the meridian.
+        let file_longitudes = file_bbox.filter(|&b| valid_geographic(b) && b[0] <= b[2]);
+        let connected = column.is_some_and(|c| {
+            !c.geometry_types.is_empty()
+                && c.geometry_types.iter().all(|t| {
+                    matches!(
+                        t.split(' ').next(),
+                        Some("Point" | "LineString" | "Polygon")
+                    )
+                })
+        });
+        let planar_edges = column.is_none_or(|c| c.edges() == Edges::Planar);
         let rg_bounds: Vec<SpatialBoundEvidence> = meta
             .row_groups
             .iter()
@@ -1280,13 +1338,21 @@ impl GeoParquetSpatialIndex {
                         return evidence;
                     }
                 }
-                extract_rg_bbox_evidence(rg, bbox_cols, meta)
+                if !planar_edges && rg.num_rows > 0 {
+                    // Coordinate extrema need not contain a geodesic edge.
+                    return SpatialBoundEvidence::Unknown;
+                }
+                covering_evidence(
+                    rg,
+                    bbox_cols,
+                    meta,
+                    crs_semantics,
+                    file_longitudes,
+                    connected,
+                )
             })
             .collect();
-        let crs_semantics = column
-            .map(|c| c.crs_state.pruning_semantics())
-            .unwrap_or(CrsSemantics::Unresolved);
-        let file_bounds = match column.and_then(GeoColumnMeta::bbox) {
+        let file_bounds = match file_bbox {
             Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
             None if crs_semantics == CrsSemantics::GeographicDegrees => {
                 rg_bounds.iter().copied().fold(
@@ -1298,6 +1364,7 @@ impl GeoParquetSpatialIndex {
         };
         Ok(Self {
             column_name,
+            crs_semantics,
             geo_meta,
             bbox_cols,
             rg_bounds,
@@ -1369,14 +1436,8 @@ impl GeoParquetSpatialIndex {
     }
 
     #[inline]
-    fn crs_semantics(&self) -> CrsSemantics {
-        self.crs_state()
-            .map_or(CrsSemantics::Unresolved, GeoCrsState::pruning_semantics)
-    }
-
-    #[inline]
     fn can_prune(&self, bound: SpatialBoundEvidence, query: Bbox2D) -> bool {
-        match self.crs_semantics() {
+        match self.crs_semantics {
             CrsSemantics::GeographicDegrees => bound.can_prune_geographic(query),
             CrsSemantics::Planar => bound.can_prune_planar(query),
             CrsSemantics::Unresolved => bound.can_prune_y_only(query),

@@ -565,3 +565,38 @@ fn polygon_writer_preserves_all_ordinate_bits_and_ring_counts() {
         }
     );
 }
+
+#[test]
+fn xy_polygon_summaries_match_walker_on_wire_boundaries() {
+    let outer = vec![[-0.0, 0.0], [4., 4.], [4., 0.], [-0.0, 0.0]];
+    let hole = vec![[1., 1.], [2., 2.], [2., 1.], [1., 1.]];
+    let rings = vec![outer, vec![], hole];
+    let poly = encode_wkb_polygon(&rings);
+    let multi = encode_wkb_multipolygon(&[vec![], rings]);
+    let check = |bytes: &[u8]| {
+        assert_eq!(wkb_row_summary(bytes), summary::walker_summary(bytes));
+    };
+    for bytes in [&poly, &multi] {
+        for end in 0..=bytes.len() {
+            check(&bytes[..end]);
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        check(&trailing);
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad = bytes.clone();
+            let last = bad.len() - 8;
+            bad[last..].copy_from_slice(&value.to_le_bytes());
+            check(&bad);
+        }
+    }
+    check(&encode_wkb_polygon(&[Vec::<[f64; 2]>::new()]));
+    let mut mixed_endian = multi.clone();
+    mixed_endian[5..9].copy_from_slice(&3u32.to_le_bytes());
+    mixed_endian.extend(fixture(3, 0, false));
+    assert!(wkb_row_summary(&mixed_endian).is_ok());
+    check(&mixed_endian);
+    let mut invalid_child = multi;
+    invalid_child[10] = 2;
+    check(&invalid_child);
+}

@@ -108,37 +108,47 @@ fn merge_bounds(dst: &mut Option<WkbBounds>, other: WkbBounds) {
 }
 
 // Validate finiteness and reduce tightly packed vertices in a single wire-order pass.
-fn axis_bounds<const N: usize, const LITTLE: bool>(
-    coords: &WkbCoordIter<'_>,
-) -> Result<Option<WkbBounds>, WkbDecodeError> {
-    let words = coords.bytes.as_chunks::<8>().0;
+#[inline]
+fn extrema<const N: usize, const LITTLE: bool>(bytes: &[u8]) -> Option<([f64; N], [f64; N])> {
+    let words = bytes.as_chunks::<8>().0;
     let (vertices, _) = words.as_chunks::<N>();
-    let Some((first, rest)) = vertices.split_first() else {
-        return Ok(None);
-    };
-    let mut lo = first.map(|w| super::read_ordinate(w, LITTLE));
+    let (first, rest) = vertices.split_first()?;
+    // Map NaN to +infinity using f64::min. Every non-finite ordinate
+    // then survives as an extremum, so checking the final bounds suffices.
+    let ordinate = |w| super::read_ordinate(w, LITTLE).min(f64::INFINITY);
+    let mut lo = first.map(ordinate);
     let mut hi = lo;
-    let mut all_finite = lo.iter().fold(true, |ok, v| ok & v.is_finite());
-    // Reduce adjacent groups first to shorten the dependency on the
-    // running extrema while checking finiteness in the same pass.
+    // Reduce adjacent groups first to shorten the dependency on running extrema.
     let (groups, tail) = rest.as_chunks::<4>();
     for group in groups {
         for axis in 0..N {
-            let [a, b, c, d] = group.map(|v| super::read_ordinate(v[axis], LITTLE));
-            all_finite &= a.is_finite() & b.is_finite() & c.is_finite() & d.is_finite();
+            // Only the maximum needs the NaN sentinel. The minimum can
+            // reduce the original words independently.
+            let words = group.map(|v| super::read_ordinate(v[axis], LITTLE));
+            let [a, b, c, d] = words;
             lo[axis] = lo[axis].min(a.min(b).min(c.min(d)));
+            let [a, b, c, d] = words.map(|v| v.min(f64::INFINITY));
             hi[axis] = hi[axis].max(a.max(b).max(c.max(d)));
         }
     }
     for vertex in tail {
         for axis in 0..N {
-            let value = super::read_ordinate(vertex[axis], LITTLE);
-            all_finite &= value.is_finite();
+            let value = ordinate(vertex[axis]);
             lo[axis] = lo[axis].min(value);
             hi[axis] = hi[axis].max(value);
         }
     }
-    if !all_finite {
+    Some((lo, hi))
+}
+
+#[inline]
+fn axis_bounds<const N: usize, const LITTLE: bool>(
+    coords: &WkbCoordIter<'_>,
+) -> Result<Option<WkbBounds>, WkbDecodeError> {
+    let Some((lo, hi)) = extrema::<N, LITTLE>(coords.bytes) else {
+        return Ok(None);
+    };
+    if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
         return Err(super::non_finite());
     }
     let dims = coords.dims;
@@ -214,11 +224,114 @@ impl WkbVisitor for SummaryVisitor {
     }
 }
 
+#[inline]
+fn le_count(bytes: &mut &[u8]) -> Option<usize> {
+    let (word, rest) = bytes.split_first_chunk()?;
+    *bytes = rest;
+    Some(u32::from_le_bytes(*word) as usize)
+}
+
+// Only consume canonical XY little-endian polygons. On unfamiliar headers
+// or incomplete payloads the walker supplies its original validation errors.
+#[inline]
+fn polygon_rings(bytes: &mut &[u8], lo: &mut [f64; 2], hi: &mut [f64; 2]) -> Option<()> {
+    for _ in 0..le_count(bytes)? {
+        let len = le_count(bytes)?.checked_mul(16)?;
+        let ring = bytes.split_off(..len)?;
+        if let Some((lower, upper)) = extrema::<2, true>(ring) {
+            for i in 0..2 {
+                lo[i] = lo[i].min(lower[i]);
+                hi[i] = hi[i].max(upper[i]);
+            }
+        }
+    }
+    Some(())
+}
+
+fn polygonal_summary(code: u8, mut bytes: &[u8]) -> Option<WkbRowSummary> {
+    let mut lo = [f64::INFINITY; 2];
+    let mut hi = [f64::NEG_INFINITY; 2];
+    if code == 3 {
+        polygon_rings(&mut bytes, &mut lo, &mut hi)?;
+    } else {
+        for _ in 0..le_count(&mut bytes)? {
+            bytes = bytes.strip_prefix(&[1, 3, 0, 0, 0])?;
+            polygon_rings(&mut bytes, &mut lo, &mut hi)?;
+        }
+    }
+    if !bytes.is_empty() {
+        return None;
+    }
+    let bounds = if hi[0] < lo[0] {
+        None
+    } else {
+        if !lo.iter().chain(&hi).all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(WkbBounds {
+            xmin: lo[0],
+            ymin: lo[1],
+            xmax: hi[0],
+            ymax: hi[1],
+            zmin: None,
+            zmax: None,
+            mmin: None,
+            mmax: None,
+        })
+    };
+    Some(WkbRowSummary {
+        bounds,
+        iso_type_code: i32::from(code),
+    })
+}
+
 /// Summarize one complete geometry without heap allocation.
 ///
 /// Validates finiteness and reduces bounds in a single vertex pass, rejecting trailing bytes
 /// and invalid multi-geometry children.
+#[inline]
 pub fn wkb_row_summary(wkb: &[u8]) -> Result<WkbRowSummary, WkbDecodeError> {
+    // A single XY ring has a fixed-size header. Match only a complete
+    // payload to keep short, single-ring scans on a direct path.
+    if let [1, 3, 0, 0, 0, 1, 0, 0, 0, a, b, c, d, bytes @ ..] = wkb
+        && bytes.len() as u64 == 16 * u64::from(u32::from_le_bytes([*a, *b, *c, *d]))
+    {
+        let coords = WkbCoordIter {
+            bytes,
+            little: true,
+            dims: WkbDims::Xy,
+        };
+        return Ok(WkbRowSummary {
+            bounds: axis_bounds::<2, true>(&coords)?,
+            iso_type_code: 3,
+        });
+    }
+    if let [1, code @ (3 | 6), 0, 0, 0, bytes @ ..] = wkb
+        && let Some(summary) = polygonal_summary(*code, bytes)
+    {
+        return Ok(summary);
+    }
+    if let [1, 1, 0, 0, 0, xy @ ..] = wkb
+        && let ([x, y], []) = xy.as_chunks::<8>()
+    {
+        let mut visitor = SummaryVisitor {
+            code: 1,
+            bounds: None,
+        };
+        super::visit_point(
+            &mut visitor,
+            WkbCoord::xy(f64::from_le_bytes(*x), f64::from_le_bytes(*y)),
+            WkbDims::Xy,
+        )?;
+        return Ok(WkbRowSummary {
+            bounds: visitor.bounds,
+            iso_type_code: 1,
+        });
+    }
+    walker_summary(wkb)
+}
+
+pub(super) fn walker_summary(wkb: &[u8]) -> Result<WkbRowSummary, WkbDecodeError> {
     let mut visitor = SummaryVisitor {
         code: 0,
         bounds: None,
@@ -238,6 +351,7 @@ pub fn wkb_row_summary(wkb: &[u8]) -> Result<WkbRowSummary, WkbDecodeError> {
 ///
 /// Prefer [`wkb_row_summary`] or [`WkbSummary::observe_wkb`] in loops to avoid allocating a
 /// per-row `Vec<i32>`.
+#[inline]
 pub fn wkb_summary(wkb: &[u8]) -> Result<WkbSummary, WkbDecodeError> {
     wkb_row_summary(wkb).map(WkbSummary::from)
 }
