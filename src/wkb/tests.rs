@@ -375,3 +375,126 @@ fn visitor_sees_nested_codes_and_raw_vertex_layout() {
     walk_wkb(&fixture(5, 2, true), true, &mut v).unwrap();
     assert_eq!(v.codes, [2005, 2002]);
 }
+
+#[test]
+fn sequence_bounds_match_scalar_reduction_and_iteration() {
+    for dims in LAYOUTS {
+        for little in [false, true] {
+            for n in 0..18 {
+                let mut wire = vec![u8::from(little)];
+                word(&mut wire, WkbKind::LineString.iso_type_code(dims), little);
+                word(&mut wire, n, little);
+                let mut expected = Vec::new();
+                let mut lo = [f64::INFINITY; 4];
+                let mut hi = [f64::NEG_INFINITY; 4];
+                let axes = dims.stride() / 8;
+                for i in 0..n {
+                    let values = [
+                        if i % 2 == 0 { -0.0 } else { 0.0 },
+                        f64::from((i * 17) % 11) - 5.0,
+                        if i % 3 == 0 { f64::MAX } else { -f64::MAX },
+                        f64::from_bits(u64::from(i) + 1),
+                    ];
+                    expected.push(values);
+                    for (axis, v) in values[..axes].iter().copied().enumerate() {
+                        lo[axis] = lo[axis].min(v);
+                        hi[axis] = hi[axis].max(v);
+                        wire.extend(if little {
+                            v.to_le_bytes()
+                        } else {
+                            v.to_be_bytes()
+                        });
+                    }
+                }
+
+                let mut coords = WkbCoordIter {
+                    bytes: &wire[9..],
+                    dims,
+                    little,
+                };
+                for (i, values) in expected.iter().enumerate() {
+                    assert_eq!(coords.len(), expected.len() - i);
+                    assert_eq!(coords.clone().next(), Some([values[0], values[1]]));
+                    let c = coords.next_coord().unwrap();
+                    assert_eq!(c.x.to_bits(), values[0].to_bits());
+                    assert_eq!(c.y, values[1]);
+                    assert_eq!(c.z, dims.has_z().then_some(values[2]));
+                    assert_eq!(c.m, dims.has_m().then_some(values[axes - 1]));
+                }
+                assert!(coords.next().is_none() && coords.next_coord().is_none());
+                let bounds = wkb_summary(&wire).unwrap().bounds;
+                if n == 0 {
+                    assert!(bounds.is_none());
+                    continue;
+                }
+                let b = bounds.unwrap();
+                for (actual, expected) in [
+                    (Some(b.xmin), Some(lo[0])),
+                    (Some(b.xmax), Some(hi[0])),
+                    (Some(b.ymin), Some(lo[1])),
+                    (Some(b.ymax), Some(hi[1])),
+                    (b.zmin, dims.has_z().then_some(lo[2])),
+                    (b.zmax, dims.has_z().then_some(hi[2])),
+                    (b.mmin, dims.has_m().then_some(lo[axes - 1])),
+                    (b.mmax, dims.has_m().then_some(hi[axes - 1])),
+                ] {
+                    assert_eq!(actual.map(f64::to_bits), expected.map(f64::to_bits));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nonfinite_in_any_lane_rejected_before_sequence_callback() {
+    for dims in LAYOUTS {
+        for little in [false, true] {
+            let mut line = vec![u8::from(little)];
+            word(&mut line, WkbKind::LineString.iso_type_code(dims), little);
+            word(&mut line, 131, little);
+            line.resize(9 + 131 * dims.stride(), 0);
+            for offset in (9..line.len()).step_by(8) {
+                for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                    line[offset..offset + 8].copy_from_slice(&if little {
+                        bad.to_le_bytes()
+                    } else {
+                        bad.to_be_bytes()
+                    });
+                    let mut counter = Counter::default();
+                    assert!(matches!(
+                        walk_wkb(&line, true, &mut counter),
+                        Err(WkbDecodeError::NonFinite(_))
+                    ));
+                    assert_eq!(counter.coords, 0);
+                    assert!(matches!(
+                        wkb_summary(&line),
+                        Err(WkbDecodeError::NonFinite(_))
+                    ));
+                }
+                line[offset..offset + 8].fill(0);
+            }
+        }
+    }
+}
+
+#[test]
+fn polygon_writer_preserves_all_ordinate_bits_and_ring_counts() {
+    let nan = f64::from_bits(0x7ff8_0123_4567_89ab);
+    let rings = vec![
+        vec![],
+        vec![[-0.0, nan]],
+        vec![[1.0, 2.0], [-0.0, nan]],
+        vec![[3., 4.], [3., 4.]],
+        (0..33).map(|i| [f64::from(i), nan]).collect(),
+    ];
+    let mut wire = vec![1, 3, 0, 0, 0, 5, 0, 0, 0];
+    for (ring, count) in rings.iter().zip([0, 1, 3, 2, 34]) {
+        word(&mut wire, count, true);
+        for point in ring.iter().cycle().take(count as usize) {
+            for value in point {
+                wire.extend(value.to_le_bytes());
+            }
+        }
+    }
+    assert_eq!(encode_wkb_polygon(&rings), wire);
+}

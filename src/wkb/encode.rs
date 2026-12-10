@@ -37,9 +37,15 @@ fn write_polygon(out: &mut Vec<u8>, rings: &[Vec<[f64; 2]>]) {
         let needs_close = needs_close(ring);
         let n_pts = ring.len() + usize::from(needs_close);
         out.extend_from_slice(&(n_pts as u32).to_le_bytes());
-        for pt in ring {
-            out.extend_from_slice(&pt[0].to_le_bytes());
-            out.extend_from_slice(&pt[1].to_le_bytes());
+        // Convert a block at a time so each append has one capacity check.
+        // On little-endian machines these conversions are plain copies.
+        let (blocks, tail) = ring.as_chunks::<16>();
+        for block in blocks {
+            let bytes = block.map(|point| point.map(f64::to_le_bytes));
+            out.extend_from_slice(bytes.as_flattened().as_flattened());
+        }
+        for point in tail {
+            out.extend_from_slice(point.map(f64::to_le_bytes).as_flattened());
         }
         if needs_close {
             let first = ring[0];
@@ -179,14 +185,27 @@ impl Encoder<'_> {
     }
 
     fn coord(&mut self, c: WkbCoord) -> Result<(), WkbEncodeError> {
-        if self.dims.has_z() != c.z.is_some() || self.dims.has_m() != c.m.is_some() {
-            return Err(WkbEncodeError::DimensionMismatch);
-        }
-        if !c.finite() {
-            return Err(WkbEncodeError::NonFinite);
-        }
-        for v in [Some(c.x), Some(c.y), c.z, c.m].into_iter().flatten() {
-            self.bytes(&v.to_le_bytes())?;
+        if let Some(out) = &mut self.output {
+            // The sizing pass validated every coordinate before allocation.
+            out.extend_from_slice(&c.x.to_le_bytes());
+            out.extend_from_slice(&c.y.to_le_bytes());
+            if let Some(z) = c.z {
+                out.extend_from_slice(&z.to_le_bytes());
+            }
+            if let Some(m) = c.m {
+                out.extend_from_slice(&m.to_le_bytes());
+            }
+        } else {
+            if self.dims.has_z() != c.z.is_some() || self.dims.has_m() != c.m.is_some() {
+                return Err(WkbEncodeError::DimensionMismatch);
+            }
+            if !c.finite() {
+                return Err(WkbEncodeError::NonFinite);
+            }
+            self.size = self
+                .size
+                .checked_add(self.dims.stride())
+                .ok_or(WkbEncodeError::Overflow)?;
         }
         Ok(())
     }

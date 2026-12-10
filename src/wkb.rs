@@ -148,51 +148,73 @@ impl<'a> WkbCoordIter<'a> {
     pub fn as_bytes(&self) -> &'a [u8] {
         self.bytes
     }
-    /// Advance by one vertex and return every ordinate.
-    pub fn next_coord(&mut self) -> Option<WkbCoord> {
+    #[inline]
+    fn next_words(&mut self) -> Option<&'a [[u8; 8]]> {
         let (chunk, rest) = self.bytes.split_at_checked(self.dims.stride())?;
         self.bytes = rest;
-        let read = if self.little {
-            f64::from_le_bytes
-        } else {
-            f64::from_be_bytes
-        };
-        let mut ordinates = chunk.as_chunks::<8>().0.iter().copied().map(read);
+        Some(chunk.as_chunks::<8>().0)
+    }
+
+    /// Advance by one vertex and return every ordinate.
+    #[inline]
+    pub fn next_coord(&mut self) -> Option<WkbCoord> {
+        let words = self.next_words()?;
+        let read = |i: usize| read_ordinate(words[i], self.little);
         Some(WkbCoord {
-            x: ordinates.next()?,
-            y: ordinates.next()?,
-            z: if self.dims.has_z() {
-                Some(ordinates.next()?)
-            } else {
-                None
-            },
-            m: if self.dims.has_m() {
-                Some(ordinates.next()?)
-            } else {
-                None
-            },
+            x: read(0),
+            y: read(1),
+            z: self.dims.has_z().then(|| read(2)),
+            m: self.dims.has_m().then(|| read(words.len() - 1)),
         })
     }
 
     fn validate(&self) -> Result<(), WkbDecodeError> {
-        let mut coords = self.clone();
-        while let Some(c) = coords.next_coord() {
-            if !c.finite() {
-                return Err(non_finite());
-            }
+        // Every ordinate has the same wire representation, including Z and M.
+        // Reduce blocks so LLVM can check multiple words together and a
+        // bad ordinate near the start of a long line still fails promptly.
+        let finite = |little| {
+            self.bytes.as_chunks::<8>().0.chunks(256).all(|block| {
+                block.iter().fold(true, |ok, &word| {
+                    ok & read_ordinate(word, little).is_finite()
+                })
+            })
+        };
+        let all_finite = if self.little {
+            finite(true)
+        } else {
+            finite(false)
+        };
+        if all_finite {
+            Ok(())
+        } else {
+            Err(non_finite())
         }
-        Ok(())
     }
 }
 
+#[inline]
+fn read_ordinate(word: [u8; 8], little: bool) -> f64 {
+    if little {
+        f64::from_le_bytes(word)
+    } else {
+        f64::from_be_bytes(word)
+    }
+}
+
+#[cold]
 fn non_finite() -> WkbDecodeError {
     WkbDecodeError::NonFinite("non-finite WKB coordinate".into())
 }
 
 impl Iterator for WkbCoordIter<'_> {
     type Item = [f64; 2];
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.next_coord().map(|c| [c.x, c.y])
+        let words = self.next_words()?;
+        Some([
+            read_ordinate(words[0], self.little),
+            read_ordinate(words[1], self.little),
+        ])
     }
 
     #[inline]
@@ -265,6 +287,7 @@ pub trait WkbVisitor {
 ///
 /// When `enforce_child_kind` is `true`, children of `MultiPoint`, `MultiLineString`, and
 /// `MultiPolygon` must carry the matching WKB type tag. Returns the number of bytes consumed.
+#[inline]
 pub fn walk_wkb(
     wkb: &[u8],
     enforce_child_kind: bool,
@@ -275,6 +298,27 @@ pub fn walk_wkb(
             "empty WKB geometry buffer".into(),
         ));
     }
+    // An unflagged XY point has a fixed header and body. Handle complete
+    // points here without setting up the recursive collection cursor.
+    if let Some((point, _)) = wkb.split_first_chunk::<21>() {
+        let little = match point[..5] {
+            [1, 1, 0, 0, 0] => Some(true),
+            [0, 0, 0, 0, 1] => Some(false),
+            _ => None,
+        };
+        if let Some(little) = little {
+            visitor.on_geometry_header(WkbKind::Point, WkbDims::Xy, 1)?;
+            let words = point[5..].as_chunks::<8>().0;
+            let coord = WkbCoord {
+                x: read_ordinate(words[0], little),
+                y: read_ordinate(words[1], little),
+                z: None,
+                m: None,
+            };
+            visit_point(visitor, coord, WkbDims::Xy)?;
+            return Ok(21);
+        }
+    }
     let mut cursor = WkbCursor {
         bytes: wkb,
         at: 0,
@@ -282,6 +326,25 @@ pub fn walk_wkb(
     };
     cursor.walk_geometry(visitor, None, 0)?;
     Ok(cursor.at)
+}
+
+#[inline]
+fn visit_point(
+    visitor: &mut impl WkbVisitor,
+    coord: WkbCoord,
+    dims: WkbDims,
+) -> Result<(), WkbDecodeError> {
+    if coord.finite() {
+        visitor.on_point_coord(coord)
+    } else if coord.x.is_nan()
+        && coord.y.is_nan()
+        && coord.z.is_none_or(f64::is_nan)
+        && coord.m.is_none_or(f64::is_nan)
+    {
+        visitor.on_empty_point(dims)
+    } else {
+        Err(non_finite())
+    }
 }
 
 struct WkbCursor<'a> {
@@ -425,17 +488,7 @@ impl<'a> WkbCursor<'a> {
                 let coord = iter.next_coord().ok_or_else(|| {
                     WkbDecodeError::Malformed("truncated WKB geometry payload".into())
                 })?;
-                if coord.finite() {
-                    visitor.on_point_coord(coord)
-                } else if coord.x.is_nan()
-                    && coord.y.is_nan()
-                    && coord.z.is_none_or(f64::is_nan)
-                    && coord.m.is_none_or(f64::is_nan)
-                {
-                    visitor.on_empty_point(dims)
-                } else {
-                    Err(non_finite())
-                }
+                visit_point(visitor, coord, dims)
             }
             WkbKind::LineString => {
                 let n = self.u32(little)? as usize;
