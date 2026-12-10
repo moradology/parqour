@@ -1171,10 +1171,18 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
         }
     }
 
-    let is_legacy_min_max = min_value.is_none() || max_value.is_none();
+    // Bounds come from exactly one source: the v2 `min_value`/`max_value` pair when either is
+    // present, otherwise the deprecated `min`/`max` pair. Never mix the two, and only flag the
+    // result legacy when legacy bounds were actually used.
+    let (min_value, max_value, is_legacy_min_max) = if min_value.is_some() || max_value.is_some() {
+        (min_value, max_value, false)
+    } else {
+        let legacy = old_min.is_some() || old_max.is_some();
+        (old_min, old_max, legacy)
+    };
     Ok(ColumnStats {
-        min_value: min_value.or(old_min),
-        max_value: max_value.or(old_max),
+        min_value,
+        max_value,
         null_count,
         nan_count,
         is_legacy_min_max,
@@ -1547,3 +1555,6 @@ mod compression_codec_tests;
 mod schema_depth_tests;
 #[cfg(test)]
 mod schema_path_tests;
+
+#[cfg(test)]
+mod statistics_tests;
