@@ -193,6 +193,9 @@ impl ParquetFile {
                 self.meta.leaves.len()
             ))
         })?;
+        if let crate::PhysicalType::Unknown(id) = leaf.physical_type {
+            return Err(Unsupported::Type(format!("physical type id {id}")).into());
+        }
         let label = || leaf.path.join(".");
         let chunk = rg
             .columns

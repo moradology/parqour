@@ -40,19 +40,6 @@ fn logical_type_label(lt: Option<&LogicalType>) -> Value {
     }
 }
 
-fn physical_type_label(pt: PhysicalType) -> &'static str {
-    match pt {
-        PhysicalType::Boolean => "BOOLEAN",
-        PhysicalType::Int32 => "INT32",
-        PhysicalType::Int64 => "INT64",
-        PhysicalType::Int96 => "INT96",
-        PhysicalType::Float => "FLOAT",
-        PhysicalType::Double => "DOUBLE",
-        PhysicalType::ByteArray => "BYTE_ARRAY",
-        PhysicalType::FixedLenByteArray => "FIXED_LEN_BYTE_ARRAY",
-    }
-}
-
 fn is_unsigned_int(lt: Option<&LogicalType>, expected_bits: i8) -> bool {
     matches!(
         lt,
@@ -81,7 +68,7 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
         if leaf.physical_type() == PhysicalType::Int96 {
             skipped_columns.push(json!({
                 "name": leaf.path().join("."),
-                "physical_type": physical_type_label(leaf.physical_type()),
+                "physical_type": leaf.physical_type().to_string(),
                 "reason": "INT96 is unsupported by mini-parquet",
             }));
             continue;
@@ -167,7 +154,7 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
         obj.insert("path".into(), json!(leaf.path()));
         obj.insert(
             "physical_type".into(),
-            Value::String(physical_type_label(leaf.physical_type()).to_string()),
+            Value::String(leaf.physical_type().to_string()),
         );
         obj.insert(
             "logical_type".into(),

@@ -22,7 +22,7 @@ fn shared_ancestor_footer(name_len: usize, leaves: usize) -> Vec<u8> {
     fmd.write_stop();
     for i in 0..leaves {
         let mut sl = 0i16;
-        fmd.write_i32_field(&mut sl, 1, PhysicalType::Int32 as i32);
+        fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::Int32));
         fmd.write_str_field(&mut sl, 4, &format!("c{i}"));
         fmd.write_stop();
     }

@@ -24,57 +24,101 @@ pub const MAX_SCHEMA_PATH_BYTES: usize = 32 * 1024 * 1024;
 /// permits tens of millions of entries (hundreds of MB of decoded metadata).
 pub const MAX_ROW_GROUPS: usize = 1 << 20;
 
-/// Parquet physical (storage) type of a leaf column.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PhysicalType {
-    /// Single-bit boolean.
-    Boolean = 0,
-    /// 32-bit signed integer.
-    Int32 = 1,
-    /// 64-bit signed integer.
-    Int64 = 2,
-    /// Deprecated 96-bit integer (legacy timestamps).
-    Int96 = 3,
-    /// IEEE-754 32-bit float.
-    Float = 4,
-    /// IEEE-754 64-bit float.
-    Double = 5,
-    /// Variable-length byte array.
-    ByteArray = 6,
-    /// Fixed-length byte array (`type_length` bytes per value).
-    FixedLenByteArray = 7,
+// Keep the footer parser and writer on the same wire IDs, including future values.
+macro_rules! wire_enum {
+    ($(#[$attr:meta])* pub enum $name:ident { $($(#[$doc:meta])* $variant:ident = $id:literal,)* }) => {
+        $(#[$attr])*
+        #[non_exhaustive]
+        pub enum $name {
+            $($(#[$doc])* $variant,)*
+            /// Unrecognized or unsupported Parquet wire ID.
+            Unknown(i32),
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    Self::Unknown(id) => write!(f, "{} (id {id})", self.as_str()),
+                    _ => f.write_str(self.as_str()),
+                }
+            }
+        }
+
+        impl From<i32> for $name {
+            fn from(id: i32) -> Self {
+                match id {
+                    $($id => Self::$variant,)*
+                    other => Self::Unknown(other),
+                }
+            }
+        }
+
+        impl From<$name> for i32 {
+            fn from(value: $name) -> Self {
+                match value {
+                    $($name::$variant => $id,)*
+                    $name::Unknown(id) => id,
+                }
+            }
+        }
+    };
+}
+
+wire_enum! {
+    /// Parquet physical (storage) type of a leaf column.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum PhysicalType {
+        /// Single-bit boolean.
+        Boolean = 0,
+        /// 32-bit signed integer.
+        Int32 = 1,
+        /// 64-bit signed integer.
+        Int64 = 2,
+        /// Deprecated 96-bit integer (legacy timestamps).
+        Int96 = 3,
+        /// IEEE-754 32-bit float.
+        Float = 4,
+        /// IEEE-754 64-bit float.
+        Double = 5,
+        /// Variable-length byte array.
+        ByteArray = 6,
+        /// Fixed-length byte array (`type_length` bytes per value).
+        FixedLenByteArray = 7,
+    }
 }
 
 impl PhysicalType {
-    fn from_i32(v: i32) -> Result<Self, ParquetError> {
-        match v {
-            0 => Ok(Self::Boolean),
-            1 => Ok(Self::Int32),
-            2 => Ok(Self::Int64),
-            3 => Ok(Self::Int96),
-            4 => Ok(Self::Float),
-            5 => Ok(Self::Double),
-            6 => Ok(Self::ByteArray),
-            7 => Ok(Self::FixedLenByteArray),
-            other => Err(Unsupported::Type(format!("physical type id {other}")).into()),
+    /// Parquet name, or `"unknown"` for an unrecognized ID.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Boolean => "BOOLEAN",
+            Self::Int32 => "INT32",
+            Self::Int64 => "INT64",
+            Self::Int96 => "INT96",
+            Self::Float => "FLOAT",
+            Self::Double => "DOUBLE",
+            Self::ByteArray => "BYTE_ARRAY",
+            Self::FixedLenByteArray => "FIXED_LEN_BYTE_ARRAY",
+            Self::Unknown(_) => "unknown",
         }
     }
 }
 
-/// Page compression codec supported by this crate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum CompressionCodec {
-    /// No compression.
-    Uncompressed = 0,
-    /// Snappy (raw block format); needs the `snappy` feature.
-    Snappy = 1,
-    /// Gzip (DEFLATE with gzip framing); needs the `gzip` feature.
-    Gzip = 2,
-    /// Brotli; needs the `brotli` feature.
-    Brotli = 4,
-    /// Zstandard; needs the `zstd` feature.
-    Zstd = 6,
+wire_enum! {
+    /// Page compression codec supported by this crate.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum CompressionCodec {
+        /// No compression.
+        Uncompressed = 0,
+        /// Snappy (raw block format); needs the `snappy` feature.
+        Snappy = 1,
+        /// Gzip (DEFLATE with gzip framing); needs the `gzip` feature.
+        Gzip = 2,
+        /// Brotli; needs the `brotli` feature.
+        Brotli = 4,
+        /// Zstandard; needs the `zstd` feature.
+        Zstd = 6,
+    }
 }
 
 impl CompressionCodec {
@@ -86,27 +130,11 @@ impl CompressionCodec {
             Self::Gzip => "gzip",
             Self::Brotli => "brotli",
             Self::Zstd => "zstd",
+            Self::Unknown(3) => "lzo",
+            Self::Unknown(5) => "lz4",
+            Self::Unknown(7) => "lz4_raw",
+            Self::Unknown(_) => "unknown",
         }
-    }
-
-    fn from_i32(v: i32) -> Result<Self, ParquetError> {
-        match v {
-            0 => Ok(Self::Uncompressed),
-            1 => Ok(Self::Snappy),
-            2 => Ok(Self::Gzip),
-            4 => Ok(Self::Brotli),
-            6 => Ok(Self::Zstd),
-            3 => Err(Unsupported::Codec("LZO".into()).into()),
-            5 => Err(Unsupported::Codec("LZ4".into()).into()),
-            7 => Err(Unsupported::Codec("LZ4_RAW".into()).into()),
-            other => Err(Unsupported::Codec(format!("id {other}")).into()),
-        }
-    }
-}
-
-impl std::fmt::Display for CompressionCodec {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -129,41 +157,50 @@ impl std::str::FromStr for CompressionCodec {
     }
 }
 
-/// Parquet value or level encoding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Encoding {
-    /// `PLAIN`: values stored back-to-back.
-    Plain = 0,
-    /// Deprecated `PLAIN_DICTIONARY` (dictionary page + RLE/bit-packed indices).
-    PlainDictionary = 2,
-    /// `RLE`: hybrid run-length / bit-packed encoding.
-    Rle = 3,
-    /// Deprecated `BIT_PACKED` level encoding.
-    BitPacked = 4,
-    /// `DELTA_BINARY_PACKED` integer encoding.
-    DeltaBinaryPacked = 5,
-    /// `DELTA_LENGTH_BYTE_ARRAY`: delta-encoded lengths followed by concatenated bytes.
-    DeltaLengthByteArray = 6,
-    /// `DELTA_BYTE_ARRAY`: incremental (prefix/suffix) byte-array encoding.
-    DeltaByteArray = 7,
-    /// `RLE_DICTIONARY`: dictionary page + RLE/bit-packed indices.
-    RleDictionary = 8,
+wire_enum! {
+    /// Parquet value or level encoding.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub enum Encoding {
+        /// `PLAIN`: values stored back-to-back.
+        Plain = 0,
+        /// Deprecated `PLAIN_DICTIONARY` (dictionary page + RLE/bit-packed indices).
+        PlainDictionary = 2,
+        /// `RLE`: hybrid run-length / bit-packed encoding.
+        Rle = 3,
+        /// Deprecated `BIT_PACKED` level encoding.
+        BitPacked = 4,
+        /// `DELTA_BINARY_PACKED` integer encoding.
+        DeltaBinaryPacked = 5,
+        /// `DELTA_LENGTH_BYTE_ARRAY`: delta-encoded lengths followed by concatenated bytes.
+        DeltaLengthByteArray = 6,
+        /// `DELTA_BYTE_ARRAY`: incremental (prefix/suffix) byte-array encoding.
+        DeltaByteArray = 7,
+        /// `RLE_DICTIONARY`: dictionary page + RLE/bit-packed indices.
+        RleDictionary = 8,
+    }
 }
 
 impl Encoding {
-    fn from_i32(v: i32) -> Result<Self, ParquetError> {
-        match v {
-            0 => Ok(Self::Plain),
-            2 => Ok(Self::PlainDictionary),
-            3 => Ok(Self::Rle),
-            4 => Ok(Self::BitPacked),
-            5 => Ok(Self::DeltaBinaryPacked),
-            6 => Ok(Self::DeltaLengthByteArray),
-            7 => Ok(Self::DeltaByteArray),
-            8 => Ok(Self::RleDictionary),
-            9 => Err(Unsupported::Encoding("BYTE_STREAM_SPLIT".into()).into()),
-            other => Err(Unsupported::Encoding(format!("id {other}")).into()),
+    /// Parquet name, or `"unknown"` for an unrecognized ID.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "PLAIN",
+            Self::PlainDictionary => "PLAIN_DICTIONARY",
+            Self::Rle => "RLE",
+            Self::BitPacked => "BIT_PACKED",
+            Self::DeltaBinaryPacked => "DELTA_BINARY_PACKED",
+            Self::DeltaLengthByteArray => "DELTA_LENGTH_BYTE_ARRAY",
+            Self::DeltaByteArray => "DELTA_BYTE_ARRAY",
+            Self::RleDictionary => "RLE_DICTIONARY",
+            Self::Unknown(9) => "BYTE_STREAM_SPLIT",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+
+    fn read_page_encoding(r: &mut CompactReader<'_>) -> Result<Self, ParquetError> {
+        match Self::from(r.read_i32()?) {
+            unknown @ Self::Unknown(_) => Err(Unsupported::Encoding(unknown.to_string()).into()),
+            encoding => Ok(encoding),
         }
     }
 }
@@ -740,15 +777,19 @@ impl ColumnMetaData {
         };
         let data_off = self.data_page_offset;
         let len = self.total_compressed_size;
+        // A dictionary-only empty chunk has no first data page.
+        let dictionary_only = self.num_values == 0
+            && data_off == 0
+            && self.dictionary_page_offset.is_some_and(|offset| offset > 0);
         let mut start = data_off;
         if let Some(dict_off) = self.dictionary_page_offset {
-            if len > 0 && dict_off >= data_off {
+            if !dictionary_only && len > 0 && dict_off >= data_off {
                 return Err(ParquetError::plan(format!(
                     "Parquet dictionary page offset {dict_off} does not precede data page offset {data_off}{}",
                     col_label()
                 )));
             }
-            if dict_off > 0 && dict_off < start {
+            if dictionary_only || (dict_off > 0 && dict_off < start) {
                 start = dict_off;
             }
         }
@@ -763,7 +804,7 @@ impl ColumnMetaData {
                 range.end()
             )));
         }
-        if len > 0 && (data_off < range.start() || data_off >= range.end()) {
+        if !dictionary_only && len > 0 && (data_off < range.start() || data_off >= range.end()) {
             return Err(ParquetError::plan(format!(
                 "Parquet data page offset {data_off} outside column byte range {}..{}{}",
                 range.start(),
@@ -832,6 +873,7 @@ pub struct FileMetaData {
     pub(crate) leaves: Vec<LeafColumn>,
     pub(crate) num_rows: u64,
     pub(crate) row_groups: Vec<RowGroupMetaData>,
+    pub(crate) key_value_metadata_raw: Vec<RawKeyValue>,
     pub(crate) key_value_metadata: HashMap<String, String>,
     pub(crate) column_orders: Vec<ColumnOrder>,
 }
@@ -862,9 +904,23 @@ impl FileMetaData {
         &self.row_groups
     }
 
-    /// Footer key/value metadata (entries with no value are dropped).
+    /// Footer entries with a UTF-8 key and a present UTF-8 value.
     pub fn key_value_metadata(&self) -> &HashMap<String, String> {
         &self.key_value_metadata
+    }
+
+    /// All footer key/value entries in wire order, including omitted values and non-UTF-8 bytes.
+    pub fn key_value_metadata_bytes(&self) -> &[(Vec<u8>, Option<Vec<u8>>)] {
+        &self.key_value_metadata_raw
+    }
+
+    /// Last recorded value for a byte key, skipping entries with an omitted value.
+    pub fn key_value_bytes(&self, key: &[u8]) -> Option<&[u8]> {
+        self.key_value_metadata_raw
+            .iter()
+            .rev()
+            .filter(|(k, _)| k == key)
+            .find_map(|(_, v)| v.as_deref())
     }
 
     /// Per-leaf statistics sort orders as written; empty when the writer omitted them.
@@ -1000,6 +1056,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
     let mut schema = Vec::new();
     let mut num_rows = 0i64;
     let mut row_groups = Vec::new();
+    let mut kv_raw = Vec::new();
     let mut kv = HashMap::new();
     let mut column_orders = Vec::new();
 
@@ -1046,9 +1103,12 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
                 }
                 for _ in 0..count {
                     let (k, v) = read_key_value(&mut r)?;
-                    if let Some(val) = v {
-                        kv.insert(k, val);
+                    if let Some(val) = v.as_deref()
+                        && let (Ok(k), Ok(v)) = (std::str::from_utf8(&k), std::str::from_utf8(val))
+                    {
+                        kv.insert(k.to_owned(), v.to_owned());
                     }
+                    kv_raw.push((k, v));
                 }
             }
             (7, CompactType::List) => {
@@ -1075,6 +1135,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
         leaves,
         num_rows: non_negative(num_rows, "file num_rows")?,
         row_groups,
+        key_value_metadata_raw: kv_raw,
         key_value_metadata: kv,
         column_orders,
     })
@@ -1131,7 +1192,7 @@ fn read_schema_element(r: &mut CompactReader<'_>) -> Result<SchemaElement, Parqu
 
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
-            (1, CompactType::I32) => physical_type = Some(PhysicalType::from_i32(r.read_i32()?)?),
+            (1, CompactType::I32) => physical_type = Some(PhysicalType::from(r.read_i32()?)),
             (2, CompactType::I32) => type_length = Some(r.read_i32()?),
             (3, CompactType::I32) => repetition = Some(Repetition::from_i32(r.read_i32()?)?),
             (4, CompactType::Binary) => name = r.read_string()?,
@@ -1303,14 +1364,16 @@ fn read_time_or_timestamp_type(
     Ok((is_adjusted_to_utc, unit))
 }
 
-fn read_key_value(r: &mut CompactReader<'_>) -> Result<(String, Option<String>), ParquetError> {
+type RawKeyValue = (Vec<u8>, Option<Vec<u8>>);
+
+fn read_key_value(r: &mut CompactReader<'_>) -> Result<RawKeyValue, ParquetError> {
     let mut last = 0i16;
-    let mut key = String::new();
+    let mut key = Vec::new();
     let mut val = None;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
-            (1, CompactType::Binary) => key = r.read_string()?,
-            (2, CompactType::Binary) => val = Some(r.read_string()?),
+            (1, CompactType::Binary) => key = r.read_binary()?.to_vec(),
+            (2, CompactType::Binary) => val = Some(r.read_binary()?.to_vec()),
             (_, w) => r.skip_value(w)?,
         }
     }
@@ -1381,14 +1444,14 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
 
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
-            (1, CompactType::I32) => physical_type = PhysicalType::from_i32(r.read_i32()?)?,
+            (1, CompactType::I32) => physical_type = PhysicalType::from(r.read_i32()?),
             (2, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::I32 {
                     return Err(ParquetError::footer("encodings list must be I32".into()));
                 }
                 for _ in 0..count {
-                    encodings.push(Encoding::from_i32(r.read_i32()?)?);
+                    encodings.push(Encoding::from(r.read_i32()?));
                 }
             }
             (3, CompactType::List) => {
@@ -1400,7 +1463,7 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
                     path_in_schema.push(r.read_string()?);
                 }
             }
-            (4, CompactType::I32) => codec = CompressionCodec::from_i32(r.read_i32()?)?,
+            (4, CompactType::I32) => codec = CompressionCodec::from(r.read_i32()?),
             (5, CompactType::I64) => num_values = r.read_i64()?,
             (6, CompactType::I64) => total_uncompressed_size = r.read_i64()?,
             (7, CompactType::I64) => total_compressed_size = r.read_i64()?,
@@ -1810,13 +1873,9 @@ fn read_v1_or_dict_page_header(
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::I32) => num_values = r.read_i32()?,
-            (2, CompactType::I32) => encoding = Encoding::from_i32(r.read_i32()?)?,
-            (3, CompactType::I32) if !dictionary => {
-                def_encoding = Encoding::from_i32(r.read_i32()?)?
-            }
-            (4, CompactType::I32) if !dictionary => {
-                rep_encoding = Encoding::from_i32(r.read_i32()?)?
-            }
+            (2, CompactType::I32) => encoding = Encoding::read_page_encoding(r)?,
+            (3, CompactType::I32) if !dictionary => def_encoding = Encoding::read_page_encoding(r)?,
+            (4, CompactType::I32) if !dictionary => rep_encoding = Encoding::read_page_encoding(r)?,
             (_, w) => r.skip_value(w)?,
         }
     }
@@ -1848,7 +1907,7 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::I32) => num_values = r.read_i32()?,
-            (4, CompactType::I32) => encoding = Encoding::from_i32(r.read_i32()?)?,
+            (4, CompactType::I32) => encoding = Encoding::read_page_encoding(r)?,
             (5, CompactType::I32) => def_len = r.read_i32()?,
             (6, CompactType::I32) => rep_len = r.read_i32()?,
             (7, CompactType::BoolTrue) => is_compressed = true,

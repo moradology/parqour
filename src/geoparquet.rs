@@ -468,9 +468,16 @@ fn parse_bbox_json(v: &Value) -> Option<[f64; 4]> {
 /// CRS, with legacy PROJJSON preferred over a native authority identifier.
 pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>, ParquetError> {
     let mut result = meta
-        .key_value_metadata
-        .get("geo")
-        .map(|s| parse_legacy_geo(s))
+        .key_value_bytes(b"geo")
+        .map(|bytes| {
+            let s = std::str::from_utf8(bytes).map_err(|e| {
+                ParquetError::corrupt(
+                    Stage::GeoMetadata,
+                    format!("geo metadata is not valid UTF-8: {e}"),
+                )
+            })?;
+            parse_legacy_geo(s)
+        })
         .transpose()?;
     let native_only = result.is_none();
     for leaf in &meta.leaves {

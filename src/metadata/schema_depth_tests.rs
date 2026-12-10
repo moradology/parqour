@@ -19,7 +19,7 @@ fn build_nested_schema_parquet(chain_len: usize) -> Vec<u8> {
     }
     // Terminal leaf
     let mut sl = 0i16;
-    fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::Int64));
     fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
     fmd.write_str_field(&mut sl, 4, "leaf");
     fmd.write_stop();
@@ -95,7 +95,7 @@ fn rejects_schema_with_excess_or_negative_num_children() {
     fmd.write_i32_field(&mut sl, 5, 5);
     fmd.write_stop();
     let mut sl = 0i16;
-    fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::Int64));
     fmd.write_str_field(&mut sl, 4, "x");
     fmd.write_stop();
     fmd.write_stop();
