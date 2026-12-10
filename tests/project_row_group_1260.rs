@@ -412,3 +412,219 @@ fn opaque_footer_metadata_preserves_bytes_and_integer_projection() {
         assert!(err.to_string().contains("UTF-8"), "{err}");
     }
 }
+
+mod repeated_strings {
+    use super::*;
+    use Repetition::{Optional, Repeated, Required};
+    use common::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+    use common::pages::wrap_data_page_v1;
+    use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+
+    fn container(name: &str, rep: Repetition, converted_type: i32) -> FixtureSchema {
+        FixtureSchema::Group {
+            name: name.into(),
+            rep,
+            num_children: 1,
+            converted_type: Some(converted_type),
+        }
+    }
+
+    fn leaf(name: &str, rep: Repetition) -> FixtureSchema {
+        FixtureSchema::leaf(name, PhysicalType::ByteArray, rep)
+    }
+
+    // Each physical string is "a". Emit one RLE run per rep/def slot.
+    fn chunk(
+        b: &mut ParquetFixtureBuilder,
+        path: &[&str],
+        rep: &[u16],
+        def: &[u16],
+        max_def: u16,
+    ) -> FixtureChunk {
+        let mut payload = Vec::new();
+        for levels in [rep, def] {
+            payload.extend_from_slice(&(levels.len() as u32 * 2).to_le_bytes());
+            for &level in levels {
+                payload.extend_from_slice(&[2, level as u8]);
+            }
+        }
+        for _ in def.iter().filter(|&&d| d == max_def) {
+            payload.extend_from_slice(b"\x01\0\0\0a");
+        }
+        let (page, uncomp, comp) =
+            wrap_data_page_v1(payload.len(), &payload, def.len(), Encoding::Plain);
+        FixtureChunk {
+            pt: PhysicalType::ByteArray,
+            path: path.iter().map(|s| s.to_string()).collect(),
+            codec: CompressionCodec::Uncompressed,
+            encoding: Encoding::Plain,
+            offset: b.write_page_bytes(&page),
+            uncomp,
+            comp,
+            num_values: def.len(),
+            min_value: None,
+            max_value: None,
+            null_count: None,
+        }
+    }
+
+    fn read(
+        mut schema: Vec<FixtureSchema>,
+        columns: &[(&[&str], &[u16], u16)],
+        rep: &[u16],
+        entry: u16,
+    ) -> DecodedColumn {
+        let mut b = ParquetFixtureBuilder::new();
+        schema.insert(0, FixtureSchema::group("schema", Required, 1));
+        b.set_schema(schema);
+        let start = b.len();
+        let chunks = columns
+            .iter()
+            .map(|(path, def, max)| chunk(&mut b, path, rep, def, *max))
+            .collect();
+        b.push_row_group(
+            start,
+            rep.iter().filter(|&&r| r == 0).count() as i64,
+            (b.len() - start) as i64,
+            chunks,
+        );
+        let bytes = b.finish().0;
+        let file = ParquetFile::from_slice(&bytes).unwrap();
+        let (path, def, _) = columns.last().unwrap();
+        let leaf = file.leaf_index(path).unwrap();
+        assert_eq!(
+            file.metadata().leaves()[leaf].repeated_def_level(),
+            Some(entry)
+        );
+        let column = common::decode_path(&bytes, 0, path).unwrap();
+        assert_eq!(column.levels().rep_levels(), Some(rep));
+        assert_eq!(column.levels().def_levels(), Some(*def));
+        column
+    }
+
+    #[test]
+    fn list_nullability_matrix() {
+        for outer in [Required, Optional] {
+            for element in [Required, Optional] {
+                let entry = 1 + u16::from(outer == Optional);
+                let max = entry + u16::from(element == Optional);
+                let mut def = vec![entry - 1]; // empty list
+                let mut rep = vec![0];
+                let mut expected = vec![vec![]];
+                if outer == Optional {
+                    def.push(0);
+                    rep.push(0);
+                    expected.push(vec![]);
+                }
+                def.push(max);
+                rep.push(0);
+                let mut populated = vec![Some("a".to_owned())];
+                if element == Optional {
+                    def.push(entry);
+                    rep.push(1);
+                    populated.push(None);
+                }
+                expected.push(populated);
+                let col = read(
+                    vec![
+                        container("values", outer, 3),
+                        FixtureSchema::group("list", Repeated, 1),
+                        leaf("element", element),
+                    ],
+                    &[(LIST, &def, max)],
+                    &rep,
+                    entry,
+                );
+                assert_eq!(
+                    col.into_row_grouped_strings(expected.len()).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_level_list_and_map_values() {
+        let col = read(
+            vec![container("list", Optional, 3), leaf("item", Repeated)],
+            &[(&["list", "item"], &[1, 0, 2], 2)],
+            &[0, 0, 0],
+            2,
+        );
+        assert_eq!(
+            col.into_row_grouped_strings(3).unwrap(),
+            [vec![], vec![], vec![Some("a".into())]]
+        );
+
+        let col = read(
+            vec![
+                container("map", Optional, 1),
+                FixtureSchema::group("key_value", Repeated, 2),
+                leaf("key", Required),
+                leaf("value", Optional),
+            ],
+            &[
+                (&["map", "key_value", "key"], &[1, 2, 2], 2),
+                (&["map", "key_value", "value"], &[1, 2, 3], 3),
+            ],
+            &[0, 0, 1],
+            2,
+        );
+        assert_eq!(
+            col.into_row_grouped_strings(2).unwrap(),
+            [vec![], vec![None, Some("a".into())]]
+        );
+    }
+
+    #[test]
+    fn manually_assembled_column_needs_a_threshold_only_for_ambiguous_slots() {
+        let manual = |def| {
+            DecodedColumn::new(
+                TypedValues::ByteArray(vec![b"a".to_vec()]),
+                Levels::Repeated {
+                    max_def: 2,
+                    max_rep: 1,
+                    rep: vec![0, 0],
+                    def,
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            manual(vec![0, 2]).into_row_grouped_strings(2).unwrap(),
+            [vec![], vec![Some("a".into())]]
+        );
+        assert_eq!(
+            manual(vec![1, 2])
+                .into_row_grouped_strings(2)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            manual(vec![1, 2])
+                .into_row_grouped_strings_at(2, 2)
+                .unwrap(),
+            [vec![], vec![Some("a".into())]]
+        );
+    }
+
+    #[test]
+    fn nested_repetition_rejects_both_grouping_methods() {
+        let col = read(
+            vec![
+                FixtureSchema::group("outer", Repeated, 1),
+                leaf("inner", Repeated),
+            ],
+            &[(&["outer", "inner"], &[2, 2], 2)],
+            &[0, 2],
+            2,
+        );
+        for result in [
+            col.clone().into_row_grouped_strings(1),
+            col.into_row_grouped_strings_at(1, 2),
+        ] {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+    }
+}

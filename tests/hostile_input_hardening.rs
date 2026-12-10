@@ -213,7 +213,7 @@ fn file_with_empty_row_groups(count: usize) -> Vec<u8> {
 fn footer_rejects_row_group_count_above_limit() {
     let err = ParquetFile::from_slice(&file_with_empty_row_groups(MAX_ROW_GROUPS + 1)).unwrap_err();
     assert!(err.to_string().contains("row group count"), "{err}");
-    assert_eq!(err.stage(), Some(Stage::Footer));
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
 }
 
 #[test]

@@ -22,6 +22,7 @@ pub enum FixtureSchema {
         name: String,
         rep: Repetition,
         num_children: i32,
+        converted_type: Option<i32>,
     },
     Leaf {
         name: String,
@@ -47,6 +48,7 @@ impl FixtureSchema {
             name: name.into(),
             rep,
             num_children,
+            converted_type: None,
         }
     }
 
@@ -137,6 +139,7 @@ pub struct ParquetFixtureBuilder {
     row_groups: Vec<RowGroupRecord>,
     rg_spans: Vec<(usize, usize)>,
     kv_meta: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub created_by: Option<String>,
     column_orders: FixtureColumnOrders,
 }
 
@@ -156,6 +159,7 @@ impl ParquetFixtureBuilder {
             row_groups: Vec::new(),
             rg_spans: Vec::new(),
             kv_meta: Vec::new(),
+            created_by: None,
             column_orders: FixtureColumnOrders::Omit,
         }
     }
@@ -169,6 +173,7 @@ impl ParquetFixtureBuilder {
             row_groups: Vec::new(),
             rg_spans: Vec::new(),
             kv_meta: Vec::new(),
+            created_by: None,
             column_orders: FixtureColumnOrders::Omit,
         }
     }
@@ -283,10 +288,14 @@ impl ParquetFixtureBuilder {
                     name,
                     rep,
                     num_children,
+                    converted_type,
                 } => {
                     fmd.write_i32_field(&mut l, 3, *rep as i32);
                     fmd.write_str_field(&mut l, 4, name);
                     fmd.write_i32_field(&mut l, 5, *num_children);
+                    if let Some(ct) = converted_type {
+                        fmd.write_i32_field(&mut l, 6, *ct);
+                    }
                 }
                 FixtureSchema::Leaf {
                     name,
@@ -456,6 +465,10 @@ impl ParquetFixtureBuilder {
                 }
                 fmd.write_stop();
             }
+        }
+
+        if let Some(writer) = self.created_by {
+            fmd.write_str_field(&mut fl, 6, &writer);
         }
 
         // Field 7: column_orders

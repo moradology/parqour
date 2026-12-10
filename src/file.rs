@@ -3,7 +3,7 @@
 use std::fmt;
 use std::future::Future;
 
-use crate::encoding::{self, DEFAULT_MAX_COLUMN_BYTES, DecodedColumn, check_cancel};
+use crate::encoding::{self, DecodedColumn, check_cancel};
 use crate::memory::{MemoryPool, Reservation};
 use crate::metadata::{
     ColumnMetaData, FileMetaData, FooterParse, LeafColumn, RowGroupMetaData,
@@ -347,7 +347,6 @@ impl AdmittedRowGroup<'_> {
                 chunks.len()
             )));
         }
-        let max_column_bytes = opts.max_column_bytes.unwrap_or(DEFAULT_MAX_COLUMN_BYTES);
         let mut columns = Vec::with_capacity(chunks.len());
         for (planned, raw) in plan.chunks.iter().zip(chunks) {
             let raw = raw.as_ref();
@@ -364,9 +363,9 @@ impl AdmittedRowGroup<'_> {
                 leaf,
                 cm,
                 raw,
-                max_column_bytes,
+                opts,
                 &mut self.reservation,
-                opts.cancel,
+                plan.file.meta.created_by(),
             )?;
             encoding::validate_row_cardinality(leaf, &dc, plan.rg.num_rows)?;
             columns.push((planned.leaf, Some(dc)));
@@ -454,8 +453,10 @@ impl DecodedRowGroup {
 
 /// Options for [`AdmittedRowGroup::decode`].
 #[non_exhaustive]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct DecodeOptions<'a> {
+    /// Verify any page checksum over its serialized payload before decoding (default true).
+    pub verify_crc: bool,
     /// Cap on cumulative decoded value bytes per column chunk; `None` means the default of
     /// 512 MiB. Always enforced.
     pub max_column_bytes: Option<usize>,
@@ -464,10 +465,26 @@ pub struct DecodeOptions<'a> {
     pub cancel: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
+impl Default for DecodeOptions<'_> {
+    fn default() -> Self {
+        Self {
+            verify_crc: true,
+            max_column_bytes: None,
+            cancel: None,
+        }
+    }
+}
+
 impl<'a> DecodeOptions<'a> {
     /// Default options.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Set [`Self::verify_crc`].
+    pub fn with_verify_crc(mut self, verify: bool) -> Self {
+        self.verify_crc = verify;
+        self
     }
 
     /// Set [`Self::max_column_bytes`].
@@ -487,6 +504,7 @@ impl fmt::Debug for DecodeOptions<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodeOptions")
             .field("max_column_bytes", &self.max_column_bytes)
+            .field("verify_crc", &self.verify_crc)
             .field("cancel", &self.cancel.map(|_| ".."))
             .finish()
     }

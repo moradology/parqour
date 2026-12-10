@@ -56,7 +56,7 @@ fn long_shared_name_times_many_leaves_hits_path_budget() {
     assert!(footer.len() < 128 * 1024);
     assert!(name_len * leaves > MAX_SCHEMA_PATH_BYTES);
     let err = parse_file_metadata(&footer).unwrap_err();
-    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
     assert!(err.to_string().contains("aggregate limit"), "{err}");
 }
 
@@ -76,7 +76,24 @@ fn direct_metadata_entry_point_enforces_footer_limit() {
         parse_file_metadata(&[]),
         Err(ParquetError::Corrupt { .. })
     ));
+    check_footer_len(MAX_FOOTER_METADATA_BYTES).unwrap();
     let oversized = vec![0u8; MAX_FOOTER_METADATA_BYTES + 1];
     let err = parse_file_metadata(&oversized).unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
     assert!(err.to_string().contains("footer length"), "{err}");
+}
+
+#[test]
+fn schema_path_budget_is_inclusive() {
+    let mut schema = parse_file_metadata(&shared_ancestor_footer(1, 2))
+        .unwrap()
+        .schema;
+    let shared_len = MAX_SCHEMA_PATH_BYTES / 2 - 2 * size_of::<String>() - "c0".len();
+    schema[1].name = "a".repeat(shared_len);
+    assert_eq!(build_leaves(&schema).unwrap().len(), 2);
+    schema[3].name.push('x');
+    assert_eq!(
+        build_leaves(&schema).unwrap_err().kind(),
+        crate::ErrorKind::LimitExceeded
+    );
 }
