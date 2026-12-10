@@ -18,7 +18,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
-      - run: cargo build --example parquet_oracle_dump --example writer_interop_emit
+      - run: cargo build --example parquet_oracle_dump --example writer_interop_emit --example geo_oracle_probe
       - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
       - run: uv run --no-project --with shapely --with duckdb python tests/oracle/wkb_oracle.py
       - run: uv run --no-project --with pyarrow==26.0.1 --with duckdb python tests/oracle/writer_interop_oracle.py
+      - run: uv run --no-project --with datafusion --with pyarrow python tests/oracle/datafusion_oracle.py
+      # GDAL's ogr2ogr (with the Parquet driver) is optional; geo_oracle.py exercises it when found.
+      - run: |
+          sudo apt-get update && sudo apt-get install -y gdal-bin || true
+          uv run --no-project --with geopandas --with pyarrow --with shapely python tests/oracle/geo_oracle.py
