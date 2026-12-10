@@ -45,3 +45,7 @@ snap = "1"
 
 [lints.clippy]
 needless_range_loop = "allow"
+
+[[example]]
+name = "wkb_bench"
+required-features = ["writer"]

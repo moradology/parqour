@@ -70,8 +70,9 @@ mod varint;
 #[cfg(feature = "geoparquet")]
 #[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
 pub mod geoparquet;
-#[cfg(feature = "writer")]
-mod wkb;
+#[cfg(any(feature = "geoparquet", feature = "writer"))]
+#[cfg_attr(docsrs, doc(cfg(any(feature = "geoparquet", feature = "writer"))))]
+pub mod wkb;
 #[cfg(feature = "writer")]
 #[cfg_attr(docsrs, doc(cfg(feature = "writer")))]
 pub mod writer;
