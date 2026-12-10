@@ -16,7 +16,12 @@ fn read_exact_len(
     max_bytes: usize,
     name: &str,
 ) -> Result<Vec<u8>, ParquetError> {
-    let out = read_capped(reader, init_cap, expected_len.min(max_bytes), name)?;
+    if expected_len > max_bytes {
+        return Err(ParquetError::LimitExceeded(format!(
+            "{name} page length {expected_len} exceeds cap {max_bytes}"
+        )));
+    }
+    let out = read_capped(reader, init_cap, expected_len, name)?;
     if out.len() != expected_len {
         return Err(ParquetError::codec(format!(
             "{name} decompress error: produced {} bytes, page header declares {expected_len}",
@@ -66,7 +71,7 @@ pub(crate) fn snappy_decompress(
         ));
     }
     if decoded_len > max_bytes {
-        return Err(ParquetError::codec(format!(
+        return Err(ParquetError::LimitExceeded(format!(
             "snappy page length {decoded_len} exceeds cap"
         )));
     }
@@ -185,7 +190,7 @@ fn lz4_block_exact(src: &[u8], expected_len: usize) -> Result<Vec<u8>, ParquetEr
 #[cfg(feature = "lz4")]
 fn check_lz4_cap(expected_len: usize, max_bytes: usize) -> Result<(), ParquetError> {
     if expected_len > max_bytes {
-        return Err(ParquetError::codec(format!(
+        return Err(ParquetError::LimitExceeded(format!(
             "lz4 page length {expected_len} exceeds cap"
         )));
     }

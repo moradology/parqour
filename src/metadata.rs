@@ -443,6 +443,7 @@ pub struct LeafColumn {
     pub(crate) type_length: Option<i32>,
     pub(crate) max_def_level: u16,
     pub(crate) max_rep_level: u16,
+    pub(crate) repeated_def_level: Option<u16>,
     pub(crate) converted_type: Option<i32>,
     pub(crate) decimal_params: Option<(i32, i32)>,
     pub(crate) logical_type: Option<LogicalType>,
@@ -477,6 +478,11 @@ impl LeafColumn {
     /// Maximum repetition level (number of repeated ancestors, inclusive).
     pub fn max_rep_level(&self) -> u16 {
         self.max_rep_level
+    }
+
+    /// Definition level at which the innermost repeated entry exists.
+    pub fn repeated_def_level(&self) -> Option<u16> {
+        self.repeated_def_level
     }
 
     /// Returns `true` when this leaf has a repeated ancestor or is itself repeated.
@@ -953,6 +959,7 @@ impl RowGroupMetaData {
 /// Parsed Parquet footer (Thrift `FileMetaData`) plus derived leaf descriptors.
 #[derive(Debug, Clone)]
 pub struct FileMetaData {
+    pub(crate) created_by: Option<String>,
     pub(crate) version: i32,
     pub(crate) schema: Vec<SchemaElement>,
     pub(crate) leaves: Vec<LeafColumn>,
@@ -964,6 +971,11 @@ pub struct FileMetaData {
 }
 
 impl FileMetaData {
+    /// Writer identification string from the footer.
+    pub fn created_by(&self) -> Option<&str> {
+        self.created_by.as_deref()
+    }
+
     /// Format version written by the producer.
     pub fn version(&self) -> i32 {
         self.version
@@ -1055,7 +1067,12 @@ pub(crate) enum FooterParse {
 
 /// Shared footer-size limit applied by every metadata entry point.
 fn check_footer_len(meta_len: usize) -> Result<(), ParquetError> {
-    if meta_len == 0 || meta_len > MAX_FOOTER_METADATA_BYTES {
+    if meta_len > MAX_FOOTER_METADATA_BYTES {
+        return Err(ParquetError::LimitExceeded(format!(
+            "footer length {meta_len} exceeds limit {MAX_FOOTER_METADATA_BYTES}"
+        )));
+    }
+    if meta_len == 0 {
         return Err(ParquetError::footer(format!(
             "invalid Parquet footer length {meta_len} bytes"
         )));
@@ -1145,6 +1162,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
     let mut row_groups = Vec::new();
     let mut kv_raw = Vec::new();
     let mut kv = HashMap::new();
+    let mut created_by = None;
     let mut column_orders = Vec::new();
 
     let mut last = 0i16;
@@ -1172,7 +1190,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
                     ));
                 }
                 if count > MAX_ROW_GROUPS {
-                    return Err(ParquetError::footer(format!(
+                    return Err(ParquetError::LimitExceeded(format!(
                         "row group count {count} exceeds limit {MAX_ROW_GROUPS}"
                     )));
                 }
@@ -1198,6 +1216,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
                     kv_raw.push((k, v));
                 }
             }
+            (6, CompactType::Binary) => created_by = Some(r.read_string()?),
             (7, CompactType::List) => {
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct {
@@ -1217,6 +1236,7 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
     let leaves = build_leaves(&schema)?;
     validate_row_groups(&row_groups, &leaves, num_rows)?;
     Ok(FileMetaData {
+        created_by,
         version,
         schema,
         leaves,
@@ -1742,6 +1762,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
         remaining_children: usize,
         def_depth: u16,
         rep_depth: u16,
+        repeated_def_level: Option<u16>,
         pushed_name: bool,
     }
 
@@ -1750,6 +1771,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
         remaining_children: root_children,
         def_depth: 0,
         rep_depth: 0,
+        repeated_def_level: None,
         pushed_name: false,
     });
     let mut idx = 1usize;
@@ -1772,6 +1794,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
         top.remaining_children -= 1;
         let parent_def = top.def_depth;
         let parent_rep = top.rep_depth;
+        let parent_entry = top.repeated_def_level;
 
         let depth = stack.len();
 
@@ -1798,11 +1821,16 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
             ),
         };
 
+        let repeated_def_level = if r > parent_rep {
+            Some(d)
+        } else {
+            parent_entry
+        };
         if let Some(n_kids) = elem.num_children
             && n_kids > 0
         {
             if depth >= MAX_SCHEMA_DEPTH {
-                return Err(ParquetError::footer(format!(
+                return Err(ParquetError::LimitExceeded(format!(
                     "Parquet schema nesting depth exceeds limit {MAX_SCHEMA_DEPTH}"
                 )));
             }
@@ -1812,6 +1840,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                 remaining_children: n_kids as usize,
                 def_depth: d,
                 rep_depth: r,
+                repeated_def_level,
                 pushed_name: true,
             });
         } else if let Some(ptype) = elem.physical_type {
@@ -1820,7 +1849,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                 .checked_add(leaf_path_bytes)
                 .filter(|&t| t <= MAX_SCHEMA_PATH_BYTES)
                 .ok_or_else(|| {
-                    ParquetError::footer(format!(
+                    ParquetError::LimitExceeded(format!(
                         "Parquet schema leaf paths exceed aggregate limit {MAX_SCHEMA_PATH_BYTES} bytes"
                     ))
                 })?;
@@ -1833,6 +1862,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                 type_length: elem.type_length,
                 max_def_level: d,
                 max_rep_level: r,
+                repeated_def_level,
                 converted_type: elem.converted_type,
                 decimal_params: elem.decimal_params(),
                 logical_type: elem.logical_type.clone(),
@@ -1889,6 +1919,7 @@ pub(crate) enum PageHeaderKind {
 /// Parsed Thrift `PageHeader`.
 #[derive(Debug, Clone)]
 pub(crate) struct PageHeader {
+    pub(crate) crc: Option<u32>,
     pub(crate) uncompressed_page_size: usize,
     pub(crate) compressed_page_size: usize,
     pub(crate) kind: PageHeaderKind,
@@ -1901,6 +1932,7 @@ pub(crate) fn read_page_header(bytes: &[u8]) -> Result<(PageHeader, usize), Parq
 
 fn read_page_header_inner(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetError> {
     let mut r = CompactReader::new(bytes);
+    let mut crc = None;
     let mut page_type = None;
     let mut uncompressed_page_size = 0i32;
     let mut compressed_page_size = 0i32;
@@ -1922,6 +1954,7 @@ fn read_page_header_inner(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetEr
             }
             (2, CompactType::I32) => uncompressed_page_size = r.read_i32()?,
             (3, CompactType::I32) => compressed_page_size = r.read_i32()?,
+            (4, CompactType::I32) => crc = Some(r.read_i32()? as u32),
             (5..=8, CompactType::Struct) => {
                 if body.is_some() {
                     return Err(ParquetError::page_header(
@@ -1968,6 +2001,7 @@ fn read_page_header_inner(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetEr
 
     Ok((
         PageHeader {
+            crc,
             uncompressed_page_size,
             compressed_page_size,
             kind,

@@ -17,7 +17,14 @@ fn decode_with_cap(
     chunk: &[u8],
     cap: usize,
 ) -> Result<DecodedColumn, ParquetError> {
-    decode_column_chunk(leaf, cm, chunk, cap, &mut unbounded(), None)
+    decode_column_chunk(
+        leaf,
+        cm,
+        chunk,
+        &DecodeOptions::new().with_max_column_bytes(cap),
+        &mut unbounded(),
+        None,
+    )
 }
 
 fn admission(reservation: &mut Reservation) -> Admission<'_> {
@@ -293,9 +300,13 @@ fn rejects_tiny_parquet_with_huge_page_num_values_and_rle_repeat_run() {
         );
         let start = Instant::now();
         let err = decode_leaves(&file, 0, &[0]).unwrap_err();
-        assert!(
-            matches!(err, ParquetError::Corrupt { .. }),
-            "expected Format error for ({rg_rows}, {col_vals}, {page_vals}), got {err:?}"
+        assert_eq!(
+            err.kind(),
+            if col_vals > MAX_COLUMN_CHUNK_VALUES as i64 {
+                crate::ErrorKind::LimitExceeded
+            } else {
+                crate::ErrorKind::Corrupt
+            }
         );
         assert!(start.elapsed() < Duration::from_millis(50));
     }
@@ -319,13 +330,20 @@ fn rejects_required_page_with_huge_num_values_and_rle_bit_width_zero() {
         );
         let start = Instant::now();
         let err = decode_leaves(&file, 0, &[0]).unwrap_err();
-        assert!(matches!(err, ParquetError::Corrupt { .. }));
+        assert_eq!(
+            err.kind(),
+            if page_vals as usize > MAX_COLUMN_CHUNK_VALUES {
+                crate::ErrorKind::LimitExceeded
+            } else {
+                crate::ErrorKind::Corrupt
+            }
+        );
         assert!(start.elapsed() < Duration::from_millis(50));
     }
 
     // Direct decode_rle_hybrid with bit_width == 0 above MAX_PAGE_VALUES must fail.
     let err = decode_rle_hybrid(&[], 0, 1 << 27).unwrap_err();
-    assert!(matches!(err, ParquetError::Corrupt { .. }));
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
 }
 
 #[test]
@@ -424,8 +442,15 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(b"ab");
 
-    let err = decode_delta_byte_array(&buf, 2, None, usize::MAX, &mut admission(&mut unbounded()))
-        .unwrap_err();
+    let err = decode_delta_byte_array(
+        &buf,
+        2,
+        None,
+        None,
+        usize::MAX,
+        &mut admission(&mut unbounded()),
+    )
+    .unwrap_err();
     assert!(matches!(err, ParquetError::Corrupt { .. }));
     assert!(err.to_string().contains("prefix overflow"));
 }
@@ -488,6 +513,7 @@ fn cumulative_dict_byte_array_cap_and_uncompressed_len_check_1688() {
         logical_type: None,
         max_def_level: 0,
         max_rep_level: 0,
+        repeated_def_level: None,
     };
     let short = DecodedColumn::new(TypedValues::Int32(vec![42]), Levels::Required).unwrap();
     let err = validate_row_cardinality(&leaf, &short, 2).unwrap_err();
@@ -760,12 +786,13 @@ fn delta_byte_array_enforces_column_budget_before_growing_reservation() {
 
     let pool = BoundedPool::new(1 << 20);
     let mut reservation = Reservation::reserve(&pool, 10).unwrap();
-    let err =
-        decode_delta_byte_array(&buf, 2, None, 4, &mut admission(&mut reservation)).unwrap_err();
+    let err = decode_delta_byte_array(&buf, 2, None, None, 4, &mut admission(&mut reservation))
+        .unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
     assert_eq!(reservation.bytes(), 10, "reservation must not have grown");
 
-    let ok = decode_delta_byte_array(&buf, 2, None, 5, &mut admission(&mut reservation)).unwrap();
+    let ok =
+        decode_delta_byte_array(&buf, 2, None, None, 5, &mut admission(&mut reservation)).unwrap();
     assert_eq!(ok, vec![b"a".to_vec(), b"abcd".to_vec()]);
 }
 
@@ -852,9 +879,19 @@ mod lz4_compat {
             for n in [1usize, 5, 1000, 70_000] {
                 let raw = sample(n);
                 let comp = compress(&raw, codec).unwrap();
-                assert_eq!(decompress_page(codec, &comp, n).unwrap(), raw, "{codec} n={n}");
-                assert!(decompress_page(codec, &comp, n - 1).is_err(), "{codec} n-1 n={n}");
-                assert!(decompress_page(codec, &comp, n + 1).is_err(), "{codec} n+1 n={n}");
+                assert_eq!(
+                    decompress_page(codec, &comp, n).unwrap(),
+                    raw,
+                    "{codec} n={n}"
+                );
+                assert!(
+                    decompress_page(codec, &comp, n - 1).is_err(),
+                    "{codec} n-1 n={n}"
+                );
+                assert!(
+                    decompress_page(codec, &comp, n + 1).is_err(),
+                    "{codec} n+1 n={n}"
+                );
             }
         }
     }
@@ -1000,3 +1037,276 @@ fn lz4_pages_report_feature_disabled_only_when_decompressed() {
 }
 
 mod conformance;
+
+mod page_integrity {
+    use super::*;
+    use crate::test_support::{
+        codecs::compress,
+        fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder},
+        pages::wrap_data_page_v1,
+    };
+
+    fn single_chunk(
+        pages: &[Vec<u8>],
+        rows: usize,
+        encoding: Encoding,
+        codec: CompressionCodec,
+        writer: Option<&str>,
+        dictionary: bool,
+    ) -> Vec<u8> {
+        let mut b = ParquetFixtureBuilder::new();
+        b.set_schema(vec![
+            FixtureSchema::group("schema", Repetition::Required, 1),
+            FixtureSchema::leaf(
+                "s",
+                PhysicalType::ByteArray,
+                if dictionary {
+                    Repetition::Optional
+                } else {
+                    Repetition::Required
+                },
+            ),
+        ]);
+        b.created_by = writer.map(str::to_owned);
+        let start = b.len();
+        let mut uncomp = 0;
+        for p in pages {
+            let (header, len) = read_page_header(p).unwrap();
+            uncomp += len + header.uncompressed_page_size;
+            b.write_page_bytes(p);
+        }
+        let comp = b.len() - start;
+        b.push_row_group(
+            start,
+            rows as i64,
+            uncomp as i64,
+            vec![FixtureChunk {
+                pt: PhysicalType::ByteArray,
+                path: vec!["s".into()],
+                codec,
+                encoding,
+                offset: (start + if dictionary { pages[0].len() } else { 0 }) as i64,
+                uncomp,
+                comp,
+                num_values: rows,
+                min_value: None,
+                max_value: None,
+                null_count: None,
+            }],
+        );
+        if dictionary {
+            b.with_last_rg_dict_offsets(vec![Some(start as i64)]);
+            b.with_last_rg_encodings(vec![vec![
+                Encoding::Plain,
+                Encoding::RleDictionary,
+                Encoding::Rle,
+            ]]);
+        }
+        b.finish().0
+    }
+
+    fn checked_page(kind: i32, codec: CompressionCodec) -> Vec<u8> {
+        let (raw, levels): (&[u8], &[u8]) = match kind {
+            2 => (b"\x01\0\0\0a", &[]),
+            // V1 compresses the levels together with the indices.
+            0 => (b"\x02\0\0\0\x02\x01\x00\x02", &[]),
+            // V2 keeps the levels outside the compressed indices.
+            3 => (b"\x00\x02", &[2, 1]),
+            _ => unreachable!(),
+        };
+        let payload = [levels, &compress(raw, codec)].concat();
+        let mut h = CompactWriter::new();
+        let mut last = 0;
+        h.write_i32_field(&mut last, 1, kind);
+        h.write_i32_field(&mut last, 2, (raw.len() + levels.len()) as i32);
+        h.write_i32_field(&mut last, 3, payload.len() as i32);
+        h.write_i32_field(&mut last, 4, crc32(&payload) as i32);
+        h.write_field_hdr(
+            &mut last,
+            match kind {
+                2 => 7,
+                0 => 5,
+                _ => 8,
+            },
+            CompactType::Struct,
+        );
+        let mut body = 0;
+        h.write_i32_field(&mut body, 1, 1);
+        if kind == 3 {
+            h.write_i32_field(&mut body, 2, 0);
+            h.write_i32_field(&mut body, 3, 1);
+            h.write_i32_field(&mut body, 4, i32::from(Encoding::RleDictionary));
+            h.write_i32_field(&mut body, 5, levels.len() as i32);
+            h.write_i32_field(&mut body, 6, 0);
+            h.write_field_hdr(&mut body, 7, CompactType::BoolTrue);
+        } else {
+            h.write_i32_field(
+                &mut body,
+                2,
+                i32::from(if kind == 2 {
+                    Encoding::Plain
+                } else {
+                    Encoding::RleDictionary
+                }),
+            );
+            if kind == 0 {
+                h.write_i32_field(&mut body, 3, i32::from(Encoding::Rle));
+                h.write_i32_field(&mut body, 4, i32::from(Encoding::Rle));
+            }
+        }
+        h.write_stop();
+        h.write_stop();
+        h.buf.extend(payload);
+        h.buf
+    }
+
+    #[test]
+    fn crc_checks_serialized_dictionary_v1_and_v2_payloads() {
+        assert_eq!(crc32(b"123456789"), 0xcbf43926);
+        for codec in [
+            CompressionCodec::Uncompressed,
+            #[cfg(feature = "snappy")]
+            CompressionCodec::Snappy,
+        ] {
+            let pages = [2, 0, 3].map(|kind| checked_page(kind, codec));
+            let bytes = single_chunk(&pages, 2, Encoding::RleDictionary, codec, None, true);
+            let file = ParquetFile::from_slice(&bytes).unwrap();
+            let decode = |buf: &[u8], ranged, opts: &DecodeOptions<'_>| {
+                let admitted = file.plan(0, &[0]).unwrap().admit(&Unbounded).unwrap();
+                if ranged {
+                    let range = admitted.ranges().next().unwrap();
+                    admitted.decode(&[range.slice(buf).unwrap()], opts)
+                } else {
+                    admitted.decode_file_bytes(buf, opts)
+                }
+            };
+            for ranged in [false, true] {
+                let opts = DecodeOptions::default();
+                assert_eq!(
+                    decode(&bytes, ranged, &opts)
+                        .unwrap()
+                        .take(0)
+                        .unwrap()
+                        .into_flat_strings()
+                        .unwrap(),
+                    [Some("a".into()), Some("a".into())]
+                );
+                let mut offset = 4;
+                for page in &pages {
+                    let (_, header_len) = read_page_header(page).unwrap();
+                    let mut bad = bytes.clone();
+                    bad[offset + header_len] ^= 1;
+                    let err = decode(&bad, ranged, &opts).unwrap_err();
+                    assert!(
+                        matches!(err, ParquetError::Corrupt { .. })
+                            && err.to_string().contains("CRC32")
+                    );
+                    offset += page.len();
+                }
+                // Change the dictionary string while leaving its stored checksum intact.
+                if codec == CompressionCodec::Uncompressed {
+                    let mut changed = bytes.clone();
+                    changed[4 + pages[0].len() - 1] = b'b';
+                    let cols = decode(&changed, ranged, &opts.with_verify_crc(false)).unwrap();
+                    assert_eq!(
+                        cols.column(0).unwrap().values(),
+                        &TypedValues::ByteArray(vec![vec![b'b']; 2])
+                    );
+                }
+            }
+        }
+    }
+
+    fn delta_page(prefix: i64, suffix: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for value in [prefix, suffix.len() as i64] {
+            raw.extend_from_slice(&[0x80, 1, 4, 1]); // 128 values per block, 4 miniblocks, one value
+            encode_zigzag_i64(value, &mut raw);
+        }
+        raw.extend_from_slice(suffix);
+        wrap_data_page_v1(raw.len(), &raw, 1, Encoding::DeltaByteArray).0
+    }
+
+    #[test]
+    fn delta_prefix_history_depends_on_footer_writer() {
+        for (writer, legacy) in [
+            (Some("parquet-mr version 1.7.0 (build test)"), true),
+            (Some("parquet-mr"), true),
+            (Some("parquet-mr version 1.8.0-rc1"), true),
+            (Some("parquet-mr version 1.8.0+build"), false),
+            (Some("parquet-mr version 1.8.0"), false),
+            (Some("parquet-mr version 1.12.0"), false),
+            (Some("other version 1.7.0"), false),
+            (None, false),
+        ] {
+            for prefix in [0, 2] {
+                let pages = [delta_page(0, b"cat"), delta_page(prefix, b"r")];
+                let file = single_chunk(
+                    &pages,
+                    2,
+                    Encoding::DeltaByteArray,
+                    CompressionCodec::Uncompressed,
+                    writer,
+                    false,
+                );
+                assert_eq!(
+                    ParquetFile::from_slice(&file)
+                        .unwrap()
+                        .metadata()
+                        .created_by(),
+                    writer
+                );
+                let cols = decode_leaves(&file, 0, &[0]);
+                if prefix == 0 || legacy {
+                    let second = if prefix == 0 { "r" } else { "car" };
+                    assert_eq!(
+                        cols.unwrap().take(0).unwrap().into_flat_strings().unwrap(),
+                        [Some("cat".into()), Some(second.into())]
+                    );
+                } else {
+                    assert_eq!(cols.unwrap_err().kind(), crate::ErrorKind::Corrupt);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn decode_size_limits_are_inclusive() {
+    use crate::ErrorKind::LimitExceeded;
+    check_page_size(MAX_UNCOMPRESSED_PAGE_BYTES).unwrap();
+    assert_eq!(
+        check_page_size(MAX_UNCOMPRESSED_PAGE_BYTES + 1)
+            .unwrap_err()
+            .kind(),
+        LimitExceeded
+    );
+
+    let check_values = |n| validate_data_page_num_values("data", n, MAX_COLUMN_CHUNK_VALUES, 0);
+    check_values(MAX_PAGE_VALUES).unwrap();
+    assert_eq!(
+        check_values(MAX_PAGE_VALUES + 1).unwrap_err().kind(),
+        LimitExceeded
+    );
+
+    let max = MAX_COLUMN_CHUNK_VALUES as u64;
+    assert_eq!(column_value_count(max).unwrap(), MAX_COLUMN_CHUNK_VALUES);
+    assert_eq!(
+        column_value_count(max + 1).unwrap_err().kind(),
+        LimitExceeded
+    );
+
+    let mut total = 0;
+    charge_decoded_bytes(
+        &mut total,
+        DEFAULT_MAX_COLUMN_BYTES,
+        DEFAULT_MAX_COLUMN_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        charge_decoded_bytes(&mut total, 1, DEFAULT_MAX_COLUMN_BYTES)
+            .unwrap_err()
+            .kind(),
+        LimitExceeded
+    );
+}

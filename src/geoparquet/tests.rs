@@ -38,6 +38,7 @@ fn parses_geoparquet_meta_crs_and_3d_bbox() {
     let mut kv = HashMap::new();
     kv.insert("geo".to_string(), geo_json.to_string());
     let fmd = FileMetaData {
+        created_by: None,
         version: 2,
         schema: vec![],
         leaves: vec![],
@@ -170,6 +171,7 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
         physical_type: PhysicalType::Double,
         type_length: None,
         max_def_level: 1,
+        repeated_def_level: None,
         max_rep_level: 0,
         converted_type: None,
         decimal_params: None,
@@ -227,6 +229,7 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
     };
 
     let meta_ok = FileMetaData {
+        created_by: None,
         version: 2,
         schema: vec![],
         leaves: leaves.clone(),

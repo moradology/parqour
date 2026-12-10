@@ -254,7 +254,7 @@ impl TypedValues {
                         .checked_add(entry.len())
                         .filter(|&n| n <= MAX_UNCOMPRESSED_PAGE_BYTES)
                         .ok_or_else(|| {
-                            ParquetError::encoding(format!(
+                            ParquetError::LimitExceeded(format!(
                                 "Parquet dictionary-decoded BYTE_ARRAY page exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
                             ))
                         })?;
@@ -397,6 +397,7 @@ impl Levels {
 /// repetition level per definition level, and there is exactly one value per defined slot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedColumn {
+    repeated_def_level: Option<u16>,
     values: TypedValues,
     levels: Levels,
 }
@@ -452,7 +453,11 @@ impl DecodedColumn {
                 values.len()
             )));
         }
-        Ok(Self { values, levels })
+        Ok(Self {
+            values,
+            levels,
+            repeated_def_level: None,
+        })
     }
 
     /// Non-null values in slot order.
@@ -580,12 +585,29 @@ impl DecodedColumn {
     /// Group a repeated leaf column (`max_rep_level == 1`, e.g. `MAP` key or value leaf) into
     /// one `Vec<Option<String>>` per top-level row.
     ///
+    /// Columns assembled with [`Self::new`] lack schema information. For ambiguous
+    /// definition levels, use [`Self::into_row_grouped_strings_at`] with the entry level.
     /// Errors unless the repetition levels encode exactly `num_rows` rows.
     pub fn into_row_grouped_strings(
         self,
         num_rows: usize,
     ) -> Result<Vec<Vec<Option<String>>>, ParquetError> {
-        let entry_level = self.levels.max_def_level().saturating_sub(1).max(1);
+        // For manually assembled columns, levels 0 and max_def have the same meaning
+        // for every possible entry threshold. Intermediate levels need the schema.
+        if self.repeated_def_level.is_none()
+            && let Levels::Repeated {
+                max_rep: 1,
+                max_def,
+                def,
+                ..
+            } = &self.levels
+            && def.iter().any(|&d| d > 0 && d < *max_def)
+        {
+            return Err(bad_input(
+                "ambiguous repeated entry level; use into_row_grouped_strings_at".into(),
+            ));
+        }
+        let entry_level = self.repeated_def_level.unwrap_or(1);
         self.into_row_grouped_strings_at(num_rows, entry_level)
     }
 
@@ -600,11 +622,19 @@ impl DecodedColumn {
         entry_level: u16,
     ) -> Result<Vec<Vec<Option<String>>>, ParquetError> {
         let Levels::Repeated {
-            max_def, def, rep, ..
+            max_def,
+            max_rep,
+            def,
+            rep,
         } = self.levels
         else {
             return Err(bad_input("row grouping needs a repeated column".into()));
         };
+        if max_rep != 1 {
+            return Err(bad_input(format!(
+                "row grouping needs max_rep_level == 1, got {max_rep}"
+            )));
+        }
         let TypedValues::ByteArray(raw) = self.values else {
             return Err(bad_input("expected BYTE_ARRAY column".into()));
         };
@@ -658,16 +688,76 @@ fn cursor_oob() -> ParquetError {
     ParquetError::encoding("column value cursor overflow".into())
 }
 
+// Reflected IEEE polynomial, one table lookup per serialized byte.
+fn crc32(bytes: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut crc = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+                bit += 1;
+            }
+            table[i] = crc;
+            i += 1;
+        }
+        table
+    };
+    !bytes.iter().fold(u32::MAX, |crc, &b| {
+        (crc >> 8) ^ TABLE[(crc as u8 ^ b) as usize]
+    })
+}
+
+fn legacy_delta_writer(created_by: Option<&str>) -> bool {
+    let mut words = created_by.unwrap_or_default().split_whitespace();
+    if words.next() != Some("parquet-mr") {
+        return false;
+    }
+    if words.next() != Some("version") {
+        return true;
+    }
+    let version = words.next().unwrap_or_default();
+    let release = version.split('+').next().unwrap_or_default(); // ignore build metadata
+    let mut parts = release.splitn(3, '.');
+    let major = parts.next().and_then(|v| v.parse::<u32>().ok());
+    let minor = parts.next().and_then(|v| v.parse::<u32>().ok());
+    let patch = parts.next().unwrap_or_default();
+    let digits = patch.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, suffix) = patch.split_at(digits);
+    match (major, minor, number.parse::<u32>()) {
+        (Some(major), Some(minor), Ok(patch)) => {
+            (major, minor, patch) < (1, 8, 0)
+                || ((major, minor, patch) == (1, 8, 0) && !suffix.is_empty())
+        }
+        _ => true, // parquet-mr without a usable version
+    }
+}
+
+fn column_value_count(num_values: u64) -> Result<usize, ParquetError> {
+    usize::try_from(num_values)
+        .ok()
+        .filter(|&n| n <= MAX_COLUMN_CHUNK_VALUES)
+        .ok_or_else(|| {
+            ParquetError::LimitExceeded(format!(
+                "Parquet column chunk num_values {} exceeds cap {MAX_COLUMN_CHUNK_VALUES}",
+                num_values
+            ))
+        })
+}
+
 /// Decode every page of one column chunk (dictionary page + data pages), growing
 /// `reservation` for observed expansion beyond the column's share of the up-front estimate.
 pub(crate) fn decode_column_chunk(
     leaf: &LeafColumn,
     col_meta: &ColumnMetaData,
     chunk_bytes: &[u8],
-    max_column_bytes: usize,
+    opts: &crate::DecodeOptions<'_>,
     reservation: &mut Reservation,
-    cancel: CancelFn<'_>,
+    created_by: Option<&str>,
 ) -> Result<DecodedColumn, ParquetError> {
+    let max_column_bytes = opts.max_column_bytes.unwrap_or(DEFAULT_MAX_COLUMN_BYTES);
     let mut admission = Admission {
         reservation,
         reserved: col_meta.total_uncompressed_size.saturating_mul(2),
@@ -683,15 +773,7 @@ pub(crate) fn decode_column_chunk(
     let mut remaining_plain = col_meta.total_uncompressed_size;
 
     let mut pos = 0usize;
-    let total_target = usize::try_from(col_meta.num_values)
-        .ok()
-        .filter(|&n| n <= MAX_COLUMN_CHUNK_VALUES)
-        .ok_or_else(|| {
-            ParquetError::encoding(format!(
-                "Parquet column chunk num_values {} exceeds cap {MAX_COLUMN_CHUNK_VALUES}",
-                col_meta.num_values
-            ))
-        })?;
+    let total_target = column_value_count(col_meta.num_values)?;
 
     let mut out = PageOut {
         def_levels: &mut def_levels,
@@ -701,13 +783,15 @@ pub(crate) fn decode_column_chunk(
         decoded_bytes: &mut decoded_bytes,
         max_column_bytes,
         admission: &mut admission,
+        legacy_delta: legacy_delta_writer(created_by),
+        carry_delta: false,
     };
 
     while pos < chunk_bytes.len()
         && (*out.slots < total_target
             || (total_target == 0 && col_meta.dictionary_page_offset.is_some() && dict.is_none()))
     {
-        check_cancel(cancel)?;
+        check_cancel(opts.cancel)?;
         let (hdr, hdr_len) = read_page_header(&chunk_bytes[pos..])?;
         pos += hdr_len;
         let payload_end = pos
@@ -716,18 +800,23 @@ pub(crate) fn decode_column_chunk(
             .ok_or_else(|| ParquetError::encoding("truncated Parquet page payload".into()))?;
         let compressed_slice = &chunk_bytes[pos..payload_end];
         pos = payload_end;
+        if opts.verify_crc
+            && let Some(expected) = hdr.crc
+        {
+            let actual = crc32(compressed_slice);
+            if actual != expected {
+                return Err(ParquetError::encoding(format!(
+                    "page CRC32 mismatch: expected {expected:08x}, got {actual:08x}"
+                )));
+            }
+        }
 
         remaining_plain = remaining_plain
             .checked_sub(hdr.uncompressed_page_size as u64)
             .ok_or_else(|| {
                 ParquetError::encoding("page sizes exceed declared uncompressed column size".into())
             })?;
-        if hdr.uncompressed_page_size > MAX_UNCOMPRESSED_PAGE_BYTES {
-            return Err(ParquetError::encoding(format!(
-                "Parquet page uncompressed size {} exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}",
-                hdr.uncompressed_page_size
-            )));
-        }
+        check_page_size(hdr.uncompressed_page_size)?;
 
         match hdr.kind {
             PageHeaderKind::Dictionary {
@@ -740,7 +829,7 @@ pub(crate) fn decode_column_chunk(
                     ));
                 }
                 if num_values > MAX_PAGE_VALUES {
-                    return Err(ParquetError::encoding(format!(
+                    return Err(ParquetError::LimitExceeded(format!(
                         "Parquet dictionary page num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
                     )));
                 }
@@ -838,11 +927,9 @@ pub(crate) fn decode_column_chunk(
                 } else if is_compressed {
                     decompress_page(col_meta.codec, val_compressed, expected_vals)?
                 } else {
-                    if val_compressed.len() != expected_vals
-                        || val_compressed.len() > MAX_UNCOMPRESSED_PAGE_BYTES
-                    {
+                    if val_compressed.len() != expected_vals {
                         return Err(ParquetError::encoding(format!(
-                            "uncompressed DataPageV2 payload length {} does not match declared {} (cap {MAX_UNCOMPRESSED_PAGE_BYTES})",
+                            "uncompressed DataPageV2 payload length {} does not match declared {}",
                             val_compressed.len(),
                             expected_vals
                         )));
@@ -873,12 +960,22 @@ pub(crate) fn decode_column_chunk(
         )));
     }
 
-    DecodedColumn::new(values, Levels::for_leaf(leaf, def_levels, rep_levels)).map_err(
-        |e| match e {
+    let mut column = DecodedColumn::new(values, Levels::for_leaf(leaf, def_levels, rep_levels))
+        .map_err(|e| match e {
             ParquetError::InvalidInput(msg) => ParquetError::encoding(msg),
             other => other,
-        },
-    )
+        })?;
+    column.repeated_def_level = leaf.repeated_def_level;
+    Ok(column)
+}
+
+fn check_page_size(uncompressed_len: usize) -> Result<(), ParquetError> {
+    if uncompressed_len > MAX_UNCOMPRESSED_PAGE_BYTES {
+        return Err(ParquetError::LimitExceeded(format!(
+            "page length {uncompressed_len} exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
+        )));
+    }
+    Ok(())
 }
 
 fn decompress_page(
@@ -886,12 +983,13 @@ fn decompress_page(
     src: &[u8],
     uncompressed_len: usize,
 ) -> Result<Vec<u8>, ParquetError> {
+    check_page_size(uncompressed_len)?;
     let decoded = match codec {
         CompressionCodec::Unknown(_) => Err(Unsupported::Codec(codec.to_string()).into()),
         CompressionCodec::Uncompressed => {
-            if src.len() != uncompressed_len || src.len() > MAX_UNCOMPRESSED_PAGE_BYTES {
+            if src.len() != uncompressed_len {
                 return Err(ParquetError::codec(format!(
-                    "uncompressed Parquet page length {} does not match declared {} (cap {MAX_UNCOMPRESSED_PAGE_BYTES})",
+                    "uncompressed Parquet page length {} does not match declared {}",
                     src.len(),
                     uncompressed_len
                 )));
@@ -926,18 +1024,17 @@ fn decompress_page(
     Ok(decoded)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn decode_page_values(
     leaf: &LeafColumn,
     encoding: Encoding,
     src: &[u8],
     non_null: usize,
     dict: Option<&TypedValues>,
-    out: &mut TypedValues,
-    decoded_bytes: &mut usize,
-    max_column_bytes: usize,
-    admission: &mut Admission<'_>,
+    page: &mut PageOut<'_, '_>,
 ) -> Result<(), ParquetError> {
+    let out = &mut *page.values;
+    let decoded_bytes = &mut *page.decoded_bytes;
+    let max_column_bytes = page.max_column_bytes;
     if encoding == Encoding::ByteStreamSplit {
         return decode_byte_stream_split(leaf, src, non_null, out, decoded_bytes, max_column_bytes);
     }
@@ -972,7 +1069,7 @@ fn decode_page_values(
                         .ok_or_else(|| dict_oob(idx, entries.len()))?;
                     Ok::<_, ParquetError>(sum.saturating_add(value.len()))
                 })?;
-                admission.charge_expansion(bytes, src.len())?;
+                page.admission.charge_expansion(bytes, src.len())?;
             }
             out.extend_from_dict(dict_vals, &indices, decoded_bytes, max_column_bytes)
         }
@@ -1044,8 +1141,14 @@ fn decode_page_values(
                 src,
                 non_null,
                 width,
+                match out {
+                    TypedValues::ByteArray(values) if page.carry_delta => {
+                        values.last().map(Vec::as_slice)
+                    }
+                    _ => None,
+                },
                 max_column_bytes.saturating_sub(*decoded_bytes),
-                admission,
+                page.admission,
             )?;
             out.append(
                 TypedValues::ByteArray(vals),
@@ -1138,6 +1241,8 @@ struct DataPageSlices<'a> {
 }
 
 struct PageOut<'a, 'r> {
+    legacy_delta: bool,
+    carry_delta: bool,
     admission: &'a mut Admission<'r>,
     def_levels: &'a mut Vec<u16>,
     rep_levels: &'a mut Vec<u16>,
@@ -1200,7 +1305,7 @@ fn validate_data_page_num_values(
         )));
     }
     if num_values > MAX_PAGE_VALUES {
-        return Err(ParquetError::encoding(format!(
+        return Err(ParquetError::LimitExceeded(format!(
             "Parquet {label} num_values {num_values} exceeds cap {MAX_PAGE_VALUES}"
         )));
     }
@@ -1236,17 +1341,11 @@ fn decode_and_append_data_page(
         .rep_bytes
         .map(|levels| levels.decode(leaf.max_rep_level, num_values, None))
         .transpose()?;
-    decode_page_values(
-        leaf,
-        encoding,
-        slices.val_bytes,
-        non_null,
-        dict,
-        out.values,
-        out.decoded_bytes,
-        out.max_column_bytes,
-        out.admission,
-    )?;
+    decode_page_values(leaf, encoding, slices.val_bytes, non_null, dict, out)?;
+    // All-null delta pages preserve the preceding delta history, if any.
+    out.carry_delta = out.legacy_delta
+        && encoding == Encoding::DeltaByteArray
+        && (non_null > 0 || out.carry_delta);
     *out.slots += num_values;
     if leaf.max_def_level > 0 {
         out.def_levels.extend(defs);
@@ -1338,7 +1437,7 @@ fn decode_rle_levels_u16(
     non_null_check: Option<(u16, Option<usize>)>,
 ) -> Result<(Vec<u16>, usize), ParquetError> {
     if num_values > MAX_PAGE_VALUES {
-        return Err(ParquetError::encoding(format!(
+        return Err(ParquetError::LimitExceeded(format!(
             "RLE level count {num_values} exceeds cap {MAX_PAGE_VALUES}"
         )));
     }
@@ -1401,7 +1500,7 @@ pub(crate) fn decode_rle_hybrid(
     num_values: usize,
 ) -> Result<Vec<u32>, ParquetError> {
     if num_values > MAX_PAGE_VALUES {
-        return Err(ParquetError::encoding(format!(
+        return Err(ParquetError::LimitExceeded(format!(
             "RLE value count {num_values} exceeds cap {MAX_PAGE_VALUES}"
         )));
     }
@@ -1716,6 +1815,7 @@ fn decode_delta_byte_array(
     src: &[u8],
     count: usize,
     width: Option<usize>,
+    previous_page: Option<&[u8]>,
     remaining_column_bytes: usize,
     admission: &mut Admission<'_>,
 ) -> Result<Vec<Vec<u8>>, ParquetError> {
@@ -1748,36 +1848,27 @@ fn decode_delta_byte_array(
     for (p, suf) in prefixes.into_iter().zip(suffixes) {
         let plen = usize::try_from(p)
             .map_err(|_| ParquetError::encoding("negative DELTA_BYTE_ARRAY prefix".into()))?;
-        let prefix_len = if plen > 0 {
-            let prev = out
-                .last()
-                .ok_or_else(|| ParquetError::encoding("DELTA_BYTE_ARRAY missing prev".into()))?;
-            if plen > prev.len() {
-                return Err(ParquetError::encoding(
-                    "DELTA_BYTE_ARRAY prefix overflow".into(),
-                ));
-            }
-            plen
-        } else {
-            0
-        };
-        let entry_len = prefix_len
+        let previous = out
+            .last()
+            .map(Vec::as_slice)
+            .or(previous_page)
+            .unwrap_or_default();
+        let prefix = previous
+            .get(..plen)
+            .ok_or_else(|| ParquetError::encoding("DELTA_BYTE_ARRAY prefix overflow".into()))?;
+        let entry_len = plen
             .checked_add(suf.len())
             .ok_or_else(|| ParquetError::encoding("DELTA_BYTE_ARRAY length overflow".into()))?;
         total_bytes = total_bytes
             .checked_add(entry_len)
             .filter(|&n| n <= MAX_UNCOMPRESSED_PAGE_BYTES)
             .ok_or_else(|| {
-                ParquetError::encoding(format!(
+                ParquetError::LimitExceeded(format!(
                     "DELTA_BYTE_ARRAY decoded size exceeds cap {MAX_UNCOMPRESSED_PAGE_BYTES}"
                 ))
             })?;
         let mut cur = Vec::with_capacity(entry_len);
-        if prefix_len > 0
-            && let Some(prev) = out.last()
-        {
-            cur.extend_from_slice(&prev[..prefix_len]);
-        }
+        cur.extend_from_slice(prefix);
         cur.extend_from_slice(&suf);
         out.push(cur);
     }

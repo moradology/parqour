@@ -49,10 +49,7 @@ fn rejects_deeply_nested_20000_schema_chain_on_2mib_stack() {
         .spawn(move || {
             let start = Instant::now();
             let err = parse_footer_from_tail(&file, file.len() as u64).unwrap_err();
-            assert!(
-                matches!(err, ParquetError::Corrupt { .. }),
-                "expected Format error, got {err:?}"
-            );
+            assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
             assert!(
                 err.to_string().contains("depth"),
                 "expected depth error, got {err}"
@@ -78,7 +75,7 @@ fn accepts_schema_at_max_depth_and_rejects_one_deeper() {
     // One level deeper (MAX_SCHEMA_DEPTH + 1) must be rejected.
     let deep_file = build_nested_schema_parquet(MAX_SCHEMA_DEPTH + 1);
     let err = parse_footer_from_tail(&deep_file, deep_file.len() as u64).unwrap_err();
-    assert!(matches!(err, ParquetError::Corrupt { .. }));
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
     assert!(err.to_string().contains("depth"));
 }
 

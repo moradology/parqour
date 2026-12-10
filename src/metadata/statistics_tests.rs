@@ -81,6 +81,7 @@ fn leaf(
         type_length: None,
         max_def_level: 0,
         max_rep_level: 0,
+        repeated_def_level: None,
         converted_type,
         decimal_params: None,
         logical_type,

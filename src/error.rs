@@ -93,6 +93,9 @@ pub enum ParquetError {
     /// (an out-of-range row group or leaf index, mismatched chunk count, wrong value type, ...).
     #[error("invalid argument: {0}")]
     InvalidInput(String),
+    /// A format reader size or count limit was exceeded.
+    #[error("Parquet limit exceeded: {0}")]
+    LimitExceeded(String),
     /// A memory pool or a decode size cap rejected the request.
     #[error(transparent)]
     Memory(#[from] MemoryError),
@@ -130,7 +133,7 @@ impl ParquetError {
             Self::UnknownColumn { .. } => ErrorKind::NotFound,
             Self::InvalidInput(_) => ErrorKind::InvalidInput,
             Self::Memory(m) if m.transient => ErrorKind::Busy,
-            Self::Memory(_) => ErrorKind::LimitExceeded,
+            Self::Memory(_) | Self::LimitExceeded(_) => ErrorKind::LimitExceeded,
             Self::Cancelled => ErrorKind::Cancelled,
         }
     }
