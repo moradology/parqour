@@ -1,0 +1,22 @@
+name: Differential oracle
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  pyarrow:
+    name: mini-parquet vs pyarrow 26.0.1
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+      - run: cargo build --example parquet_oracle_dump
+      - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py

@@ -66,7 +66,8 @@ All on by default; disable them with `default-features = false`.
 
 **Caveats:**
 - The writer is minimal (meant for manifests and test fixtures). Its pure-Rust `ruzstd` encoder always writes at the `Fastest` (~level 1) setting; decompression handles all standard zstd frames.
-- Cross-writer conformance testing against DuckDB, PyArrow, Polars, and GeoPandas is tracked in [#1](https://github.com/moradology/mini-parquet/issues/1).
+- A differential oracle (`tests/oracle/pyarrow_oracle.py`, run in CI by `oracle.yml`) compares decoded values and nulls against PyArrow 26.0.1 across codecs, data page v1/v2, dictionary/plain/`DELTA_*`/`RLE` encodings and nested structs, and checks that `BYTE_STREAM_SPLIT` fails with an explicit `Unsupported` error. Run locally: `cargo build --example parquet_oracle_dump && uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
+- Fixtures from DuckDB, Polars, and GeoPandas writers are not yet covered by the oracle.
 
 ## License
 
