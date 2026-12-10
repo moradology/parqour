@@ -10,6 +10,7 @@ pub mod codecs;
 pub mod fixture;
 pub mod pages;
 pub mod thrift;
+pub mod writer;
 
 use mini_parquet::{
     DecodeOptions, DecodedColumn, DecodedRowGroup, ParquetError, ParquetFile, Unbounded,

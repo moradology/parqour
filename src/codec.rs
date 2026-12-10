@@ -329,62 +329,6 @@ pub(crate) fn lz4_hadoop_decompress(
     Err(disabled("lz4"))
 }
 
-/// Compress `raw` with `codec`, or report the Cargo feature it needs.
-#[cfg(feature = "writer")]
-pub(crate) fn compress(
-    raw: &[u8],
-    codec: crate::CompressionCodec,
-) -> Result<Vec<u8>, ParquetError> {
-    use crate::CompressionCodec as C;
-    match codec {
-        C::Unknown(_) => Err(crate::Unsupported::Codec(codec.to_string()).into()),
-        C::Uncompressed => Ok(raw.to_vec()),
-        #[cfg(feature = "snappy")]
-        C::Snappy => snap::raw::Encoder::new()
-            .compress_vec(raw)
-            .map_err(|e| ParquetError::codec(format!("snappy compress error: {e}"))),
-        #[cfg(feature = "gzip")]
-        C::Gzip => {
-            use std::io::Write;
-            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
-            enc.write_all(raw)
-                .and_then(|()| enc.finish())
-                .map_err(|e| ParquetError::codec(format!("gzip compress error: {e}")))
-        }
-        // The pure-Rust `ruzstd` encoder implements only its `Fastest` level (~zstd level 1).
-        #[cfg(feature = "zstd")]
-        C::Zstd => Ok(ruzstd::encoding::compress_to_vec(
-            raw,
-            ruzstd::encoding::CompressionLevel::Fastest,
-        )),
-        #[cfg(feature = "brotli")]
-        C::Brotli => {
-            use std::io::Write;
-            let mut out = Vec::with_capacity(raw.len() / 2);
-            {
-                let mut w = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
-                w.write_all(raw)
-                    .map_err(|e| ParquetError::codec(format!("brotli compress error: {e}")))?;
-            }
-            Ok(out)
-        }
-        #[cfg(feature = "lz4")]
-        C::Lz4Raw => Ok(lz4_flex::block::compress(raw)),
-        C::Lzo => Err(Unsupported::Codec("Hadoop LZO is read-only".into()).into()),
-        C::Lz4 => Err(ParquetError::Unsupported(Unsupported::Codec(
-            "LZ4 (legacy Hadoop framing) is read-only; use LZ4_RAW".into(),
-        ))),
-        #[allow(unreachable_patterns)]
-        other => Err(disabled(match other {
-            C::Snappy => "snappy",
-            C::Gzip => "gzip",
-            C::Zstd => "zstd",
-            C::Lz4Raw => "lz4",
-            _ => "brotli",
-        })),
-    }
-}
-
 #[cfg(feature = "lzo")]
 pub(crate) fn lzo_hadoop_decompress(
     src: &[u8],

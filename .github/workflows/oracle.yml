@@ -18,10 +18,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: astral-sh/setup-uv@v5
-      - run: cargo build --release --all-features --example parquet_oracle_dump --example writer_interop_emit --example geo_oracle_probe
+      - run: cargo build --release --all-features --example parquet_oracle_dump --example geo_oracle_probe
       - run: |
           echo "MINI_PARQUET_DUMP=$PWD/target/release/examples/parquet_oracle_dump" >> "$GITHUB_ENV"
-          echo "MINI_PARQUET_EMIT=$PWD/target/release/examples/writer_interop_emit" >> "$GITHUB_ENV"
           echo "MINI_PARQUET_GEO_PROBE=$PWD/target/release/examples/geo_oracle_probe" >> "$GITHUB_ENV"
       - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
       - name: Check out pinned Apache corpus
@@ -33,7 +32,6 @@ jobs:
       - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/apache_corpus_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
       - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/hadoop_provenance_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
       - run: uv run --no-project --with shapely --with duckdb python tests/oracle/wkb_oracle.py
-      - run: uv run --no-project --with pyarrow==26.0.1 --with duckdb python tests/oracle/writer_interop_oracle.py
       - run: uv run --no-project --with datafusion --with pyarrow python tests/oracle/datafusion_oracle.py
       # GDAL's ogr2ogr (with the Parquet driver) is optional; geo_oracle.py exercises it when found.
       - run: |

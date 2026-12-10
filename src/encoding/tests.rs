@@ -888,10 +888,11 @@ fn packed_dictionary_fits_estimated_headroom() {
     );
 }
 
-#[cfg(all(feature = "writer", feature = "lz4"))]
+#[cfg(feature = "lz4")]
 mod lz4_compat {
     use super::*;
-    use crate::codec::{compress, lz4_hadoop_decompress};
+    use crate::codec::lz4_hadoop_decompress;
+    use crate::test_support::codecs::compress;
 
     fn sample(n: usize) -> Vec<u8> {
         (0..n).map(|i| ((i * 7) % 13) as u8).collect()
@@ -932,7 +933,7 @@ mod lz4_compat {
         for codec in all_codecs() {
             for n in [1usize, 5, 1000, 70_000] {
                 let raw = sample(n);
-                let comp = compress(&raw, codec).unwrap();
+                let comp = compress(&raw, codec);
                 assert_eq!(
                     decompress_page(codec, &comp, n).unwrap(),
                     raw,
@@ -953,7 +954,7 @@ mod lz4_compat {
     #[test]
     fn zero_output_frames() {
         for codec in all_codecs() {
-            let comp = compress(&[], codec).unwrap();
+            let comp = compress(&[], codec);
             assert_eq!(
                 decompress_page(codec, &comp, 0).unwrap(),
                 Vec::<u8>::new(),
@@ -968,8 +969,8 @@ mod lz4_compat {
     fn multi_member_gzip() {
         let a = sample(300);
         let b = sample(500);
-        let mut comp = compress(&a, CompressionCodec::Gzip).unwrap();
-        comp.extend(compress(&b, CompressionCodec::Gzip).unwrap());
+        let mut comp = compress(&a, CompressionCodec::Gzip);
+        comp.extend(compress(&b, CompressionCodec::Gzip));
         let mut want = a.clone();
         want.extend(&b);
         assert_eq!(
@@ -979,8 +980,8 @@ mod lz4_compat {
         assert!(decompress_page(CompressionCodec::Gzip, &comp, want.len() - 1).is_err());
         assert!(decompress_page(CompressionCodec::Gzip, &comp, want.len() + 1).is_err());
         // Zero-output member followed by a data member.
-        let mut comp = compress(&[], CompressionCodec::Gzip).unwrap();
-        comp.extend(compress(&a, CompressionCodec::Gzip).unwrap());
+        let mut comp = compress(&[], CompressionCodec::Gzip);
+        comp.extend(compress(&a, CompressionCodec::Gzip));
         assert_eq!(
             decompress_page(CompressionCodec::Gzip, &comp, a.len()).unwrap(),
             a
@@ -1076,7 +1077,6 @@ mod lz4_compat {
             raw
         );
         // Writer produces LZ4_RAW only.
-        assert!(compress(&raw, CompressionCodec::Lz4).is_err());
     }
 }
 

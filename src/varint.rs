@@ -6,7 +6,7 @@ pub(crate) enum VarintError {
     Overflow,
 }
 
-#[cfg(any(test, feature = "writer"))]
+#[cfg(test)]
 pub(crate) fn encode_varint_u64(mut v: u64, out: &mut Vec<u8>) {
     while v >= 0x80 {
         out.push(((v as u8) & 0x7F) | 0x80);

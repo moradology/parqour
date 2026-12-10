@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/moradology/mini-parquet"
-description = "Minimal pure-Rust, sans-IO ranged Apache Parquet reader and writer with GeoParquet bbox pruning; no arrow/parquet/thrift"
+description = "Minimal pure-Rust, sans-IO ranged Apache Parquet reader with GeoParquet bbox pruning; no arrow/parquet/thrift"
 readme = "README.md"
 keywords = ["parquet", "geoparquet", "ranged-read", "wasm", "gis"]
 categories = ["parsing", "encoding", "science::geo"]
@@ -19,22 +19,18 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["snappy", "gzip", "zstd", "brotli", "lz4", "geoparquet", "writer"]
+default = ["snappy", "gzip", "zstd", "brotli", "lz4", "geoparquet"]
 snappy = ["dep:snap"]
-gzip = ["dep:blosc-decode", "blosc-decode?/zlib", "dep:flate2"]
-zstd = ["dep:blosc-decode", "blosc-decode?/zstd", "dep:ruzstd"]
+gzip = ["dep:blosc-decode", "blosc-decode?/zlib"]
+zstd = ["dep:blosc-decode", "blosc-decode?/zstd"]
 brotli = ["dep:brotli"]
 lzo = []
-lz4 = ["dep:blosc-decode", "dep:lz4_flex"]
+lz4 = ["dep:blosc-decode"]
 geoparquet = ["dep:serde_json"]
-writer = []
 
 [dependencies]
 blosc-decode = { git = "https://github.com/moradology/blosc-decode", rev = "e7fcff1", default-features = false, optional = true }
 brotli = { version = "8", default-features = false, features = ["std"], optional = true }
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
-ruzstd = { version = "0.9", default-features = false, features = ["std"], optional = true }
-lz4_flex = { version = "0.14", default-features = false, features = ["alloc", "safe-decode", "safe-encode"], optional = true }
 serde_json = { version = "1", optional = true }
 snap = { version = "1", optional = true }
 thiserror = "2"
@@ -60,15 +56,11 @@ needless_range_loop = "allow"
 
 [[example]]
 name = "wkb_bench"
-required-features = ["writer"]
+required-features = ["geoparquet"]
 
 [[example]]
 name = "wkb_oracle_cli"
 required-features = ["geoparquet"]
-
-[[example]]
-name = "writer_interop_emit"
-required-features = ["writer", "geoparquet", "snappy", "gzip", "zstd", "brotli", "lz4"]
 
 [[example]]
 name = "parquet_oracle_dump"

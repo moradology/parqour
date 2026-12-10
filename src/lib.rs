@@ -3,7 +3,7 @@
 #![warn(unreachable_pub)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
-//! Minimal, pure-Rust, sans-IO Apache Parquet reader and writer.
+//! Minimal, pure-Rust, sans-IO Apache Parquet reader.
 //!
 //! Avoids the heavy `arrow` / `parquet` / `thrift` crate trees while supporting:
 //! - Ranged footer open (`PAR1` + 4-byte metadata length) via a speculative suffix read
@@ -28,21 +28,16 @@
 //! 4. Fetch [`AdmittedRowGroup::ranges`] and [`AdmittedRowGroup::decode`] them into a
 //!    [`DecodedRowGroup`] of [`DecodedColumn`]s.
 //!
-//! ```
-//! # #[cfg(feature = "writer")] {
-//! use mini_parquet::writer::{Column, WriterOptions, write_parquet};
+//! ```no_run
 //! use mini_parquet::{DecodeOptions, ParquetFile};
 //!
-//! let bytes = write_parquet(&[Column::int64("id", vec![1, 2])], &WriterOptions::default())?;
-//!
+//! let bytes = std::fs::read("example.parquet").unwrap();
 //! let file = ParquetFile::from_slice(&bytes)?;
-//! assert_eq!(file.num_rows(), 2);
 //!
 //! let id = file.leaf_index(&["id"])?;
 //! let mut decoded = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
 //! let ids = decoded.take_required(id)?.into_flat_i64()?;
-//! assert_eq!(ids, [Some(1), Some(2)]);
-//! # }
+//! println!("read {} rows", ids.len());
 //! # Ok::<(), mini_parquet::ParquetError>(())
 //! ```
 //!
@@ -53,7 +48,6 @@
 //! | `snappy`, `gzip`, `zstd`, `brotli`, `lz4` | yes | that page codec (`lz4`: `LZ4_RAW` plus read-only legacy `LZ4`); without it, pages using it fail with [`Unsupported::FeatureDisabled`] |
 //! | `lzo` | no | read-only Hadoop-framed LZO1X (wire ID 3), implemented in safe Rust without additional dependencies |
 //! | `geoparquet` | yes | the `geoparquet` module (pulls in `serde_json`) and the `wkb` module |
-//! | `writer` | yes | the `writer` module and the `wkb` module (`wkb` is enabled whenever either `geoparquet` or `writer` is active) |
 
 mod codec;
 mod compact;
@@ -68,12 +62,9 @@ mod varint;
 #[cfg(feature = "geoparquet")]
 #[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
 pub mod geoparquet;
-#[cfg(any(feature = "geoparquet", feature = "writer"))]
-#[cfg_attr(docsrs, doc(cfg(any(feature = "geoparquet", feature = "writer"))))]
+#[cfg(feature = "geoparquet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
 pub mod wkb;
-#[cfg(feature = "writer")]
-#[cfg_attr(docsrs, doc(cfg(feature = "writer")))]
-pub mod writer;
 
 pub use encoding::{
     ByteArrayBuffer, ByteArrayIter, DecodedColumn, Levels, TypedValues, int96_to_unix_nanos,
@@ -110,7 +101,7 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
-/// Compiles and runs the README example as a doctest.
-#[cfg(all(doctest, feature = "writer"))]
+/// Compiles the README example as a doctest.
+#[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

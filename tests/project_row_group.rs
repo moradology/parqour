@@ -3,9 +3,7 @@
 #[path = "../src/test_support/mod.rs"]
 mod common;
 
-#[cfg(feature = "writer")]
 use common::block_on;
-#[cfg(feature = "writer")]
 use mini_parquet::{ByteRange, ParquetError, ReadError, Stage};
 use mini_parquet::{
     DecodeOptions, DecodedColumn, ErrorKind, Levels, ParquetFile, TypedValues, Unbounded,
@@ -14,9 +12,8 @@ use mini_parquet::{
 const REPEATED: &[u8] = include_bytes!("fixtures/repeated_projection.parquet");
 const LIST: &[&str] = &["values", "list", "element"];
 
-#[cfg(feature = "writer")]
 fn parquet_fixture() -> Vec<u8> {
-    use mini_parquet::writer::{
+    use common::writer::{
         Column, ColumnData, Values, WriterOptions, encode_wkb_point, write_parquet,
     };
 
@@ -33,7 +30,6 @@ fn parquet_fixture() -> Vec<u8> {
     write_parquet(&cols, &WriterOptions::default()).unwrap()
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn plan_nullable_columns_by_path_from_an_opened_file() {
     let bytes = parquet_fixture();
@@ -164,7 +160,6 @@ fn scalar_conversions_reject_repeated_schema_even_when_all_observed_rep_levels_a
     assert!(str_col.into_flat_bytes().is_err());
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn ranged_footer_open_binds_authoritative_file_len_and_plans_ranges() {
     let bytes = parquet_fixture();
@@ -210,7 +205,6 @@ fn ranged_footer_open_binds_authoritative_file_len_and_plans_ranges() {
     assert!(matches!(err, ReadError::Fetch("offline")));
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn parquet_file_error_cases() {
     for bad in [&b"short"[..], b"NOPE00000000PAR1"] {
@@ -234,10 +228,9 @@ fn parquet_file_error_cases() {
 
 /// Swap the first (schema) occurrence of two equal-length names, leaving the row-group chunks'
 /// `path_in_schema` untouched: the chunk list is now reversed relative to the schema leaves.
-#[cfg(feature = "writer")]
 #[test]
 fn open_rejects_chunks_whose_path_disagrees_with_the_schema_leaf() {
-    use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+    use common::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
 
     let cols = [
         Column::new(

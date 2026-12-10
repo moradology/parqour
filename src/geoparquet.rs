@@ -1,22 +1,18 @@
 //! GeoParquet legacy and native metadata parser and row-group bbox pruning helpers.
 //!
-//! ```
-//! # #[cfg(feature = "writer")] {
-//! use mini_parquet::geoparquet::{GeoParquetSpatialIndex, SpatialBoundEvidence};
-//! use mini_parquet::writer::{Column, GeoParquetSpec, WriterOptions, encode_wkb_point, write_geoparquet};
+//! ```no_run
+//! use mini_parquet::geoparquet::GeoParquetSpatialIndex;
 //! use mini_parquet::{Bbox2D, ParquetFile};
 //!
-//! let cols = [Column::binary("geometry", vec![encode_wkb_point(-122.4, 37.8)])];
-//! let bytes = write_geoparquet(&cols, &GeoParquetSpec::default(), &WriterOptions::default())?;
+//! let bytes = std::fs::read("example.parquet").unwrap();
 //! let file = ParquetFile::from_slice(&bytes)?;
 //! let index = GeoParquetSpatialIndex::from_meta(file.metadata())?;
-//! assert!(index.can_prune_row_group(0, Bbox2D::new(0.0, 0.0, 10.0, 10.0)));
-//! assert!(!index.can_prune_row_group(0, Bbox2D::new(-123.0, 37.0, -122.0, 38.0)));
-//! assert_eq!(
-//!     index.row_group_bounds()[0],
-//!     SpatialBoundEvidence::KnownOuterBound([-122.4, 37.8, -122.4, 37.8])
-//! );
-//! # }
+//! let query = Bbox2D::new(-123.0, 37.0, -122.0, 38.0);
+//! for rg in 0..file.num_row_groups() {
+//!     if !index.can_prune_row_group(rg, query) {
+//!         println!("row group {rg} may intersect query");
+//!     }
+//! }
 //! # Ok::<(), mini_parquet::ParquetError>(())
 //! ```
 

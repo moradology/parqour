@@ -18,12 +18,9 @@ use common::decode_path;
 use common::pages::{encode_uleb128, encode_v1_def_levels, encode_zigzag_i64, wrap_data_page_v1};
 use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
-#[cfg(feature = "writer")]
 use common::decode_leaves;
-#[cfg(feature = "writer")]
+use common::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
 use mini_parquet::ParquetFile;
-#[cfg(feature = "writer")]
-use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
 
 // ---------------------------------------------------------------------------
 // Low-level Parquet spec helpers for encodings/logical types not emitted by
@@ -31,7 +28,6 @@ use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parq
 // DELTA_BINARY_PACKED, multi-page chunks, DataPageV2).
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "writer")]
 fn writer_options(codec: CompressionCodec, row_group_size: usize) -> WriterOptions {
     WriterOptions::default()
         .with_compression(codec)
@@ -120,7 +116,7 @@ fn assemble_single_column_parquet(
 // 1. Wide INT64 and UINT64 precision tests (> 2^53)
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "writer", feature = "zstd"))]
+#[cfg(feature = "zstd")]
 #[test]
 fn wide_int64_above_2_53_preserves_bit_exact_values_and_stats() {
     // Values specifically chosen where f64 loses LSB precision (2^53 = 9_007_199_254_740_992).
@@ -317,7 +313,7 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
 // 2. Interleaved nulls, all-null pages, and non-null pages across row groups
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "writer", feature = "snappy"))]
+#[cfg(feature = "snappy")]
 #[test]
 fn nullable_columns_interleaved_all_null_and_non_null_across_row_groups() {
     use mini_parquet::Bounds;
@@ -583,7 +579,6 @@ fn single_row_group_multi_page_chunk_concatenates_interleaved_all_null_and_dense
 // 3. Compression codecs and encodings parity
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "writer")]
 #[test]
 fn all_supported_compression_codecs_roundtrip_identically() {
     #[cfg_attr(
@@ -890,7 +885,7 @@ fn delta_binary_packed_and_rle_bool_and_datapage_v2_roundtrip() {
 // 4. Schema & validity bitmap / typed-column conversion checks
 // ---------------------------------------------------------------------------
 
-#[cfg(all(feature = "writer", feature = "snappy"))]
+#[cfg(feature = "snappy")]
 #[test]
 fn typed_column_conversions_enforce_type_and_utf8_validity() {
     use mini_parquet::{ErrorKind, ParquetError, Stage, TypedValues};

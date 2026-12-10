@@ -188,6 +188,10 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
+#[path = "../src/test_support/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -226,10 +230,9 @@ mod tests {
         assert_eq!(leaves[2]["ok"], true);
     }
 
-    #[cfg(feature = "writer")]
     #[test]
     fn signed_zeros_at_literal_dot_path() {
-        use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+        use super::common::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
         let col = Column::new("a.b", ColumnData::Double(Values::Required(vec![-0.0, 0.0])));
         let bytes = write_parquet(&[col], &WriterOptions::default()).unwrap();
         let doc = dump(&bytes, Some(&Projection::Path("a.b".into()))).unwrap();

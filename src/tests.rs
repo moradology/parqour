@@ -342,10 +342,9 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
     );
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn leaf_index_and_plan_ranges_are_checked_and_sorted() {
-    use crate::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+    use crate::test_support::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
 
     let cols = [
         Column::new("id", ColumnData::Int64(Values::Required(vec![10, 20, 30]))),

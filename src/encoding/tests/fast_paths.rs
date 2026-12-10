@@ -173,15 +173,25 @@ fn uncompressed_pages_are_borrowed() {
     assert!(std::ptr::eq(out, &src[..]));
 }
 
-#[cfg(all(feature = "writer", feature = "snappy", feature = "zstd"))]
+#[cfg(all(
+    feature = "snappy",
+    feature = "gzip",
+    feature = "zstd",
+    feature = "lz4"
+))]
 #[test]
 fn page_decompressor_reuse_never_exposes_stale_bytes() {
     let mut pages = PageDecompressor::default();
-    for codec in [CompressionCodec::Snappy, CompressionCodec::Zstd] {
+    for codec in [
+        CompressionCodec::Snappy,
+        CompressionCodec::Gzip,
+        CompressionCodec::Zstd,
+        CompressionCodec::Lz4Raw,
+    ] {
         // Shrinking and growing pages through one buffer.
         for (n, fill) in [(300_000, 1u8), (10, 2), (0, 3), (70_000, 4), (5, 5)] {
             let raw: Vec<u8> = (0..n).map(|i| fill.wrapping_add((i % 7) as u8)).collect();
-            let comp = crate::codec::compress(&raw, codec).unwrap();
+            let comp = crate::test_support::codecs::compress(&raw, codec);
             assert_eq!(
                 pages.decompress(codec, &comp, n).unwrap(),
                 raw,

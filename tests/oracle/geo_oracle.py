@@ -422,33 +422,6 @@ def ewkb_m_case(tmp, rng):
     yield "handcrafted/m-dimension", case
 
 
-def own_writer_cases(tmp, rng):
-    """mini-parquet's writer records nan_count, so its bboxes are provable and pruning is real.
-
-    GeoPandas/GDAL/PyArrow omit `nan_count` (PARQUET-2249), which mini-parquet deliberately
-    treats as "NaNs may be present"; this case guarantees pruning is exercised end to end.
-    """
-    emit = os.environ.get("MINI_PARQUET_EMIT") or (
-        Path(__file__).resolve().parents[2] / "target/debug/examples/writer_interop_emit")
-    if not os.path.exists(emit):
-        print("skip own-writer pruning: writer_interop_emit not built")
-        return
-    out = os.path.join(tmp, "emit")
-    subprocess.run([str(emit), out], check=True, capture_output=True)
-    path = os.path.join(out, "geo_v1_1.parquet")
-
-    def case():
-        read = gpd.read_parquet(path)
-        doc, note = check_column(path, "geometry", read.geometry, True, rng,
-                                 expect_pruning=True)
-        # Row group 1 pairs [10..11] with [-0.5..0.5]: independent min/max statistics cannot
-        # enclose it, so `unknown` there is the sound answer. The other groups must be provable.
-        known = [b for b in doc["rg_bounds"] if isinstance(b, list)]
-        assert len(known) >= 2, doc["rg_bounds"]
-        return note
-    yield "mini-parquet-writer/geo_v1_1", case
-
-
 # ---------------------------------------------------------------- GDAL
 
 def gdal_has_parquet():
@@ -498,8 +471,7 @@ def main():
     suite = Suite()
     rng = np.random.default_rng(2024)
     with tempfile.TemporaryDirectory() as tmp:
-        for gen in (geopandas_cases(tmp, rng), ewkb_m_case(tmp, rng),
-                    own_writer_cases(tmp, rng), gdal_cases(tmp, rng)):
+        for gen in (geopandas_cases(tmp, rng), ewkb_m_case(tmp, rng), gdal_cases(tmp, rng)):
             for name, fn in gen:
                 suite.run(name, fn)
     print(f"\ngeopandas {gpd.__version__}, shapely {shapely.__version__}, pyarrow {pa.__version__}: "

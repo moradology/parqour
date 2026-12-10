@@ -1,4 +1,4 @@
-#![cfg(any(feature = "geoparquet", feature = "writer"))]
+#![cfg(feature = "geoparquet")]
 #![forbid(unsafe_code)]
 
 #[path = "oracle/wkb_corpus.rs"]

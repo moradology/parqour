@@ -1,33 +1,25 @@
-//! Bidirectional differential fuzzer between Apache `parquet-rs` (`parquet` crate) and
-//! `mini-parquet`:
+//! Differential fuzzer between Apache `parquet-rs` (`parquet` crate) writer and
+//! `mini-parquet` reader:
 //!
-//! - Direction A (`parquet-rs` writer -> `mini-parquet` reader): writes multi-column,
-//!   multi-page Parquet files using Apache `parquet::file::writer::SerializedFileWriter` across
-//!   `PARQUET_1_0` and `PARQUET_2_0` (`DataPageV2`), all 6 codecs, dictionary encoding +
-//!   forced dict-to-plain fallback, `PLAIN`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
-//!   `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`, optional nulls, and nested `LIST` (`repeated`),
-//!   then reads with `mini-parquet` and asserts 100% bit-exact agreement.
-//! - Direction B (`mini-parquet` writer -> `parquet-rs` reader): writes multi-column,
-//!   multi-row-group Parquet files with `mini_parquet::writer::write_parquet`, then reads them
-//!   with Apache `parquet::file::reader::SerializedFileReader` and asserts 100% bit-exact
-//!   agreement.
+//! Writes multi-column, multi-page Parquet files using Apache
+//! `parquet::file::writer::SerializedFileWriter` across `PARQUET_1_0` and `PARQUET_2_0`
+//! (`DataPageV2`), all 6 codecs, dictionary encoding + forced dict-to-plain fallback, `PLAIN`,
+//! `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`,
+//! optional nulls, and nested `LIST` (`repeated`), then reads with `mini-parquet` and asserts
+//! 100% bit-exact agreement.
 #![no_main]
 
 use std::sync::Arc;
 
 use arbitrary::Arbitrary;
-use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::writer::{Column, WriterOptions, write_parquet};
-use mini_parquet::{CompressionCodec, DecodeOptions, ParquetFile, TypedValues};
+use mini_parquet::{DecodeOptions, ParquetFile, TypedValues};
 use mini_parquet_fuzz::assert_decoded_invariants;
 use parquet::basic::{Compression, Encoding as PqEncoding};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::ByteArray as PqByteArray;
 use parquet::file::properties::{WriterProperties, WriterVersion};
-use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
-use parquet::record::Field;
 use parquet::schema::parser::parse_message_type;
 
 #[derive(Arbitrary, Debug, Clone, Copy)]
@@ -51,22 +43,10 @@ impl CodecChoice {
             Self::Lz4Raw => Compression::LZ4_RAW,
         }
     }
-
-    fn to_mini(self) -> CompressionCodec {
-        match self {
-            Self::Uncompressed => CompressionCodec::Uncompressed,
-            Self::Snappy => CompressionCodec::Snappy,
-            Self::Gzip => CompressionCodec::Gzip,
-            Self::Zstd => CompressionCodec::Zstd,
-            Self::Brotli => CompressionCodec::Brotli,
-            Self::Lz4Raw => CompressionCodec::Lz4Raw,
-        }
-    }
 }
 
 #[derive(Arbitrary, Debug)]
 struct DiffInput {
-    direction_b: bool,
     codec: CodecChoice,
     v2: bool,
     dict_enabled: bool,
@@ -342,89 +322,9 @@ fn run_direction_a(inp: &DiffInput) {
     }
 }
 
-fn run_direction_b(inp: &DiffInput) {
-    let n = inp.i32s.len().clamp(1, 128);
-    let req_i32: Vec<i32> = (0..n).map(|i| inp.i32s[i % inp.i32s.len()]).collect();
-    let opt_i64: Vec<Option<i64>> = (0..n)
-        .map(|i| inp.opt_i64s.get(i).copied().flatten())
-        .collect();
-    let opt_f64: Vec<Option<f64>> = (0..n)
-        .map(|i| {
-            inp.opt_f64s
-                .get(i)
-                .copied()
-                .flatten()
-                .map(|v| if v.is_nan() { 0.0 } else { v })
-        })
-        .collect();
-    let opt_bool: Vec<Option<bool>> = (0..n)
-        .map(|i| inp.opt_bools.get(i).copied().flatten())
-        .collect();
-    let opt_bin: Vec<Option<Vec<u8>>> = (0..n)
-        .map(|i| {
-            inp.opt_strs
-                .get(i)
-                .and_then(|o| o.as_ref())
-                .map(|v| v[..v.len().min(32)].to_vec())
-        })
-        .collect();
-
-    let cols = [
-        Column::int32("req_i32", req_i32.clone()),
-        Column::opt_int64("opt_i64", opt_i64.clone()),
-        Column::opt_double("opt_f64", opt_f64.clone()),
-        Column::opt_bool("opt_bool", opt_bool.clone()),
-        Column::opt_binary("opt_bin", opt_bin.clone()),
-    ];
-    let opts = WriterOptions::default()
-        .with_compression(inp.codec.to_mini())
-        .with_row_group_size(usize::from(inp.rg_size % 16) + 1);
-    let bytes = write_parquet(&cols, &opts).expect("mini-parquet write_parquet must succeed");
-
-    // Read back with Apache parquet-rs and verify every single cell!
-    let reader = SerializedFileReader::new(Bytes::from(bytes))
-        .expect("Apache parquet-rs must open mini-parquet file");
-    let rows: Vec<_> = reader
-        .get_row_iter(None)
-        .unwrap()
-        .map(|r| r.expect("Apache parquet-rs must decode mini-parquet row"))
-        .collect();
-    assert_eq!(rows.len(), n);
-    for (i, row) in rows.iter().enumerate() {
-        let fields: Vec<&Field> = row.get_column_iter().map(|(_, f)| f).collect();
-        assert_eq!(fields[0], &Field::Int(req_i32[i]));
-        match opt_i64[i] {
-            None => assert_eq!(fields[1], &Field::Null),
-            Some(v) => assert_eq!(fields[1], &Field::Long(v)),
-        }
-        match opt_f64[i] {
-            None => assert_eq!(fields[2], &Field::Null),
-            Some(v) => match fields[2] {
-                Field::Double(got) => assert_eq!(got.to_bits(), v.to_bits()),
-                other => panic!("expected Double, got {other:?}"),
-            },
-        }
-        match opt_bool[i] {
-            None => assert_eq!(fields[3], &Field::Null),
-            Some(v) => assert_eq!(fields[3], &Field::Bool(v)),
-        }
-        match &opt_bin[i] {
-            None => assert_eq!(fields[4], &Field::Null),
-            Some(v) => match fields[4] {
-                Field::Bytes(b) => assert_eq!(b.data(), v.as_slice()),
-                other => panic!("expected Bytes, got {other:?}"),
-            },
-        }
-    }
-}
-
 fuzz_target!(|inp: DiffInput| {
     if inp.i32s.is_empty() {
         return;
     }
-    if inp.direction_b {
-        run_direction_b(&inp);
-    } else {
-        run_direction_a(&inp);
-    }
+    run_direction_a(&inp);
 });

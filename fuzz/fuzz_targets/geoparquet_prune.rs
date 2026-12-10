@@ -18,7 +18,9 @@ use mini_parquet::geoparquet::{
     parse_geo_metadata, validate_geo_schema,
 };
 use mini_parquet::wkb::encode_wkb_point;
-use mini_parquet::writer::{Column, GeoParquetSpec, GeoParquetWriteMode, WriterOptions, write_geoparquet};
+use mini_parquet_fuzz::writer::{
+    Column, GeoParquetSpec, GeoParquetWriteMode, WriterOptions, write_geoparquet,
+};
 use mini_parquet::{Bbox2D, CompressionCodec, Encoding, ParquetFile, PhysicalType, Repetition};
 use mini_parquet_fuzz::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
 use mini_parquet_fuzz::pages::wrap_data_page_v1;

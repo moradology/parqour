@@ -24,6 +24,7 @@ pub fn compress(raw: &[u8], codec: CompressionCodec) -> Vec<u8> {
             }
             out
         }
+        CompressionCodec::Lz4Raw => lz4_flex::block::compress(raw),
         _ => raw.to_vec(),
     }
 }

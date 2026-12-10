@@ -318,21 +318,21 @@ impl<'a> CompactReader<'a> {
     }
 }
 
-/// Minimal `TCompactProtocol` writer for the Parquet writer and unit-test fixtures.
-#[cfg(any(test, feature = "writer"))]
+/// Minimal `TCompactProtocol` writer for unit-test fixtures.
+#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct CompactWriter {
     pub(crate) buf: Vec<u8>,
 }
 
-#[cfg(any(test, feature = "writer"))]
+#[cfg(test)]
 impl Default for CompactWriter {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(any(test, feature = "writer"))]
+#[cfg(test)]
 impl CompactWriter {
     pub(crate) fn new() -> Self {
         Self { buf: Vec::new() }

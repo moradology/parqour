@@ -1,5 +1,8 @@
 //! External acceptance tests for GeoParquet 1.1 CRS states.
-#![cfg(all(feature = "geoparquet", feature = "writer"))]
+#![cfg(feature = "geoparquet")]
+
+#[path = "../src/test_support/mod.rs"]
+mod common;
 
 #[test]
 fn geoparquet_default_unknown_and_declared_crs_are_distinct() {
@@ -128,9 +131,7 @@ const DECLARED_UTM10N: &str = r#"{
 /// JSON (`None` omits the key). The `geo` metadata is spliced in by hand so
 /// that deliberately invalid CRS values can be written too.
 fn parquet_fixture(crs_json: Option<&str>) -> Vec<u8> {
-    use mini_parquet::writer::{
-        Column, GeoParquetSpec, WriterOptions, encode_wkb_point, write_parquet,
-    };
+    use common::writer::{Column, GeoParquetSpec, WriterOptions, encode_wkb_point, write_parquet};
 
     let cols = [
         Column::int32("elevation", vec![Some(12), None, Some(19)]),

@@ -108,21 +108,6 @@ fn rejects_invalid_blocks_and_frames() {
     assert!(lzo_hadoop_decompress(&trailing, 6, 6).is_err());
 }
 
-#[cfg(feature = "writer")]
-#[test]
-fn writer_rejects_lzo() {
-    use crate::{CompressionCodec, ParquetError, Unsupported, writer::*};
-    let cols = [Column::new(
-        "id",
-        ColumnData::Int32(Values::Required(vec![1])),
-    )];
-    let options = WriterOptions::default().with_compression(CompressionCodec::Lzo);
-    assert!(matches!(
-        write_parquet(&cols, &options),
-        Err(ParquetError::Unsupported(Unsupported::Codec(_)))
-    ));
-}
-
 #[test]
 fn each_sub_block_starts_with_an_empty_dictionary_and_uses_only_frame_space() {
     let mut compressed = frame(&[b"abcd"]);

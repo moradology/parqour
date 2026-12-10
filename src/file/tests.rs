@@ -1,9 +1,7 @@
-#![cfg(feature = "writer")]
-
 use super::*;
 use crate::memory::{BoundedPool, MemoryError, Unbounded};
 use crate::test_support::block_on;
-use crate::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+use crate::test_support::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
 use crate::{CompressionCodec, ErrorKind};
 
 fn sample_parquet_bytes() -> Vec<u8> {

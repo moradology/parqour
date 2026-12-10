@@ -1,12 +1,15 @@
-//! Public reader/writer round trips for GeoParquet metadata and spatial pruning.
-#![cfg(all(feature = "geoparquet", feature = "writer"))]
+//! Reader tests for GeoParquet metadata and spatial pruning.
+#![cfg(feature = "geoparquet")]
 
-use mini_parquet::geoparquet::{
-    Edges, GeoCrs, GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence,
-};
-use mini_parquet::writer::{
+#[path = "../src/test_support/mod.rs"]
+mod common;
+
+use common::writer::{
     Column, GeoParquetSpec, GeoParquetWriteMode as Mode, WriterOptions, encode_wkb_point,
     write_geoparquet,
+};
+use mini_parquet::geoparquet::{
+    Edges, GeoCrs, GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence,
 };
 use mini_parquet::{
     Bounds, ColumnOrder, CompressionCodec, DecodeOptions, EdgeInterpolationAlgorithm as Algorithm,

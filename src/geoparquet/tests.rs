@@ -441,10 +441,9 @@ fn native_discovery_and_dual_crs_precedence() {
     }
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn native_evidence_handles_wrap_invalid_bounds_and_covering_fallback() {
-    use crate::writer::*;
+    use crate::test_support::writer::*;
     let columns = [Column::new(
         "geometry",
         ColumnData::Binary(Values::Required(vec![encode_wkb_point(4., 5.)])),
@@ -503,10 +502,9 @@ fn native_evidence_handles_wrap_invalid_bounds_and_covering_fallback() {
     );
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn only_selected_geometry_owns_its_covering() {
-    use crate::writer::*;
+    use crate::test_support::writer::*;
     let points = |name, x| {
         Column::new(
             name,
@@ -621,10 +619,9 @@ fn schema_validation_checks_primary_and_root_scalar_wkb() {
     validate_geo_schema(&meta, &geo).unwrap();
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn native_index_merges_and_queries_in_the_selected_crs() {
-    use crate::writer::*;
+    use crate::test_support::writer::*;
     let columns = [
         Column::binary("geometry", vec![encode_wkb_point(175., 0.); 2]),
         Column::binary("other", vec![encode_wkb_point(0., 0.); 2]),
@@ -718,10 +715,9 @@ fn geographic_bounds_share_poles_and_dateline_endpoints() {
     );
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn non_wgs84_geographic_and_unresolved_crs_pruning_semantics() {
-    use crate::writer::*;
+    use crate::test_support::writer::*;
 
     // Point on the +180° meridian at latitude 10°.
     let bytes = write_geoparquet(
@@ -875,10 +871,9 @@ fn non_wgs84_geographic_and_unresolved_crs_pruning_semantics() {
     }
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn separated_covering_boxes_use_the_selected_crs_and_file_extent() {
-    use crate::writer::*;
+    use crate::test_support::writer::*;
     let bytes = write_geoparquet(
         &[Column::binary(
             "geometry",
@@ -925,10 +920,9 @@ fn separated_covering_boxes_use_the_selected_crs_and_file_extent() {
     }
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn covering_with_a_wrapping_feature_retains_both_dateline_endpoints() {
-    use crate::writer::*;
+    use crate::test_support::writer::*;
     let geometry = Column::binary(
         "geometry",
         vec![
@@ -974,11 +968,10 @@ fn covering_with_a_wrapping_feature_retains_both_dateline_endpoints() {
     assert!(!spherical.can_prune_file([179., 6., -179., 7.]));
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn disconnected_features_may_have_a_wrapped_extent_inside_an_ordinary_file_bbox() {
+    use crate::test_support::writer::*;
     use crate::wkb::{WkbCoord, WkbDims, WkbGeometry, encode_wkb};
-    use crate::writer::*;
     let multi = WkbGeometry::MultiPoint(vec![
         Some(WkbCoord::xy(179., 4.)),
         Some(WkbCoord::xy(-179., 4.)),
@@ -1010,10 +1003,9 @@ fn disconnected_features_may_have_a_wrapped_extent_inside_an_ordinary_file_bbox(
     }
 }
 
-#[cfg(feature = "writer")]
 #[test]
 fn wrapping_coverings_share_a_dateline_interval() {
-    use crate::writer::*;
+    use crate::test_support::writer::*;
     let points = [[170., 2., -175., 5.], [179., 3., -169., 6.]];
     let rows =
         points.map(|[w, s, e, n]| encode_wkb_polygon(&[vec![[w, s], [e, s], [e, n], [w, s]]]));

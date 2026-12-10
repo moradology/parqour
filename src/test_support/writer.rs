@@ -1,4 +1,5 @@
-//! Pure-Rust Apache Parquet and GeoParquet writer.
+#![allow(unused_imports)]
+//! Test-only Apache Parquet and GeoParquet fixture writer.
 //!
 //! Emits spec-compliant Parquet files (`PAR1` magic, `DataPage` v1 with `PLAIN` values and
 //! `RLE` definition levels, any enabled writable compression codec, v2 `min_value`/`max_value`
@@ -26,11 +27,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::ParquetError;
-use crate::compact::{CompactType, CompactWriter};
-use crate::metadata::{
-    Bbox2D, CompressionCodec, Encoding, LogicalType, PARQUET_MAGIC, PhysicalType, Repetition,
+use super::thrift::{CompactType, CompactWriter};
+use mini_parquet::{
+    Bbox2D, CompressionCodec, Encoding, LogicalType, ParquetError, PhysicalType, Repetition,
 };
+
+const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
 /// Options controlling Parquet file generation.
 #[non_exhaustive]
@@ -380,7 +382,7 @@ pub struct GeoParquetSpec {
     /// Metadata representation (defaults to GeoParquet 1.1).
     pub mode: GeoParquetWriteMode,
     /// Edge interpolation (defaults to planar).
-    pub edges: crate::geoparquet::Edges,
+    pub edges: mini_parquet::geoparquet::Edges,
     /// Name of the primary geometry column (default `"geometry"`).
     pub primary_column: String,
     /// Geometry types written to `geometry_types` (default empty: inferred from WKB).
@@ -396,7 +398,7 @@ pub struct GeoParquetSpec {
     /// [`GeoCrsState::DefaultCrs84`]: crate::geoparquet::GeoCrsState::DefaultCrs84
     /// [`GeoCrsState::Unknown`]: crate::geoparquet::GeoCrsState::Unknown
     /// [`GeoCrsState::Declared`]: crate::geoparquet::GeoCrsState::Declared
-    pub crs: crate::geoparquet::GeoCrsState,
+    pub crs: mini_parquet::geoparquet::GeoCrsState,
 }
 
 #[cfg(feature = "geoparquet")]
@@ -409,7 +411,7 @@ impl Default for GeoParquetSpec {
             geometry_types: Vec::new(),
             bbox: None,
             bbox_column: Some("bbox".to_string()),
-            crs: crate::geoparquet::GeoCrsState::DefaultCrs84,
+            crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
         }
     }
 }
@@ -429,7 +431,7 @@ impl GeoParquetSpec {
     }
 
     /// Set [`Self::edges`].
-    pub fn with_edges(mut self, edges: crate::geoparquet::Edges) -> Self {
+    pub fn with_edges(mut self, edges: mini_parquet::geoparquet::Edges) -> Self {
         self.edges = edges;
         self
     }
@@ -468,7 +470,7 @@ impl GeoParquetSpec {
     }
 
     /// Set [`Self::crs`].
-    pub fn with_crs(mut self, crs: crate::geoparquet::GeoCrsState) -> Self {
+    pub fn with_crs(mut self, crs: mini_parquet::geoparquet::GeoCrsState) -> Self {
         self.crs = crs;
         self
     }
@@ -480,13 +482,13 @@ impl GeoParquetSpec {
         if self.mode == GeoParquetWriteMode::Native2_0 {
             return None;
         }
-        use crate::geoparquet::GeoCrsState;
+        use mini_parquet::geoparquet::GeoCrsState;
         use serde_json::{Value, json};
 
         let mut col = serde_json::Map::new();
         col.insert("encoding".to_string(), Value::String("WKB".to_string()));
         col.insert("geometry_types".to_string(), json!(self.geometry_types));
-        if self.edges != crate::geoparquet::Edges::Planar {
+        if self.edges != mini_parquet::geoparquet::Edges::Planar {
             // Legacy metadata only distinguishes planar and spherical edges.
             col.insert("edges".into(), json!("spherical"));
         }
@@ -528,7 +530,8 @@ impl GeoParquetSpec {
     }
 }
 
-pub use crate::wkb::{
+#[cfg(feature = "geoparquet")]
+pub use mini_parquet::wkb::{
     encode_wkb_bbox_polygon, encode_wkb_bbox_polygon_into, encode_wkb_multipolygon,
     encode_wkb_multipolygon_into, encode_wkb_point, encode_wkb_point_into, encode_wkb_polygon,
     encode_wkb_polygon_into,
@@ -545,9 +548,9 @@ pub fn write_geoparquet(
     geo: &GeoParquetSpec,
     options: &WriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    use crate::wkb::{WkbSummary, wkb_row_summary};
+    use mini_parquet::wkb::{WkbSummary, wkb_row_summary};
     if options.row_group_size == 0 {
-        return Err(ParquetError::invalid(
+        return Err(ParquetError::InvalidInput(
             "WriterOptions::row_group_size must be > 0".into(),
         ));
     }
@@ -555,20 +558,20 @@ pub fn write_geoparquet(
     let mut geo = geo.clone();
     let find_column = |name: &str| columns.iter().position(|c| c.name == name);
     let primary = find_column(&geo.primary_column).ok_or_else(|| {
-        ParquetError::invalid(format!(
+        ParquetError::InvalidInput(format!(
             "missing primary geometry column {:?}",
             geo.primary_column
         ))
     })?;
     let ColumnData::Binary(values) = &columns[primary].data else {
-        return Err(ParquetError::invalid(format!(
+        return Err(ParquetError::InvalidInput(format!(
             "primary geometry column {:?} must be binary",
             geo.primary_column
         )));
     };
     let mut covering = match geo.bbox_column.as_deref().and_then(find_column) {
         Some(i) if !matches!(columns[i].data, ColumnData::Bbox(_)) => {
-            return Err(ParquetError::invalid(format!(
+            return Err(ParquetError::InvalidInput(format!(
                 "covering column {:?} must be Bbox",
                 columns[i].name
             )));
@@ -594,13 +597,13 @@ pub fn write_geoparquet(
                 continue;
             };
             let mut summary = wkb_row_summary(wkb).map_err(|e| {
-                ParquetError::invalid(format!(
+                ParquetError::InvalidInput(format!(
                     "invalid WKB in {:?}, row {}: {e}",
                     geo.primary_column,
                     start + offset
                 ))
             })?;
-            if geo.edges != crate::geoparquet::Edges::Planar
+            if geo.edges != mini_parquet::geoparquet::Edges::Planar
                 && !matches!(summary.iso_type_code % 1000, 1 | 4)
                 && let Some(b) = &mut summary.bounds
             {
@@ -626,7 +629,7 @@ pub fn write_geoparquet(
         }
     }
     if geo.bbox.is_none() {
-        geo.bbox = file.bounds.map(crate::GeoBoundingBox::to_xy_array);
+        geo.bbox = file.bounds.map(mini_parquet::GeoBoundingBox::to_xy_array);
     }
     if geo.geometry_types.is_empty() {
         geo.geometry_types = file
@@ -679,7 +682,7 @@ fn geometry_type_name(code: i32) -> String {
 
 #[cfg(feature = "geoparquet")]
 fn native_annotation(geo: &GeoParquetSpec) -> LogicalType {
-    use crate::{EdgeInterpolationAlgorithm as Algorithm, geoparquet::Edges};
+    use mini_parquet::{EdgeInterpolationAlgorithm as Algorithm, geoparquet::Edges};
     let crs = geo.crs.declared().map(|c| {
         c.raw()
             .as_str()
@@ -694,6 +697,8 @@ fn native_annotation(geo: &GeoParquetSpec) -> LogicalType {
         Edges::Andoyer => Algorithm::Andoyer,
         Edges::Karney => Algorithm::Karney,
         Edges::Unknown(v) => Algorithm::Unknown(v),
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("unknown edges variant"),
     };
     LogicalType::Geography {
         crs,
@@ -704,7 +709,7 @@ fn native_annotation(geo: &GeoParquetSpec) -> LogicalType {
 struct NativeColumn {
     column: usize,
     annotation: LogicalType,
-    groups: Vec<crate::wkb::WkbSummary>,
+    groups: Vec<mini_parquet::wkb::WkbSummary>,
 }
 
 struct LeafSpec {
@@ -724,7 +729,7 @@ impl LeafSpec {
     }
 }
 
-fn write_geospatial_statistics(w: &mut CompactWriter, summary: &crate::wkb::WkbSummary) {
+fn write_geospatial_statistics(w: &mut CompactWriter, summary: &mini_parquet::wkb::WkbSummary) {
     let mut last = 0;
     if let Some(b) = summary.bounds {
         w.write_field_hdr(&mut last, 1, CompactType::Struct);
@@ -784,19 +789,19 @@ fn write_columns(
     native: Option<&NativeColumn>,
 ) -> Result<Vec<u8>, ParquetError> {
     if options.row_group_size == 0 {
-        return Err(ParquetError::invalid(
+        return Err(ParquetError::InvalidInput(
             "WriterOptions::row_group_size must be > 0".into(),
         ));
     }
     let Some(first) = columns.first() else {
-        return Err(ParquetError::invalid(
+        return Err(ParquetError::InvalidInput(
             "cannot write Parquet file with zero columns".into(),
         ));
     };
     let num_rows = first.data.len();
     for col in columns.iter().skip(1) {
         if col.data.len() != num_rows {
-            return Err(ParquetError::invalid(format!(
+            return Err(ParquetError::InvalidInput(format!(
                 "column {:?} length {} != expected {num_rows}",
                 col.name,
                 col.data.len()
@@ -925,7 +930,7 @@ fn data_page_v1_header(
     num_values: usize,
     encoding: Encoding,
 ) -> Result<Vec<u8>, ParquetError> {
-    use crate::encoding::{MAX_PAGE_VALUES, MAX_UNCOMPRESSED_PAGE_BYTES};
+    use mini_parquet::limits::{MAX_PAGE_VALUES, MAX_UNCOMPRESSED_PAGE_BYTES};
     if num_values > MAX_PAGE_VALUES {
         return Err(ParquetError::LimitExceeded(format!(
             "page holds {num_values} values, above the {MAX_PAGE_VALUES} cap; \
@@ -939,7 +944,8 @@ fn data_page_v1_header(
         )));
     }
     let to_i32 = |what: &str, n: usize| {
-        i32::try_from(n).map_err(|_| ParquetError::invalid(format!("page {what} {n} exceeds i32")))
+        i32::try_from(n)
+            .map_err(|_| ParquetError::InvalidInput(format!("page {what} {n} exceeds i32")))
     };
     let uncompressed_i32 = to_i32("uncompressed size", uncompressed_len)?;
     let compressed_i32 = to_i32("compressed size", compressed_len)?;
@@ -971,7 +977,7 @@ fn encode_def_levels_bitwidth1(present: impl Iterator<Item = bool>, out: &mut Ve
         while present.next_if_eq(&val).is_some() {
             run += 1;
         }
-        crate::varint::encode_varint_u64(run << 1, out);
+        super::pages::encode_uleb128(run << 1, out);
         out.push(u8::from(val));
     }
     let len = (out.len() - prefix - 4) as u32;
@@ -1029,7 +1035,7 @@ fn emit_data_page(
     let payload = if codec == CompressionCodec::Uncompressed {
         raw_page
     } else {
-        compressed = crate::codec::compress(raw_page, codec)?;
+        compressed = super::codecs::compress(raw_page, codec);
         &compressed
     };
     let header = data_page_v1_header(raw_page.len(), payload.len(), num_values, Encoding::Plain)?;
@@ -1265,7 +1271,7 @@ fn write_scalar_chunk(
         ColumnData::Double(vals) => write_float_chunk(&mut sink, vals.view(range)),
         ColumnData::Utf8(vals) => write_bytes_chunk(&mut sink, vals.view(range)),
         ColumnData::Binary(vals) => write_bytes_chunk(&mut sink, vals.view(range)),
-        ColumnData::Bbox(_) => Err(ParquetError::invalid(
+        ColumnData::Bbox(_) => Err(ParquetError::InvalidInput(
             "bbox struct columns are written leaf by leaf".into(),
         )),
     }
@@ -1446,6 +1452,3 @@ fn write_leaf_schema_element(fmd: &mut CompactWriter, leaf: &LeafSpec) {
     }
     fmd.write_stop();
 }
-
-#[cfg(test)]
-mod tests;
