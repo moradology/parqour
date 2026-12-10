@@ -8,19 +8,16 @@ must match exactly.
 
 Run:  uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
 """
-import json
-import math
 import os
 import random
-import subprocess
 import sys
 import tempfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-DUMP = os.environ.get("MINI_PARQUET_DUMP") or os.path.join(ROOT, "target", "debug", "examples", "parquet_oracle_dump")
+from contract import DUMP, compare_file, run_dump
+
 N = 3000
 
 
@@ -53,39 +50,6 @@ def build_table(seed=7):
              pa.array([x + 1 for x in xmin], pa.float64()), pa.array([y + 1 for y in ymin], pa.float64())],
             names=["xmin", "ymin", "xmax", "ymax"]),
     })
-
-
-def flatten(table):
-    """Return {dotted_name: [python values]} using the dump's canonical encoding."""
-    out = {}
-
-    def add(name, arr):
-        if pa.types.is_struct(arr.type):
-            for f in arr.type:
-                add(f"{name}.{f.name}", arr.field(f.name))
-            return
-        out[name] = [canon(v) for v in arr.to_pylist()]
-
-    for name in table.column_names:
-        add(name, table.column(name).combine_chunks())
-    return out
-
-
-def canon(v):
-    if isinstance(v, float):
-        if math.isnan(v):
-            return {"__float__": "NaN"}
-        if math.isinf(v):
-            return {"__float__": "Inf" if v > 0 else "-Inf"}
-    if isinstance(v, bytes):
-        return {"__bytes_hex__": v.hex()}
-    return v
-
-
-
-def run_dump(path):
-    p = subprocess.run([DUMP, path], capture_output=True, text=True)
-    return p
 
 
 CODECS = ["NONE", "SNAPPY", "GZIP", "ZSTD", "BROTLI"]
@@ -131,26 +95,33 @@ def main():
             kwargs = dict(kwargs)
             kwargs.setdefault("row_group_size", 1100)  # 3 row groups
             pq.write_table(table, path, **kwargs)
-            truth = flatten(pq.read_table(path))  # pyarrow round trip, not the in-memory source
             ran += 1
-            p = run_dump(path)
-            if p.returncode != 0:
-                failures.append(f"{name}: mini-parquet failed: {p.stderr.strip()[:300]}")
-                continue
-            got = json.loads(p.stdout)
-            if got["num_rows"] != N:
-                failures.append(f"{name}: num_rows {got['num_rows']} != {N}")
-            if got["num_row_groups"] != pq.ParquetFile(path).num_row_groups:
-                failures.append(f"{name}: row group count mismatch")
-            cols = {c["name"]: c["values"] for c in got["columns"]}
-            if set(cols) != set(truth):
-                failures.append(f"{name}: column set {sorted(cols)} != {sorted(truth)}")
-                continue
-            for col, expected in truth.items():
-                if cols[col] != expected:
-                    bad = next(i for i, (a, b) in enumerate(zip(cols[col], expected)) if a != b)
-                    failures.append(f"{name}: column {col!r} row {bad}: mini-parquet={cols[col][bad]!r} pyarrow={expected[bad]!r}")
-            print(f"ok   {name}" if not any(f.startswith(name + ":") for f in failures) else f"FAIL {name}")
+            try:
+                compare_file(path)
+            except AssertionError as err:
+                failures.append(f"{name}: {err}")
+                print(f"FAIL {name}")
+            else:
+                print(f"ok   {name}")
+
+        path = os.path.join(tmp, "contract.parquet")
+        edge = pa.table({
+            "items": pa.array([[], None, [None], [1, None, 2]], pa.list_(pa.int32())),
+            "a": pa.array([None, {"b": None}, {"b": 1}, {"b": 2}],
+                          pa.struct([("b", pa.int32())])),
+            "a.b": pa.array([2**53 + 1, -2**63, 0, 2**63 - 1], pa.int64()),
+            "f32": pa.array([0, 1 << 31, 0x7fc01234, 0xffc00001], pa.uint32()).view(pa.float32()),
+            "f64": pa.array([0, 1 << 63, 0x7ff8000000001234, 0xfff8000000000001],
+                            pa.uint64()).view(pa.float64()),
+            "legacy": pa.array([0, 1, None, 86_400_000_000_007], pa.timestamp("ns")),
+        })
+        pq.write_table(edge, path, row_group_size=2, use_dictionary=False,
+                       use_deprecated_int96_timestamps=True)
+        compare_file(path)
+        compare_file(path, run_dump(path, "--path", "a.b"), 2)
+        compare_file(path, run_dump(path, "--path", "a/b"), 1)
+        compare_file(path, leaf_index=5)
+        print("ok   v2 contract and projections")
     print(f"\npyarrow {pa.__version__}: {ran} cases, {len(failures)} failures")
     for f in failures:
         print("  -", f)
