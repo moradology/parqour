@@ -22,6 +22,7 @@ jobs:
       - run: |
           echo "MINI_PARQUET_DUMP=$PWD/target/release/examples/parquet_oracle_dump" >> "$GITHUB_ENV"
           echo "MINI_PARQUET_EMIT=$PWD/target/release/examples/writer_interop_emit" >> "$GITHUB_ENV"
+          echo "MINI_PARQUET_GEO_PROBE=$PWD/target/release/examples/geo_oracle_probe" >> "$GITHUB_ENV"
       - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
       - name: Check out pinned Apache corpus
         run: |
