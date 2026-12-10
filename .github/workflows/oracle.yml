@@ -11,7 +11,7 @@ env:
 
 jobs:
   pyarrow:
-    name: mini-parquet vs pyarrow 26.0.1
+    name: Parquet and WKB differential oracles
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,3 +20,4 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: cargo build --example parquet_oracle_dump
       - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
+      - run: uv run --no-project --with shapely --with duckdb python tests/oracle/wkb_oracle.py
