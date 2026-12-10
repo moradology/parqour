@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::metadata::{FileMetaData, PhysicalType, RowGroupMetaData};
+use crate::metadata::{FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData};
 use crate::{EdgeInterpolationAlgorithm, LogicalType, ParquetError, Stage};
 
 /// Leaf column indices of a GeoParquet 1.1 `covering.bbox` or conventional `bbox.{xmin,ymin,xmax,ymax}` struct.
@@ -49,32 +49,72 @@ impl SpatialBoundEvidence {
         }
     }
 
-    /// Return `true` when this unit can be safely pruned for `query` (`[west, south, east, north]`).
-    ///
-    /// - [`Self::Empty`] is always pruned.
-    /// - [`Self::KnownOuterBound`] is pruned when disjoint from `query`.
-    /// - [`Self::Unknown`] is never pruned.
-    #[inline]
+    /// Test disjointness in WGS84 longitude/latitude degrees. West may exceed east
+    /// on either side of the comparison for an arc crossing the antimeridian.
     pub fn can_prune_for_query(self, query: [f64; 4]) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::KnownOuterBound([west, south, east, north]) => {
-                let [qw, qs, qe, qn] = query;
-                let intervals = |w, e| {
-                    if w > e {
-                        [(w, 180.0), (-180.0, e)]
-                    } else {
-                        [(w, e); 2]
-                    }
-                };
-                north < qs
-                    || south > qn
-                    || intervals(west, east)
-                        .iter()
-                        .all(|&(w, e)| intervals(qw, qe).iter().all(|&(a, b)| e < a || b < w))
-            }
-            Self::Unknown => false,
+        let Self::KnownOuterBound(bound) = self else {
+            return self == Self::Empty;
+        };
+        if !valid_geographic(bound) || !valid_geographic(query) {
+            return false;
         }
+        let [_, south, _, north] = bound;
+        let [_, qs, _, qn] = query;
+        if north < qs || qn < south {
+            return true;
+        }
+        // All longitudes meet at each pole.
+        if (north == 90. && qn == 90.) || (south == -90. && qs == -90.) {
+            return false;
+        }
+        longitude_intervals(bound).iter().all(|&(w, e)| {
+            longitude_intervals(query).iter().all(|&(a, b)| {
+                (e < a || b < w) && !(w == -180. && b == 180. || a == -180. && e == 180.)
+            })
+        })
+    }
+
+    /// Test planar disjointness in the column's coordinate units. Non-finite or
+    /// inverted bounds and queries cannot exclude a nonempty unit.
+    pub fn can_prune_for_planar_query(self, query: [f64; 4]) -> bool {
+        let Self::KnownOuterBound(bound) = self else {
+            return self == Self::Empty;
+        };
+        let valid = |b: [f64; 4]| b.iter().all(|v| v.is_finite()) && b[0] <= b[2] && b[1] <= b[3];
+        valid(bound)
+            && valid(query)
+            && (bound[2] < query[0]
+                || query[2] < bound[0]
+                || bound[3] < query[1]
+                || query[3] < bound[1])
+    }
+
+    /// Combine geographic bounds using the complement of the largest uncovered
+    /// longitude gap. Empty children are ignored and unknown bounds propagate.
+    pub fn merge_geographic(self, other: Self) -> Self {
+        let (Self::KnownOuterBound(a), Self::KnownOuterBound(b)) = (self, other) else {
+            return self.merge(other);
+        };
+        if !valid_geographic(a) || !valid_geographic(b) {
+            return Self::Unknown;
+        }
+        let [a0, a1] = longitude_intervals(a);
+        let [b0, b1] = longitude_intervals(b);
+        let mut intervals = [a0, a1, b0, b1];
+        intervals.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let first = intervals[0].0;
+        let mut end = intervals[0].1;
+        let (mut west, mut east, mut gap) = (-180., 180., 0.);
+        for &(start, stop) in &intervals[1..] {
+            if start - end > gap {
+                (west, east, gap) = (start, end, start - end);
+            }
+            end = end.max(stop);
+        }
+        if (180. - end) + (first + 180.) > gap {
+            (west, east) = (first, end);
+        }
+        Self::KnownOuterBound([west, a[1].min(b[1]), east, a[3].max(b[3])])
     }
 
     /// Combine two spatial bound evidences across sibling row groups or partitions.
@@ -109,6 +149,18 @@ impl SpatialBoundEvidence {
     }
 }
 
+fn valid_geographic([w, s, e, n]: [f64; 4]) -> bool {
+    (-180.0..=180.).contains(&w) && (-180.0..=180.).contains(&e) && s >= -90. && n <= 90. && s <= n
+}
+
+fn longitude_intervals([w, _, e, _]: [f64; 4]) -> [(f64, f64); 2] {
+    if w > e {
+        [(w, 180.), (-180., e)]
+    } else {
+        [(w, e); 2]
+    }
+}
+
 /// Column paths inside `columns.<col>.covering.bbox`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BboxCovering {
@@ -120,6 +172,10 @@ pub struct BboxCovering {
     pub xmax: Vec<String>,
     /// Schema path of the `ymax` leaf.
     pub ymax: Vec<String>,
+    /// Schema path of the lower Z leaf when both Z paths are declared.
+    pub zmin: Option<Vec<String>>,
+    /// Schema path of the upper Z leaf when both Z paths are declared.
+    pub zmax: Option<Vec<String>>,
 }
 
 /// GeoParquet 1.1 CRS state for a geometry column (`columns.<col>.crs`).
@@ -313,24 +369,11 @@ impl GeoCrs {
                 return false;
             }
         }
-        if let Some(s) = self.raw.as_str() {
-            let up = s.trim().to_ascii_uppercase();
-            if up.contains("PROJCRS") || up.contains("PROJCS") {
-                return false;
-            }
-            return up == "WGS 84"
-                || up == "WGS84"
-                || up.contains("4326")
-                || up.contains("CRS84")
-                || up.contains("CRS 84");
-        }
-        self.name.as_deref().is_some_and(|n| {
-            let up = n.trim().to_ascii_uppercase();
-            up == "WGS 84"
-                || up == "WGS84"
-                || up.contains("CRS84")
-                || up.contains("CRS 84")
-                || up.contains("4326")
+        self.name.as_deref().is_some_and(|name| {
+            matches!(
+                name.trim().to_ascii_uppercase().as_str(),
+                "WGS84" | "WGS 84" | "CRS84" | "CRS 84" | "WGS 84 (CRS84)"
+            )
         })
     }
 }
@@ -371,6 +414,9 @@ impl From<EdgeInterpolationAlgorithm> for Edges {
 /// Parsed per-column entry in GeoParquet `"geo"` `columns.<name>`.
 #[derive(Debug, Clone)]
 pub struct GeoColumnMeta {
+    orientation: Option<String>,
+    epoch: Option<f64>,
+    z_range: Option<[f64; 2]>,
     encoding: String,
     geometry_types: Vec<String>,
     edges: Edges,
@@ -380,6 +426,21 @@ pub struct GeoColumnMeta {
 }
 
 impl GeoColumnMeta {
+    /// Declared polygon ring orientation.
+    pub fn orientation(&self) -> Option<&str> {
+        self.orientation.as_deref()
+    }
+
+    /// Coordinate epoch in decimal years.
+    pub fn epoch(&self) -> Option<f64> {
+        self.epoch
+    }
+
+    /// Vertical extent from a six-coordinate metadata bbox.
+    pub fn z_range(&self) -> Option<[f64; 2]> {
+        self.z_range
+    }
+
     /// Geometry encoding (e.g. `WKB`).
     pub fn encoding(&self) -> &str {
         &self.encoding
@@ -499,6 +560,9 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
             .columns
             .entry(name.clone())
             .or_insert_with(|| GeoColumnMeta {
+                orientation: None,
+                epoch: None,
+                z_range: None,
                 encoding: "WKB".into(),
                 geometry_types: Vec::new(),
                 edges,
@@ -594,11 +658,14 @@ fn parse_legacy_geo(geo_raw: &str) -> Result<GeoParquetMeta, ParquetError> {
                         let arr = bb.get(k)?.as_array()?;
                         let parts: Vec<String> = arr
                             .iter()
-                            .filter_map(|v| v.as_str().map(str::to_string))
-                            .collect();
+                            .map(|v| v.as_str().map(str::to_string))
+                            .collect::<Option<_>>()?;
                         (!parts.is_empty()).then_some(parts)
                     };
+                    let (zmin, zmax) = get_path("zmin").zip(get_path("zmax")).unzip();
                     Some(BboxCovering {
+                        zmin,
+                        zmax,
                         xmin: get_path("xmin")?,
                         ymin: get_path("ymin")?,
                         xmax: get_path("xmax")?,
@@ -608,6 +675,20 @@ fn parse_legacy_geo(geo_raw: &str) -> Result<GeoParquetMeta, ParquetError> {
             columns.insert(
                 col_name.clone(),
                 GeoColumnMeta {
+                    orientation: col
+                        .get("orientation")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    epoch: col.get("epoch").and_then(Value::as_f64),
+                    z_range: col
+                        .get("bbox")
+                        .and_then(Value::as_array)
+                        .and_then(|coords| {
+                            let [_, _, lo, _, _, hi] = coords.as_slice() else {
+                                return None;
+                            };
+                            Some([lo.as_f64()?, hi.as_f64()?])
+                        }),
                     encoding,
                     geometry_types,
                     edges: if col.get("edges").and_then(Value::as_str) == Some("spherical") {
@@ -630,66 +711,80 @@ fn parse_legacy_geo(geo_raw: &str) -> Result<GeoParquetMeta, ParquetError> {
     })
 }
 
-/// Locate the 4 scalar leaf indices (`xmin`, `ymin`, `xmax`, `ymax`) from `covering.bbox`,
-/// conventional `bbox.*` / `bounds.*` structs, or top-level `xmin/ymin/xmax/ymax` columns.
-pub fn find_bbox_cols(meta: &FileMetaData, covering: Option<&BboxCovering>) -> Option<BboxCols> {
-    find_bbox_cols_with_geo(meta, covering, None)
-}
-
-fn find_bbox_cols_with_geo(
-    meta: &FileMetaData,
-    covering: Option<&BboxCovering>,
-    parsed_geo: Option<Option<&GeoParquetMeta>>,
-) -> Option<BboxCols> {
-    let is_numeric = |li: usize| {
-        meta.leaves
-            .get(li)
-            .is_some_and(|l| matches!(l.physical_type, PhysicalType::Double | PhysicalType::Float))
-    };
-    let check = |xmin: usize, ymin: usize, xmax: usize, ymax: usize| -> Option<BboxCols> {
-        (is_numeric(xmin) && is_numeric(ymin) && is_numeric(xmax) && is_numeric(ymax)).then_some(
-            BboxCols {
-                xmin,
-                ymin,
-                xmax,
-                ymax,
-            },
-        )
-    };
-
-    if let Some(cov) = covering {
-        let find_path = |p: &[String]| {
-            let refs: Vec<&str> = p.iter().map(String::as_str).collect();
-            meta.leaf_by_path(&refs).map(|l| l.leaf_index)
+/// Check that a nonempty geometry map declares its primary column, and that
+/// each declared geometry is a non-repeated root leaf (BYTE_ARRAY for WKB).
+/// This opt-in check validates flat geometry schemas.
+pub fn validate_geo_schema(meta: &FileMetaData, geo: &GeoParquetMeta) -> Result<(), ParquetError> {
+    if !geo.columns.is_empty() && geo.primary().is_none() {
+        return Err(ParquetError::corrupt(
+            Stage::GeoMetadata,
+            format!("undeclared primary geometry column {}", geo.primary_column),
+        ));
+    }
+    for (name, col) in &geo.columns {
+        let Some(leaf) = meta.leaf_by_path(&[name]).filter(|l| l.max_rep_level == 0) else {
+            return Err(ParquetError::corrupt(
+                Stage::GeoMetadata,
+                format!("expected non-repeated root geometry leaf {name}"),
+            ));
         };
-        if let (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) = (
-            find_path(&cov.xmin),
-            find_path(&cov.ymin),
-            find_path(&cov.xmax),
-            find_path(&cov.ymax),
-        ) && let Some(cols) = check(xmin, ymin, xmax, ymax)
+        if col.encoding.eq_ignore_ascii_case("WKB") && leaf.physical_type != PhysicalType::ByteArray
         {
-            return Some(cols);
+            return Err(ParquetError::corrupt(
+                Stage::GeoMetadata,
+                format!("WKB geometry {name} requires BYTE_ARRAY"),
+            ));
         }
     }
+    Ok(())
+}
 
-    // A conventional name may belong to a different geometry column.
-    let owned_geo;
-    let geo = match parsed_geo {
-        Some(g) => g,
-        None => {
-            owned_geo = parse_geo_metadata(meta).ok()?;
-            owned_geo.as_ref()
-        }
+fn bbox_leaf_index(leaf: &LeafColumn) -> Option<usize> {
+    (leaf.max_rep_level == 0
+        && matches!(
+            leaf.physical_type,
+            PhysicalType::Double | PhysicalType::Float
+        ))
+    .then_some(leaf.leaf_index)
+}
+
+/// Resolve the four non-repeated numeric leaves of the supplied explicit covering.
+/// An absent or unresolved covering supplies no pruning evidence.
+pub fn find_bbox_cols(meta: &FileMetaData, covering: Option<&BboxCovering>) -> Option<BboxCols> {
+    let cov = covering?;
+    let find = |path: &[String]| {
+        meta.leaves
+            .iter()
+            .find(|leaf| leaf.path == path)
+            .and_then(bbox_leaf_index)
     };
+    Some(BboxCols {
+        xmin: find(&cov.xmin)?,
+        ymin: find(&cov.ymin)?,
+        xmax: find(&cov.xmax)?,
+        ymax: find(&cov.ymax)?,
+    })
+}
+
+/// Discover unclaimed conventional bbox leaves by name. Only use this on schemas
+/// where the caller knows these columns describe the indexed geometries.
+pub fn find_bbox_cols_heuristic(meta: &FileMetaData) -> Option<BboxCols> {
+    heuristic_bbox(meta, parse_geo_metadata(meta).ok()?.as_ref())
+}
+
+fn heuristic_bbox(meta: &FileMetaData, geo: Option<&GeoParquetMeta>) -> Option<BboxCols> {
     let fallback_leaf = |path: &[&str]| {
         let leaf = meta.leaf_by_path(path)?;
         let claimed = geo
             .iter()
             .flat_map(|g| g.columns.values())
             .filter_map(|c| c.covering_bbox.as_ref())
-            .any(|c| [&c.xmin, &c.ymin, &c.xmax, &c.ymax].contains(&&leaf.path));
-        (!claimed).then_some(leaf.leaf_index)
+            .any(|c| {
+                [&c.xmin, &c.ymin, &c.xmax, &c.ymax].contains(&&leaf.path)
+                    || c.zmin.as_ref() == Some(&leaf.path)
+                    || c.zmax.as_ref() == Some(&leaf.path)
+            });
+        if claimed { None } else { bbox_leaf_index(leaf) }
     };
     for prefix in [Some("bbox"), Some("bounds"), None] {
         let find = |name| match prefix {
@@ -697,15 +792,19 @@ fn find_bbox_cols_with_geo(
             None => fallback_leaf(&[name]),
         };
         if let [Some(x0), Some(y0), Some(x1), Some(y1)] = ["xmin", "ymin", "xmax", "ymax"].map(find)
-            && let Some(cols) = check(x0, y0, x1, y1)
         {
-            return Some(cols);
+            return Some(BboxCols {
+                xmin: x0,
+                ymin: y0,
+                xmax: x1,
+                ymax: y1,
+            });
         }
     }
     None
 }
 
-/// Spatial evidence from the primary geometry chunk's native statistics.
+/// Spatial evidence from the selected geometry chunk's native statistics.
 pub fn extract_rg_geospatial_evidence(
     rg: &RowGroupMetaData,
     geom_leaf_idx: usize,
@@ -797,6 +896,7 @@ pub fn aggregate_spatial_bounds(evidence: &[SpatialBoundEvidence]) -> SpatialBou
 /// and file-level bounds extracted from a Parquet [`FileMetaData`].
 #[derive(Debug, Clone)]
 pub struct GeoParquetSpatialIndex {
+    column_name: String,
     geo_meta: Option<GeoParquetMeta>,
     bbox_cols: Option<BboxCols>,
     rg_bounds: Vec<SpatialBoundEvidence>,
@@ -807,18 +907,56 @@ impl GeoParquetSpatialIndex {
     /// Parse `geo` metadata and resolve bbox columns, per-row-group bounds, and file bounds
     /// from `meta`.
     pub fn from_meta(meta: &FileMetaData) -> Result<Self, ParquetError> {
+        Self::build(meta, None, false)
+    }
+
+    /// Index the specified declared geometry using only its own spatial metadata.
+    pub fn for_column(meta: &FileMetaData, column_name: &str) -> Result<Self, ParquetError> {
+        Self::build(meta, Some(column_name), false)
+    }
+
+    /// Index the primary geometry, allowing unclaimed conventional bbox leaves
+    /// when its covering cannot be resolved. The caller must establish ownership.
+    pub fn from_meta_with_heuristic_bbox(meta: &FileMetaData) -> Result<Self, ParquetError> {
+        Self::build(meta, None, true)
+    }
+
+    fn build(
+        meta: &FileMetaData,
+        requested: Option<&str>,
+        heuristic: bool,
+    ) -> Result<Self, ParquetError> {
         let geo_meta = parse_geo_metadata(meta)?;
-        let primary_meta = geo_meta.as_ref().and_then(GeoParquetMeta::primary);
-        let covering = primary_meta.and_then(GeoColumnMeta::covering_bbox);
-        let bbox_cols = find_bbox_cols_with_geo(meta, covering, Some(geo_meta.as_ref()));
-        let primary_leaf = geo_meta
-            .as_ref()
-            .and_then(|g| meta.leaf_by_path(&[g.primary_column()]));
+        let column_name = requested
+            .unwrap_or_else(|| {
+                geo_meta
+                    .as_ref()
+                    .map_or("geometry", GeoParquetMeta::primary_column)
+            })
+            .to_owned();
+        let column = geo_meta.as_ref().and_then(|g| g.column(&column_name));
+        if requested.is_some() && column.is_none() {
+            return Err(ParquetError::corrupt(
+                Stage::GeoMetadata,
+                format!("undeclared geometry column {column_name}"),
+            ));
+        }
+        let bbox_cols = find_bbox_cols(meta, column.and_then(GeoColumnMeta::covering_bbox))
+            .or_else(|| {
+                if heuristic {
+                    heuristic_bbox(meta, geo_meta.as_ref())
+                } else {
+                    None
+                }
+            });
+        let geometry_leaf = column
+            .and_then(|_| meta.leaf_by_path(&[&column_name]))
+            .filter(|leaf| leaf.max_rep_level == 0);
         let rg_bounds: Vec<SpatialBoundEvidence> = meta
             .row_groups
             .iter()
             .map(|rg| {
-                if let Some(leaf) = primary_leaf
+                if let Some(leaf) = geometry_leaf
                     && rg
                         .column(leaf.leaf_index)
                         .and_then(|cm| cm.geospatial_statistics())
@@ -832,11 +970,18 @@ impl GeoParquetSpatialIndex {
                 extract_rg_bbox_evidence(rg, bbox_cols, meta)
             })
             .collect();
-        let file_bounds = match primary_meta.and_then(GeoColumnMeta::bbox) {
+        let file_bounds = match column.and_then(GeoColumnMeta::bbox) {
             Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
+            None if column.is_some_and(|c| c.crs_state.is_wgs84()) => {
+                rg_bounds.iter().copied().fold(
+                    SpatialBoundEvidence::Empty,
+                    SpatialBoundEvidence::merge_geographic,
+                )
+            }
             None => aggregate_spatial_bounds(&rg_bounds),
         };
         Ok(Self {
+            column_name,
             geo_meta,
             bbox_cols,
             rg_bounds,
@@ -861,9 +1006,17 @@ impl GeoParquetSpatialIndex {
         self.geo_meta.as_ref()?.primary()
     }
 
-    /// CRS state of the primary geometry column, if present.
+    /// Geometry column selected for this index.
+    pub fn column_name(&self) -> &str {
+        &self.column_name
+    }
+
+    /// CRS state of the selected geometry column, if present.
     pub fn crs_state(&self) -> Option<&GeoCrsState> {
-        self.primary_meta().map(GeoColumnMeta::crs_state)
+        self.geo_meta
+            .as_ref()?
+            .column(&self.column_name)
+            .map(GeoColumnMeta::crs_state)
     }
 
     /// Discovered covering or conventional `bbox` leaf indices, if present.
@@ -874,6 +1027,27 @@ impl GeoParquetSpatialIndex {
     /// Per-row-group spatial bound evidence, indexed by row group.
     pub fn row_group_bounds(&self) -> &[SpatialBoundEvidence] {
         &self.rg_bounds
+    }
+
+    /// Test the selected row group in the indexed geometry's CRS.
+    /// An out-of-range index supplies no evidence for pruning.
+    pub fn can_prune_row_group(&self, rg_idx: usize, query: [f64; 4]) -> bool {
+        self.rg_bounds
+            .get(rg_idx)
+            .is_some_and(|&b| self.can_prune(b, query))
+    }
+
+    /// Test the whole file in the indexed geometry's CRS.
+    pub fn can_prune_file(&self, query: [f64; 4]) -> bool {
+        self.can_prune(self.file_bounds, query)
+    }
+
+    fn can_prune(&self, bound: SpatialBoundEvidence, query: [f64; 4]) -> bool {
+        if self.crs_state().is_some_and(GeoCrsState::is_wgs84) {
+            bound.can_prune_for_query(query)
+        } else {
+            bound.can_prune_for_planar_query(query)
+        }
     }
 
     /// File-level spatial bound evidence (from the `geo` header `bbox`, else aggregated row
