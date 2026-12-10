@@ -92,7 +92,15 @@ enum Projection {
 }
 
 fn dump(bytes: &[u8], projection: Option<&Projection>) -> Result<Value, Box<dyn Error>> {
-    let file = ParquetFile::from_slice(bytes)?;
+    let file = match ParquetFile::from_slice(bytes) {
+        Ok(file) => file,
+        Err(e) => {
+            return Ok(json!({
+                "schema_version": 2, "ok": false, "stage": "footer",
+                "error_kind": format!("{:?}", e.kind()), "error": e.to_string(),
+            }));
+        }
+    };
     let meta = file.metadata();
     let all = meta.leaves();
     let selected = match projection {
@@ -110,7 +118,7 @@ fn dump(bytes: &[u8], projection: Option<&Projection>) -> Result<Value, Box<dyn 
     };
     let leaves: Vec<_> = selected.iter().map(|l| json!({
         "leaf_index": l.leaf_index(), "path": l.path(), "physical_type": l.physical_type().to_string(),
-        "type_length": l.type_length(), "logical_type": l.logical_type().map(|t| format!("{t:?}")),
+        "decimal_params": l.decimal_params(), "type_length": l.type_length(), "logical_type": l.logical_type().map(|t| format!("{t:?}")),
         "converted_type": l.converted_type(), "max_def_level": l.max_def_level(), "max_rep_level": l.max_rep_level(),
     })).collect();
     let row_groups: Vec<_> = meta.row_groups().iter().enumerate().map(|(i, rg)| json!({
@@ -118,7 +126,7 @@ fn dump(bytes: &[u8], projection: Option<&Projection>) -> Result<Value, Box<dyn 
         "leaves": selected.iter().map(|l| dump_leaf(&file, bytes, i, l)).collect::<Vec<_>>(),
     })).collect();
     Ok(json!({
-        "schema_version": 2, "num_rows": meta.num_rows(), "num_row_groups": row_groups.len(),
+        "schema_version": 2, "created_by": meta.created_by(), "num_rows": meta.num_rows(), "num_row_groups": row_groups.len(),
         "leaves": leaves, "row_groups": row_groups,
     }))
 }

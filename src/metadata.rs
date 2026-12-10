@@ -903,6 +903,7 @@ impl ColumnMetaData {
 /// One column chunk within a row group (Thrift `ColumnChunk`).
 #[derive(Debug, Clone)]
 pub struct ColumnChunkMetaData {
+    pub(crate) encrypted: bool,
     pub(crate) file_path: Option<String>,
     pub(crate) meta_data: Option<ColumnMetaData>,
 }
@@ -1536,16 +1537,22 @@ fn read_row_group(r: &mut CompactReader<'_>) -> Result<RowGroupMetaData, Parquet
 
 fn read_column_chunk(r: &mut CompactReader<'_>) -> Result<ColumnChunkMetaData, ParquetError> {
     let mut last = 0i16;
+    let mut encrypted = false;
     let mut file_path = None;
     let mut meta_data = None;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::Binary) => file_path = Some(r.read_string()?),
             (3, CompactType::Struct) => meta_data = Some(read_column_metadata(r)?),
+            (8, CompactType::Struct) | (9, CompactType::Binary) => {
+                encrypted = true;
+                r.skip_value(wire)?;
+            }
             (_, w) => r.skip_value(w)?,
         }
     }
     Ok(ColumnChunkMetaData {
+        encrypted,
         file_path,
         meta_data,
     })

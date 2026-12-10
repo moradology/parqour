@@ -192,6 +192,9 @@ impl ParquetFile {
             .get(li)
             .ok_or_else(|| ParquetError::plan(format!("missing column chunk for '{}'", label())))?;
         chunk.check_inline()?;
+        if chunk.encrypted {
+            return Err(crate::Unsupported::EncryptedColumn.into());
+        }
         let cm = chunk.meta_data.as_ref().ok_or_else(|| {
             ParquetError::plan(format!("missing ColumnMetaData for '{}'", label()))
         })?;

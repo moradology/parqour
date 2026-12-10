@@ -1,0 +1,839 @@
+{
+  "commit": "0e00127a431f83388d38eebb22cf644d06e86a15",
+  "files": [
+    {
+      "path": "README.md",
+      "sha256": "542d1432fbbf9d903a7a2cc1e0b21acc48faf37d493705f2374e954bee5bae7c",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "_KEY_MATERIAL_FOR_external_key_material_java.parquet.encrypted.json",
+      "sha256": "263c3e52d521a35e29efa613387310ddb34f858fe501c638357c04df7d75a1c8",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "aes256/encrypt_columns_and_footer.parquet.encrypted",
+      "sha256": "fa09e165284cbaf8c4a88149a3473f2638346ff68a5cd028e2fd8c8c778f1b66",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "aes256/encrypt_columns_and_footer_ctr.parquet.encrypted",
+      "sha256": "31501b20b1041f97755f80170c357e8a4815ca9c0076c88f52f55ea2322f95d3",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "aes256/encrypt_columns_and_footer_disable_aad_storage.parquet.encrypted",
+      "sha256": "b8538b60ac5aa07593e706e5d568f8c6b65d2c7d970c1cf60215685e5fcee79c",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "aes256/encrypt_columns_plaintext_footer.parquet.encrypted",
+      "sha256": "a6d0ee28b909127d94bfb9123127371846e32bb7df70bd311fddd3b81108cae5",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "stage": "plan",
+        "error_kind": "Unsupported",
+        "contains": "encrypted column chunk"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "aes256/uniform_encryption.parquet.encrypted",
+      "sha256": "b563a6f96773fdbeab56d0f6c7cde019ea9d282a1f3f2a763239136c5121b1c7",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "alltypes_dictionary.parquet",
+      "sha256": "7b58c33503858c533e1521b3022b85a0de23e5a144420d7a3c1c426929e5f6fb",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "alltypes_plain.parquet",
+      "sha256": "12a618d20a59ee0967fef45e7ec1ff6d451e724838edc1bbeac780ca15e8fcc4",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "alltypes_plain.snappy.parquet",
+      "sha256": "9f8c5d74012498235eea4431035484dc61a76f8ad2b2b9cb5ac6972db43de591",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "alltypes_tiny_pages.parquet",
+      "sha256": "f7a7678a53bfdb434d9a51f7f42a71365eae807b3f8e16bfcad67cd623748228",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "alltypes_tiny_pages_plain.parquet",
+      "sha256": "230de2820634cc7cffb1a654315dccb2fbbd5cfc66387c1f372263d54672fa71",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "alp_extended.zstd.parquet",
+      "sha256": "b14ebd02c6584a451a9d1ca2d09504156254a7fb7316d0abb0efce38590bedb0",
+      "expected_outcome": "partial_sibling_pass",
+      "reason": "ALP encoding is unsupported on six columns",
+      "reject": {
+        "leaves": [
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ],
+        "stage": "decode",
+        "error_kind": "Unsupported",
+        "contains": "encoding unknown (id 10)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "binary.parquet",
+      "sha256": "b48b756e48a13f58e1234a8588c507a06a7a9bcdfb63994c86fe19d22864be8b",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "binary_truncated_min_max.parquet",
+      "sha256": "94a1e9ef0cd5104168c1e80480fac8918a962a355d9ab33bca3e13ff4402b201",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "bloom_filter.bin",
+      "sha256": "b37b890afa22e64ea6b5c00c19261f7400820f9d026234d789eda587fd5fba97",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "bloom_filter.xxhash.bin",
+      "sha256": "1e7e1500b81d0f1b149fa8c3415c0f4c97e0c14cb9c8d125f0baec2b224492bf",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "bson.parquet",
+      "sha256": "44b503ac1ecb70627b29fbce2d3109cd161afe5c0f72b556978b454fc64cb129",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "byte_array_decimal.parquet",
+      "sha256": "9e3ccb253adc5881521b952f7b621954551df1e48dfda19e9b02126aca9b127d",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "byte_stream_split.zstd.parquet",
+      "sha256": "64df58cf9a13672749cf8c852840553301f48cc45604c68b62ea8dc9437671b5",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "byte_stream_split_extended.gzip.parquet",
+      "sha256": "86a96259c2c82e50aa2826b91d6de9514e538235343eed9c2a98318424b46cd8",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "column_chunk_key_value_metadata.parquet",
+      "sha256": "21d0e70a750f70428ddda3ea68640c3e5753eab2311fddb1a1aefcbe428e61d0",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "concatenated_gzip_members.parquet",
+      "sha256": "92b6af9b766dc3e46413794ed4df009e0584b8fdca106ade1a9a1ed955d32771",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "data_index_bloom_encoding_stats.parquet",
+      "sha256": "66d53151197819919343972c997837845503ce82665c9c4481c866ef57dde0eb",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "data_index_bloom_encoding_with_length.parquet",
+      "sha256": "d4b249e678359ba10739535ea04b082b193008baef157aadc18d20435c9c5fa5",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "datapage_v1-corrupt-checksum.parquet",
+      "sha256": "b337106431c826e3326ab8fecfa5560688aa57549fd46e0fa7cfcf99cd4e2c9e",
+      "expected_outcome": "expected_crc_reject",
+      "reason": "Deliberately damaged page checksum",
+      "reject": {
+        "leaves": [
+          0,
+          1
+        ],
+        "stage": "encoding",
+        "error_kind": "Corrupt",
+        "contains": "page CRC32 mismatch"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "datapage_v1-snappy-compressed-checksum.parquet",
+      "sha256": "f06df378ad412ace763d129f317c52236230b2fb24073c32d2c2d5fc1ef9d697",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "datapage_v1-uncompressed-checksum.parquet",
+      "sha256": "b1d664eaba82d89b4107a2dc2b953ec33566b3bb4f902b79ed6ced7b9fff5664",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "datapage_v2.snappy.parquet",
+      "sha256": "44f29191b5fa8cfe0ab848495bd8ef89344ac0d8f87b3dff12e267631e2b5c03",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "datapage_v2_empty_datapage.snappy.parquet",
+      "sha256": "c93d4d6ace5ac92d3bc0ba04f44077f6fb7019cbe4f3982f204d666653fc0514",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "delta_binary_packed.md",
+      "sha256": "0370436090cee255d42ce6416884ae643643d6b2425a7fcbc5cde24194b71b00",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "delta_binary_packed.parquet",
+      "sha256": "d1c2173fe97255959e3d087b3fa5b7b5c27b2aac135337b2896772d7bbdc31b4",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "delta_binary_packed_expect.csv",
+      "sha256": "9384cc177b54ca364ffdf1e4d0390acddc55f42a0e149300934c70b4946c444b",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "delta_byte_array.md",
+      "sha256": "20e8d3b572d5a568b572ebd06191a2618f540a4b7ae2283fa567e1e6ecf43bc5",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "delta_byte_array.parquet",
+      "sha256": "a400b789aef5cde88551f25cdd9bba8f0ff0fe01c48ddc5303c26edf119ee279",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "delta_byte_array_expect.csv",
+      "sha256": "2c53dd42a37deb70f23e8463e4293a05bbe06200f55d84b346bc9c0e4ad48b85",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "delta_encoding_optional_column.md",
+      "sha256": "0654ff04cc57fbeaac6ce4a4042098914dbd0e611378c2b9e3f7cd68d124c993",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "delta_encoding_optional_column.parquet",
+      "sha256": "71f8f00b00ecc132a1cc5d534acca900d02d0fe4ba3525607b03b2bd06a56f1a",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "delta_encoding_optional_column_expect.csv",
+      "sha256": "41574273fc0b120d364be6b8f934895237e47088bd40b5700e465ab9ca86b676",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "delta_encoding_required_column.md",
+      "sha256": "9b8527dcecf8341ca3ec40a591bd92517d14292796fa80c0dc9e9a20830f7955",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "delta_encoding_required_column.parquet",
+      "sha256": "36ddcb79799d56d5098f4cdb42777873a5ddd9ae6f40d8cfa316abafde6c658a",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "delta_encoding_required_column_expect.csv",
+      "sha256": "6ce505cbae2a70a76edc64328394f3d9f3393b67e55f3ff218b09447636fc7e5",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "delta_length_byte_array.parquet",
+      "sha256": "efef768997748d27596a5c001ccd24eae42adf2825ca4d909e8fa8eb1d89f386",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "dict-page-offset-zero.parquet",
+      "sha256": "6d043ed7c37b9f00aedfd4b134f282a0fe17959e731d44650ea808257438c6e6",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "empty_data_pages.cc",
+      "sha256": "3dc864b4060cf26c3fa65ca5bb42df2de25fb0f1ff5f43aa151eeef01a284cdd",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "empty_data_pages.md",
+      "sha256": "f57c543921934f4308e5f57bc6a5bba1c4c05236ab32cfc4bcca0e0e98b59cad",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "empty_data_pages_v1.parquet",
+      "sha256": "54af0c8e8a9b1596fb2f49e84530554d18336778c84ac39ab4bb380f29a3391e",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "empty_data_pages_v2.parquet",
+      "sha256": "0dac5386127c2acd00af7b28495e53bfbd050615f11bcd0f3324b96c5113329f",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "encrypt_columns_and_footer.parquet.encrypted",
+      "sha256": "fc99c013e3e7c7aaa79ea6c9a4f70b80a2245d2fb8e67feac27eb593403c02db",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "encrypt_columns_and_footer_aad.parquet.encrypted",
+      "sha256": "522024857b81d47cfe31ef6e43d7630b6af19b49ce67a0c4a83514087a3dd0b1",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "encrypt_columns_and_footer_bloom_filter.parquet.encrypted",
+      "sha256": "cd0f8b3fc3ffabddc0145a73eb0aff0ef878545ec18716e1e180f7cbcdc79488",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "encrypt_columns_and_footer_ctr.parquet.encrypted",
+      "sha256": "789b85f6281d7140a972a6ed120bdb858ef7f00c7c8d4a2e090d890e24ceb62a",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "encrypt_columns_and_footer_disable_aad_storage.parquet.encrypted",
+      "sha256": "fefb3bd6085e0841f0850a7c02a644efa4769a3c75590240b44890ec2d116cee",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "encrypt_columns_plaintext_footer.parquet.encrypted",
+      "sha256": "81c55445badc672251616ce3b57663b65a6fa45990c029a72fef3d247f0e0eeb",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": [
+          4,
+          5
+        ],
+        "stage": "plan",
+        "error_kind": "Unsupported",
+        "contains": "encrypted column chunk"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "encrypt_columns_plaintext_footer_ctr.parquet.encrypted",
+      "sha256": "0b928ef6bb9b6d86980dc5025436fceec70d95f330fd50539cbf6327f44cf741",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": [
+          4,
+          5
+        ],
+        "stage": "plan",
+        "error_kind": "Unsupported",
+        "contains": "encrypted column chunk"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "external_key_material_java.parquet.encrypted",
+      "sha256": "5e0eadf2ec000a877a11df848557f548dea215d008cf4a2e50f88f1b979feeb1",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "fixed_length_byte_array.md",
+      "sha256": "aadead57d504cbcecdafb67e58c5e980c33b64263d5805a79163f33959cc18c8",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "fixed_length_byte_array.parquet",
+      "sha256": "a5a24cfabf2d8882db861502a0fe1e4539a80772f472f014637a0d01519836a7",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "fixed_length_decimal.parquet",
+      "sha256": "67e61d18ecca6027731faf397c5981b29d863f9eef68e3644501588663e1bfd2",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "fixed_length_decimal_legacy.parquet",
+      "sha256": "323ff9d3379903d528cbf7b00f93e4598ed71d39aa6eeff3d322fff541c1fb2a",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "flba12_timestamp.md",
+      "sha256": "f2ecf1da7f4129d3810e25886c3b69174bc01598f9ed1083994684966d51619a",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "flba12_timestamp.parquet",
+      "sha256": "0e6b5a9552969394a42b67fb9bf17031b677909a698945fcc9ea77acfb056529",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "float16_nonzeros_and_nans.parquet",
+      "sha256": "d0117dd9655992b869f8207235526a7d8931e079fd68d68c88c0170faa1f11ee",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "float16_zeros_and_nans.parquet",
+      "sha256": "4901850e7dcd64588a49391fa1dddca514b598e6f4266239033ea73513850f47",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "floating_orders_nan_count.parquet",
+      "sha256": "17f7d7655a089b9504a828dffaccd72225a9a6fd2a697099b5336ab274386f0a",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/README.md",
+      "sha256": "1e8fdb61785b96376a77d1c9bc44ee66d17e6e3aa41168678c71f811b6bf5208",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "geospatial/crs-arbitrary-value.parquet",
+      "sha256": "e51e21213d323ddc834bec2bc4280c1999fc0696cb968f86fa7581658b1add0e",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/crs-default.parquet",
+      "sha256": "b3c03afba58d9bb45e82bd887a809d661bd55342759b7c82dde7e190e054d612",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/crs-gen.py",
+      "sha256": "e34fcb581d33b598ab014843bdc369415f68d0983f6728911b0eb457fc9a3c89",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "geospatial/crs-geography.parquet",
+      "sha256": "1dd1eee6a85f5d4cdcbef7d7f3022f05599f93c2d1b8ab7f10fe71b12b3b3adb",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/crs-projjson.parquet",
+      "sha256": "28f77022fdc482a8cb20e96ea95835eba5a1f97a48dddac3355ac8fde6a096bd",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/crs-srid.parquet",
+      "sha256": "9749397b30effb321657ce1de033b3df1e2c924b6d84e64e779fdae3c41df873",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/geography-lines.parquet",
+      "sha256": "323dfd3473d43138296b250c23844ef639ebaab707a7a93e72ac016a31872e32",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/geography-points.parquet",
+      "sha256": "67963b7d615e82c7238dca43d64353593e866f666eedd802804f85507c6fe08e",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/geography-polygons.parquet",
+      "sha256": "f766f1a251b333aa0c14615e4b3599a33aee864962f060b768987f5bda6479c7",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/geospatial-gen-geography.py",
+      "sha256": "d3f8aa8e26f9e9cd1a326aaa478fe87f7c15563101420fb4ab16c4204a58f20f",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "geospatial/geospatial-gen.py",
+      "sha256": "b488cd5e467e306eb667d67f0c53b16a9947578904401b051bafde7fa5087531",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "geospatial/geospatial-with-nan.parquet",
+      "sha256": "4ea25cb02d8f1d04205380893ebf3f500524818f11b12bfc4a5aa169386e6c3a",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/geospatial.parquet",
+      "sha256": "fb553930700f5173c741ece8a9b678136ba17b74d9b80ff120d3f2e4b37a724a",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "geospatial/geospatial.yaml",
+      "sha256": "b4a3776864df41263f121887942cef33b5c17d1680dabb2ca0dc6ad7bc849496",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "hadoop_lz4_compressed.parquet",
+      "sha256": "b43a31978e5c28c251523ab4610989881175c5ea84c8e533c22286c0f193a77a",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "hadoop_lz4_compressed_larger.parquet",
+      "sha256": "561120a3094ee4513ba619b518c7a6093fe4e38398219ad172fb75373c3360b8",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "incorrect_map_schema.parquet",
+      "sha256": "5591dde252b46bc238a88e9c02e35780c5eb086e2677df105aaa91ff1fde8fba",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "int32_decimal.parquet",
+      "sha256": "3441daea2c44032a78a3615b82373f34575ba7d820541e821f86d8cc143653f9",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "int32_with_null_pages.md",
+      "sha256": "2d774274ce826cc90702daf25b9ef6220992eb908ba7087fcf9c32b1791f4fbe",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "int32_with_null_pages.parquet",
+      "sha256": "392046fe71c7bdf7ea59e258596b5e6919f01f65f702a27ca56d8763d2e9f9b7",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "int32_with_uuid_logical_type.parquet",
+      "sha256": "7289902a2c914e220888b57393ccf1292bc2091d1732d1b6c229098869a20f82",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "int64_decimal.parquet",
+      "sha256": "e24dcf95589ee230636e228ad75aa0496eca7e8f97339d9bb6ec5c8f7ab0ef56",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "int96_from_spark.md",
+      "sha256": "b8e95e5522452068a5e77a1eab1f399c810d99ad7c59a9af187c1d56bd94db88",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "int96_from_spark.parquet",
+      "sha256": "e769aaa996dee57f1104470dcce16d6871cd720d314c13361db16bf9e49f5c97",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "int96_timestamp_order.md",
+      "sha256": "001d2c82cac3f6216a35b20d2896c86770a179776cdb1765eb27edb0374b54b9",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "int96_timestamp_order.parquet",
+      "sha256": "e35f8748d286a729e719a01c5411f81c79802d61a55046d5cf9a663918a14644",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "json.parquet",
+      "sha256": "594f8dca52a6428e4350d12faeaca9e2155c77511abb9122b935bd5be1a26bf5",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "large_string_map.brotli.parquet",
+      "sha256": "1ce6839f093ebc0699b1e2769ed04036bab40405bacbb5dacdd376dd94c13451",
+      "expected_outcome": "partial_sibling_pass",
+      "reason": "Map key page exceeds the default decoded page limit",
+      "reject": {
+        "leaves": [
+          0
+        ],
+        "stage": "decode",
+        "error_kind": "LimitExceeded",
+        "contains": "page length 1073741828 exceeds cap"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "list_columns.parquet",
+      "sha256": "5988ab91b6cb7efa7bf6a77f789b40929212280519be6c9daad56e01d5ceb218",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "lz4_raw_compressed.parquet",
+      "sha256": "d509774f6ba2f7fa2984308e64509c97a7a69ab94d5ab017211219b9812ef551",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "lz4_raw_compressed_larger.parquet",
+      "sha256": "2c65cd301a9d8b4b4ff408089113ed5a91a99aaeb70ecf587018f3c4f6c1d01e",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "map_no_value.md",
+      "sha256": "6bce8295fe331f54e68d5295494bd4c2f17b40b5bee2c88e32461fe0583eec81",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "map_no_value.parquet",
+      "sha256": "5c4fc6c13fe7308acb2fd317a3bd59e5b9c9c206c005e863ae0a1abdbbf5e2ea",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "nan_in_stats.parquet",
+      "sha256": "77d921ab7bed54232da778f920f423bd821075353b6147e3680f5b20c85f6337",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "nation.dict-malformed.parquet",
+      "sha256": "245c025fe866c7a55612bf0848034e6cb7b33965668e9244bc007ab0eb61034d",
+      "expected_outcome": "expected_exception",
+      "reason": "Malformed dictionary payloads in two columns",
+      "reject": {
+        "leaves": [
+          1,
+          3
+        ],
+        "stage": "encoding",
+        "error_kind": "Corrupt",
+        "contains": "truncated Parquet page payload"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "nested_lists.snappy.parquet",
+      "sha256": "2cb2cc0564486a28550429a8b6d0907bbb41e138546797bc91a4ebd850edd5a5",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "nested_maps.snappy.parquet",
+      "sha256": "db1a493003a7dcd2011bf89e460fed007903fcdeb58f53df29387b4e908e2a6d",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "nested_structs.rust.parquet",
+      "sha256": "48427178bfef9e6edd9018f2ef7b084077c00057234a780271a8220ca53b33da",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "non_hadoop_lz4_compressed.parquet",
+      "sha256": "32fd9bbeffcad29dbefa73f46d0a88d0abd220ad6eeb80e5090ad8fa20d2b901",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "nonnullable.impala.parquet",
+      "sha256": "e7927cde24c083e42a3d4b37ac962d34381f71c2d252169b627dd8459a5880e3",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "null_list.parquet",
+      "sha256": "e64a64ff130c8dff64a6bc41480c51c87918d5e63bc75167b58524aa0fa01496",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "nullable.impala.parquet",
+      "sha256": "de9102a599d852be3af1d2af5d3498d8e019c329096a6f2d260f55ae2d6ed0ae",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "nulls.snappy.parquet",
+      "sha256": "40192e879fe7905d1341b495d06f8470e2fd02608bf8f9e6a71b2b774acc5252",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "old_list_structure.md",
+      "sha256": "b585b12b808e7481697de5d7cc526afbd1eabc31806ee5115411ef15aabf8136",
+      "expected_outcome": "sidecar_ignored",
+      "reason": "Upstream documentation, reference data, or generator"
+    },
+    {
+      "path": "old_list_structure.parquet",
+      "sha256": "065b336c65885ab9dfd97cf85ce39a45488ed12d0183917db0a11621b0711e3b",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "overflow_i16_page_cnt.parquet",
+      "sha256": "8121df53dafa145cfdd37fa7b103ad6241fb2d00d4f6d698a31eaa51a7222d4d",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "page_v2_empty_compressed.parquet",
+      "sha256": "5d56ca84e4fc4e77fdc713dbb9aff6f3a6c4727083628945ea5cfcb39b56aa65",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "plain-dict-uncompressed-checksum.parquet",
+      "sha256": "4c8abc17ad0354dc540b0ad2c519d998ffb4a1a5997471b4313864852d82dccc",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "repeated_no_annotation.parquet",
+      "sha256": "97d35acb9721e40fc0f66fba916a442c4a1cf77a35992dc891ad0cdcc5a24cfb",
+      "expected_outcome": "expected_exception",
+      "reason": "File declares zero rows but row groups contain six",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Corrupt",
+        "contains": "file num_rows 0 differs from row group sum 6"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "repeated_primitive_no_list.parquet",
+      "sha256": "fcd6152058b8b8259a516105da5919b23cb8ccfc42258de0fe20e3107f8ef809",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "rle-dict-snappy-checksum.parquet",
+      "sha256": "bb9de5fd817da4c403992ce2ee2c9dc93d4444f936e1a64722c65dd98d208578",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "rle-dict-uncompressed-corrupt-checksum.parquet",
+      "sha256": "b96f9198a18ec7a389f989c7d2a170ddad74a664ddd4e009a240f21c83cceddf",
+      "expected_outcome": "expected_crc_reject",
+      "reason": "Deliberately damaged page checksum",
+      "reject": {
+        "leaves": [
+          0,
+          1
+        ],
+        "stage": "encoding",
+        "error_kind": "Corrupt",
+        "contains": "page CRC32 mismatch"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "rle_boolean_encoding.parquet",
+      "sha256": "585e22b54c482befc54fc6caaea5efce788f1d0737505c2d8b121da8ac0c7d76",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "single_nan.parquet",
+      "sha256": "ea3371c44ed1794843a2f529888120537f68aedcb80d6fbe32cea1003ab5769e",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "sort_columns.parquet",
+      "sha256": "6fa8ce56cf7848e5f6a07191f7a1f1520a52f9e0983fa809bf90babf32b9525b",
+      "expected_outcome": "passed"
+    },
+    {
+      "path": "uniform_encryption.parquet.encrypted",
+      "sha256": "b61382c4e9515b970f9aad8136b0e4c17b7803f8ab5e0f368a33b8d0d5ea04bf",
+      "expected_outcome": "expected_encrypted_unsupported",
+      "reason": "Parquet modular encryption",
+      "reject": {
+        "leaves": null,
+        "stage": "footer",
+        "error_kind": "Unsupported",
+        "contains": "encrypted footer (PARE)"
+      },
+      "tracking_issue": null
+    },
+    {
+      "path": "unknown-logical-type.parquet",
+      "sha256": "7febd4a6163c591dc6e28f408c0882b011b72cfe95c8a0bc57382feefaff4e33",
+      "expected_outcome": "passed"
+    }
+  ]
+}
