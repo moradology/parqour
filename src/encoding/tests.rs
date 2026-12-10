@@ -97,9 +97,9 @@ fn build_single_page_with_levels(
     dp_hdr.write_field_hdr(&mut l, 5, CompactType::Struct);
     let mut dh = 0i16;
     dp_hdr.write_i32_field(&mut dh, 1, page_num_values);
-    dp_hdr.write_i32_field(&mut dh, 2, encoding as i32);
-    dp_hdr.write_i32_field(&mut dh, 3, def as i32);
-    dp_hdr.write_i32_field(&mut dh, 4, rep as i32);
+    dp_hdr.write_i32_field(&mut dh, 2, i32::from(encoding));
+    dp_hdr.write_i32_field(&mut dh, 3, i32::from(def));
+    dp_hdr.write_i32_field(&mut dh, 4, i32::from(rep));
     dp_hdr.write_stop();
     dp_hdr.write_stop();
     file.extend_from_slice(&dp_hdr.buf);
@@ -141,7 +141,7 @@ fn finish_pages_file(
     fmd.write_stop();
     // geometry column
     let mut sl = 0i16;
-    fmd.write_i32_field(&mut sl, 1, physical_type as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(physical_type));
     if let Some(tlen) = type_length {
         fmd.write_i32_field(&mut sl, 2, tlen);
     }
@@ -159,14 +159,14 @@ fn finish_pages_file(
     fmd.write_i64_field(&mut cc, 2, data_off);
     fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
     let mut cm = 0i16;
-    fmd.write_i32_field(&mut cm, 1, physical_type as i32);
+    fmd.write_i32_field(&mut cm, 1, i32::from(physical_type));
     fmd.write_field_hdr(&mut cm, 2, CompactType::List);
     fmd.write_list_header(CompactType::I32, 1);
-    fmd.write_i32(encoding as i32);
+    fmd.write_i32(i32::from(encoding));
     fmd.write_field_hdr(&mut cm, 3, CompactType::List);
     fmd.write_list_header(CompactType::Binary, 1);
     fmd.write_binary(b"geometry");
-    fmd.write_i32_field(&mut cm, 4, CompressionCodec::Uncompressed as i32);
+    fmd.write_i32_field(&mut cm, 4, i32::from(CompressionCodec::Uncompressed));
     fmd.write_i64_field(&mut cm, 5, col_num_values);
     fmd.write_i64_field(&mut cm, 6, declared_uncompressed.unwrap_or(total_comp));
     fmd.write_i64_field(&mut cm, 7, total_comp);
@@ -516,7 +516,7 @@ fn dict_page(entries: &[Vec<u8>]) -> Vec<u8> {
         h.write_field_hdr(l, 7, CompactType::Struct);
         let mut d = 0i16;
         h.write_i32_field(&mut d, 1, entries.len() as i32);
-        h.write_i32_field(&mut d, 2, Encoding::Plain as i32);
+        h.write_i32_field(&mut d, 2, i32::from(Encoding::Plain));
         h.write_stop();
     });
     out.extend_from_slice(&raw);
@@ -532,9 +532,9 @@ fn dict_index_page(count: u32) -> Vec<u8> {
         h.write_field_hdr(l, 5, CompactType::Struct);
         let mut d = 0i16;
         h.write_i32_field(&mut d, 1, count as i32);
-        h.write_i32_field(&mut d, 2, Encoding::RleDictionary as i32);
-        h.write_i32_field(&mut d, 3, Encoding::Rle as i32);
-        h.write_i32_field(&mut d, 4, Encoding::Rle as i32);
+        h.write_i32_field(&mut d, 2, i32::from(Encoding::RleDictionary));
+        h.write_i32_field(&mut d, 3, i32::from(Encoding::Rle));
+        h.write_i32_field(&mut d, 4, i32::from(Encoding::Rle));
         h.write_stop();
     });
     out.extend_from_slice(&raw);

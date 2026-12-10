@@ -676,9 +676,9 @@ pub(crate) fn wrap_data_page_v1(
     hdr.write_field_hdr(&mut last, 5, CompactType::Struct); // data_page_header
     let mut dh = 0i16;
     hdr.write_i32_field(&mut dh, 1, num_values as i32);
-    hdr.write_i32_field(&mut dh, 2, encoding as i32);
-    hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
-    hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
+    hdr.write_i32_field(&mut dh, 2, i32::from(encoding));
+    hdr.write_i32_field(&mut dh, 3, i32::from(Encoding::Rle));
+    hdr.write_i32_field(&mut dh, 4, i32::from(Encoding::Rle));
     hdr.write_stop();
     hdr.write_stop();
 
@@ -1052,19 +1052,19 @@ fn encode_file_metadata(
             fmd.write_i64_field(&mut cc, 2, ch.data_page_offset);
             fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
             let mut cm = 0i16;
-            fmd.write_i32_field(&mut cm, 1, leaf.physical_type as i32);
+            fmd.write_i32_field(&mut cm, 1, i32::from(leaf.physical_type));
             // encodings: [PLAIN, RLE]
             fmd.write_field_hdr(&mut cm, 2, CompactType::List);
             fmd.write_list_header(CompactType::I32, 2);
-            fmd.write_i32(Encoding::Plain as i32);
-            fmd.write_i32(Encoding::Rle as i32);
+            fmd.write_i32(i32::from(Encoding::Plain));
+            fmd.write_i32(i32::from(Encoding::Rle));
             // path_in_schema
             fmd.write_field_hdr(&mut cm, 3, CompactType::List);
             fmd.write_list_header(CompactType::Binary, leaf.path.len());
             for seg in &leaf.path {
                 fmd.write_binary(seg.as_bytes());
             }
-            fmd.write_i32_field(&mut cm, 4, ch.codec as i32);
+            fmd.write_i32_field(&mut cm, 4, i32::from(ch.codec));
             fmd.write_i64_field(&mut cm, 5, ch.num_values);
             fmd.write_i64_field(&mut cm, 6, ch.total_uncompressed_size);
             fmd.write_i64_field(&mut cm, 7, ch.total_compressed_size);
@@ -1128,7 +1128,7 @@ fn encode_file_metadata(
 
 fn write_leaf_schema_element(fmd: &mut CompactWriter, leaf: &LeafSpec) {
     let mut sl = 0i16;
-    fmd.write_i32_field(&mut sl, 1, leaf.physical_type as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(leaf.physical_type));
     fmd.write_i32_field(&mut sl, 3, leaf.repetition as i32);
     let leaf_name = leaf.path.last().map(String::as_str).unwrap_or("");
     fmd.write_str_field(&mut sl, 4, leaf_name);

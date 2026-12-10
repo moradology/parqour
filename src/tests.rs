@@ -48,7 +48,7 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     d_hdr.write_field_hdr(&mut l, 7, CompactType::Struct);
     let mut dl = 0;
     d_hdr.write_i32_field(&mut dl, 1, 2);
-    d_hdr.write_i32_field(&mut dl, 2, Encoding::Plain as i32);
+    d_hdr.write_i32_field(&mut dl, 2, i32::from(Encoding::Plain));
     d_hdr.write_stop();
     d_hdr.write_stop();
     file.extend_from_slice(&d_hdr.buf);
@@ -74,9 +74,9 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     dp_hdr.write_field_hdr(&mut l, 5, CompactType::Struct);
     let mut dh = 0;
     dp_hdr.write_i32_field(&mut dh, 1, 2);
-    dp_hdr.write_i32_field(&mut dh, 2, Encoding::RleDictionary as i32);
-    dp_hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
-    dp_hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
+    dp_hdr.write_i32_field(&mut dh, 2, i32::from(Encoding::RleDictionary));
+    dp_hdr.write_i32_field(&mut dh, 3, i32::from(Encoding::Rle));
+    dp_hdr.write_i32_field(&mut dh, 4, i32::from(Encoding::Rle));
     dp_hdr.write_stop();
     dp_hdr.write_stop();
     file.extend_from_slice(&dp_hdr.buf);
@@ -169,7 +169,7 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // 0: ts_ns (INT64, TIMESTAMP(isAdjustedToUTC=true, NANOS))
     let mut sl = 0;
-    fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::Int64));
     fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
     fmd.write_str_field(&mut sl, 4, "ts_ns");
     fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
@@ -188,7 +188,7 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // 1: dt (INT32, DATE)
     let mut sl = 0;
-    fmd.write_i32_field(&mut sl, 1, PhysicalType::Int32 as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::Int32));
     fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
     fmd.write_str_field(&mut sl, 4, "dt");
     fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
@@ -200,7 +200,7 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // 2: label (BYTE_ARRAY, STRING)
     let mut sl = 0;
-    fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::ByteArray));
     fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
     fmd.write_str_field(&mut sl, 4, "label");
     fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
@@ -212,14 +212,14 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
 
     // 3: cloud (DOUBLE)
     let mut sl = 0;
-    fmd.write_i32_field(&mut sl, 1, PhysicalType::Double as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::Double));
     fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
     fmd.write_str_field(&mut sl, 4, "cloud");
     fmd.write_stop();
 
     // 4: flag (BOOLEAN)
     let mut sl = 0;
-    fmd.write_i32_field(&mut sl, 1, PhysicalType::Boolean as i32);
+    fmd.write_i32_field(&mut sl, 1, i32::from(PhysicalType::Boolean));
     fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
     fmd.write_str_field(&mut sl, 4, "flag");
     fmd.write_stop();

@@ -39,6 +39,7 @@ fn parses_geoparquet_meta_crs_and_3d_bbox() {
         leaves: vec![],
         num_rows: 1,
         row_groups: vec![],
+        key_value_metadata_raw: vec![(b"geo".to_vec(), Some(geo_json.to_string().into_bytes()))],
         key_value_metadata: kv,
         column_orders: vec![],
     };
@@ -220,6 +221,7 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
         leaves: leaves.clone(),
         num_rows: 2,
         row_groups: vec![],
+        key_value_metadata_raw: Vec::new(),
         key_value_metadata: HashMap::new(),
         column_orders: vec![ColumnOrder::TypeDefinedOrder; 4],
     };
@@ -393,9 +395,9 @@ fn native_discovery_and_dual_crs_precedence() {
 
     let legacy_crs = serde_json::json!({"type":"GeographicCRS","name":"legacy declaration"});
     let native_crs = serde_json::json!({"type":"GeographicCRS","name":"native declaration"});
-    meta.key_value_metadata.insert("geo".into(), serde_json::json!({
+    meta.key_value_metadata_raw.push((b"geo".to_vec(), Some(serde_json::json!({
         "primary_column": "shape", "columns": { "shape": { "crs": legacy_crs, "bbox":[1,2,3,4] } }
-    }).to_string());
+    }).to_string().into_bytes())));
     for (crs, expected) in [
         (None, &legacy_crs),
         (Some("EPSG:4326".into()), &legacy_crs),

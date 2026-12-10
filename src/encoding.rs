@@ -194,6 +194,9 @@ impl TypedValues {
                 Ok(Self::ByteArray(Vec::new()))
             }
             PhysicalType::Int96 => Err(int96_unsupported()),
+            PhysicalType::Unknown(id) => {
+                Err(Unsupported::Type(format!("physical type id {id}")).into())
+            }
         }
     }
 
@@ -851,6 +854,7 @@ fn decompress_page(
     uncompressed_len: usize,
 ) -> Result<Vec<u8>, ParquetError> {
     match codec {
+        CompressionCodec::Unknown(_) => Err(Unsupported::Codec(codec.to_string()).into()),
         CompressionCodec::Uncompressed => {
             if src.len() != uncompressed_len || src.len() > MAX_UNCOMPRESSED_PAGE_BYTES {
                 return Err(ParquetError::codec(format!(
@@ -1104,6 +1108,9 @@ fn max_encodable_values(
             val_len.checked_div(flen).unwrap_or(0)
         }
         PhysicalType::Int96 => return Err(int96_unsupported()),
+        PhysicalType::Unknown(id) => {
+            return Err(Unsupported::Type(format!("physical type id {id}")).into());
+        }
     };
     Ok(Some(cap))
 }
@@ -1471,6 +1478,9 @@ fn decode_plain_values(
             Ok((TypedValues::ByteArray(out), &src[need..]))
         }
         PhysicalType::Int96 => Err(int96_unsupported()),
+        PhysicalType::Unknown(id) => {
+            Err(Unsupported::Type(format!("physical type id {id}")).into())
+        }
     }
 }
 

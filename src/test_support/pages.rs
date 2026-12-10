@@ -21,9 +21,9 @@ pub fn wrap_data_page_v1(
     hdr.write_field_hdr(&mut last, 5, CompactType::Struct);
     let mut dh = 0i16;
     hdr.write_i32_field(&mut dh, 1, num_values as i32);
-    hdr.write_i32_field(&mut dh, 2, encoding as i32);
-    hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
-    hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
+    hdr.write_i32_field(&mut dh, 2, i32::from(encoding));
+    hdr.write_i32_field(&mut dh, 3, i32::from(Encoding::Rle));
+    hdr.write_i32_field(&mut dh, 4, i32::from(Encoding::Rle));
     hdr.write_stop();
     hdr.write_stop();
     let mut out = hdr.buf;
@@ -47,7 +47,7 @@ pub fn wrap_dict_page(
     hdr.write_field_hdr(&mut last, 7, CompactType::Struct);
     let mut dl = 0i16;
     hdr.write_i32_field(&mut dl, 1, num_values as i32);
-    hdr.write_i32_field(&mut dl, 2, encoding as i32);
+    hdr.write_i32_field(&mut dl, 2, i32::from(encoding));
     hdr.write_stop();
     hdr.write_stop();
     let mut page = hdr.buf;
@@ -82,7 +82,7 @@ pub fn wrap_data_page_v2(
     hdr.write_i32_field(&mut v2, 1, num_values as i32);
     hdr.write_i32_field(&mut v2, 2, num_nulls as i32);
     hdr.write_i32_field(&mut v2, 3, num_rows as i32);
-    hdr.write_i32_field(&mut v2, 4, encoding as i32);
+    hdr.write_i32_field(&mut v2, 4, i32::from(encoding));
     hdr.write_i32_field(&mut v2, 5, def_levels.len() as i32);
     hdr.write_i32_field(&mut v2, 6, 0);
     hdr.write_bool_field(&mut v2, 7, is_compressed);

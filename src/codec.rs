@@ -131,6 +131,7 @@ pub(crate) fn compress(
 ) -> Result<Vec<u8>, ParquetError> {
     use crate::CompressionCodec as C;
     match codec {
+        C::Unknown(_) => Err(crate::Unsupported::Codec(codec.to_string()).into()),
         C::Uncompressed => Ok(raw.to_vec()),
         #[cfg(feature = "snappy")]
         C::Snappy => snap::raw::Encoder::new()

@@ -269,7 +269,7 @@ fn amplification_footer(name_len: usize, leaves: usize) -> Vec<u8> {
     w.write_stop();
     for i in 0..leaves {
         let mut sl = 0i16;
-        w.write_i32_field(&mut sl, 1, PhysicalType::Int32 as i32);
+        w.write_i32_field(&mut sl, 1, i32::from(PhysicalType::Int32));
         w.write_str_field(&mut sl, 4, &format!("c{i}"));
         w.write_stop();
     }
