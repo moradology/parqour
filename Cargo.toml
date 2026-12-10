@@ -59,3 +59,7 @@ required-features = ["writer"]
 [[example]]
 name = "wkb_oracle_cli"
 required-features = ["geoparquet"]
+
+[[example]]
+name = "writer_interop_emit"
+required-features = ["writer", "geoparquet", "snappy", "gzip", "zstd", "brotli", "lz4"]

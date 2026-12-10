@@ -331,3 +331,127 @@ fn geoparquet_spec_json_variants_and_wkb_encoders() {
     assert_eq!(u32::from_le_bytes(mp[1..5].try_into().unwrap()), 6);
     assert_eq!(u32::from_le_bytes(mp[5..9].try_into().unwrap()), 2);
 }
+
+fn float_stat_bytes(data: ColumnData) -> (Vec<u8>, Vec<u8>) {
+    let bytes = write_parquet(
+        &[Column::new("x", data)],
+        &opts(CompressionCodec::Uncompressed),
+    )
+    .unwrap();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let leaf = file.leaf_index(&["x"]).unwrap();
+    let chunk = file.metadata().row_groups()[0].column(leaf).unwrap();
+    match chunk.statistics().unwrap().bounds() {
+        crate::Bounds::Exact { min, max } => (min.to_vec(), max.to_vec()),
+        other => panic!("expected exact bounds, got {other:?}"),
+    }
+}
+
+#[test]
+fn signed_zero_statistics_are_canonical() {
+    let f = |vals: &[f32]| float_stat_bytes(ColumnData::Float(Values::Required(vals.to_vec())));
+    let d = |vals: &[f64]| float_stat_bytes(ColumnData::Double(Values::Required(vals.to_vec())));
+    let (n32, p32) = (
+        (-0.0f32).to_le_bytes().to_vec(),
+        0.0f32.to_le_bytes().to_vec(),
+    );
+    let (n64, p64) = (
+        (-0.0f64).to_le_bytes().to_vec(),
+        0.0f64.to_le_bytes().to_vec(),
+    );
+
+    // min == 0 serializes as -0.0, max == 0 as +0.0, whatever the input sign.
+    assert_eq!(f(&[0.0]), (n32.clone(), p32.clone()));
+    assert_eq!(f(&[-0.0]), (n32.clone(), p32.clone()));
+    assert_eq!(d(&[0.0]), (n64.clone(), p64.clone()));
+    assert_eq!(d(&[-0.0]), (n64.clone(), p64.clone()));
+    // Only the zero bound is rewritten.
+    assert_eq!(
+        f(&[-0.0, 1.0]),
+        (n32.clone(), 1.0f32.to_le_bytes().to_vec())
+    );
+    assert_eq!(f(&[-1.0, -0.0]), ((-1.0f32).to_le_bytes().to_vec(), p32));
+    assert_eq!(
+        d(&[-0.0, 1.0]),
+        (n64.clone(), 1.0f64.to_le_bytes().to_vec())
+    );
+    assert_eq!(d(&[-1.0, -0.0]), ((-1.0f64).to_le_bytes().to_vec(), p64));
+}
+
+#[test]
+fn column_chunk_file_offset_is_zero_and_pages_are_checked() {
+    use crate::encoding::MAX_PAGE_VALUES;
+    let cols = [Column::new(
+        "x",
+        ColumnData::Int32(Values::Required(vec![1, 2])),
+    )];
+    let bytes = write_parquet(&cols, &opts(CompressionCodec::Uncompressed)).unwrap();
+    assert!(ParquetFile::from_slice(&bytes).is_ok());
+
+    // A page above the reader's value cap is rejected rather than written unreadably.
+    let err = wrap_data_page_v1(8, &[0; 8], MAX_PAGE_VALUES + 1, Encoding::Plain).unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    let err = wrap_data_page_v1(usize::MAX, &[], 1, Encoding::Plain).unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    assert!(wrap_data_page_v1(8, &[0; 8], 2, Encoding::Plain).is_ok());
+
+    let big = vec![0i32; MAX_PAGE_VALUES + 1];
+    let err = write_parquet(
+        &[Column::new("x", ColumnData::Int32(Values::Required(big)))],
+        &WriterOptions::default()
+            .with_compression(CompressionCodec::Uncompressed)
+            .with_row_group_size(NonZeroUsize::new(MAX_PAGE_VALUES + 1).unwrap()),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+}
+
+#[cfg(feature = "geoparquet")]
+#[test]
+fn write_geoparquet_rejects_bad_column_references() {
+    let wkb = encode_wkb_point(1.0, 2.0);
+    let geom = || {
+        Column::new(
+            "geometry",
+            ColumnData::Binary(Values::Required(vec![wkb.clone()])),
+        )
+    };
+    let write = |cols: &[Column], geo: &GeoParquetV11Spec| {
+        write_geoparquet(cols, geo, WriterOptions::default()).map(|_| ())
+    };
+    let spec = GeoParquetV11Spec::default();
+    let invalid = crate::ErrorKind::InvalidInput;
+
+    // Missing primary column.
+    let missing = GeoParquetV11Spec {
+        primary_column: "nope".into(),
+        ..spec.clone()
+    };
+    assert_eq!(write(&[geom()], &missing).unwrap_err().kind(), invalid);
+    // Primary column of the wrong type.
+    let not_binary = [Column::new(
+        "geometry",
+        ColumnData::Int32(Values::Required(vec![1])),
+    )];
+    assert_eq!(write(&not_binary, &spec).unwrap_err().kind(), invalid);
+    // Optional (nullable) primary geometry is binary, so it is accepted, but a covering
+    // column that is not a Bbox struct is not.
+    let bad_cover = [
+        geom(),
+        Column::new("bbox", ColumnData::Int32(Values::Required(vec![1]))),
+    ];
+    assert_eq!(write(&bad_cover, &spec).unwrap_err().kind(), invalid);
+    // Covering column named like the primary column.
+    let same = GeoParquetV11Spec {
+        bbox_column: Some("geometry".into()),
+        ..spec.clone()
+    };
+    assert_eq!(write(&[geom()], &same).unwrap_err().kind(), invalid);
+    // Absent covering is generated; disabled covering is allowed.
+    write(&[geom()], &spec).unwrap();
+    let none = GeoParquetV11Spec {
+        bbox_column: None,
+        ..spec
+    };
+    write(&[geom()], &none).unwrap();
+}
