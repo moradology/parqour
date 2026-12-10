@@ -6,7 +6,7 @@ use std::error::Error;
 use std::fs;
 use std::process;
 
-use mini_parquet::{DecodeOptions, LogicalType, ParquetFile, PhysicalType, TypedValues, Unbounded};
+use mini_parquet::{DecodeOptions, LogicalType, ParquetFile, TypedValues, Unbounded};
 use serde_json::{Map, Value, json};
 
 fn float_to_json(v: f64) -> Value {
@@ -59,22 +59,11 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
     let file = ParquetFile::from_slice(&bytes)?;
     let meta = file.metadata();
 
-    let mut scalar_leaves = Vec::new();
-    let mut skipped_columns = Vec::new();
-    for leaf in meta.leaves() {
-        if leaf.is_repeated() {
-            continue;
-        }
-        if leaf.physical_type() == PhysicalType::Int96 {
-            skipped_columns.push(json!({
-                "name": leaf.path().join("."),
-                "physical_type": leaf.physical_type().to_string(),
-                "reason": "INT96 is unsupported by mini-parquet",
-            }));
-            continue;
-        }
-        scalar_leaves.push(leaf);
-    }
+    let scalar_leaves: Vec<_> = meta
+        .leaves()
+        .iter()
+        .filter(|leaf| !leaf.is_repeated())
+        .collect();
 
     let initial_cap = meta.num_rows().min(4096) as usize;
     let mut column_values: Vec<Vec<Value>> = scalar_leaves
@@ -127,6 +116,7 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
                             json!(vs[val_idx])
                         }
                     }
+                    TypedValues::Int96(vs) => json!({ "__bytes_hex__": hex_encode(&vs[val_idx]) }),
                     TypedValues::Float(vs) => float_to_json(f64::from(vs[val_idx])),
                     TypedValues::Double(vs) => float_to_json(vs[val_idx]),
                     TypedValues::ByteArray(vs) => {
@@ -171,7 +161,7 @@ fn dump_parquet_file(path: &str) -> Result<Value, Box<dyn Error>> {
         "num_rows": meta.num_rows(),
         "num_row_groups": file.num_row_groups(),
         "columns": cols_json,
-        "skipped_columns": skipped_columns,
+        "skipped_columns": [],
     }))
 }
 

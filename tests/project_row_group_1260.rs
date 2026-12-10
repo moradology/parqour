@@ -329,12 +329,6 @@ fn unsupported_wire_ids_are_local_to_the_selected_leaf_or_page() {
         (
             P::Int32,
             C::Uncompressed,
-            E::Unknown(9),
-            U::Encoding("BYTE_STREAM_SPLIT (id 9)".into()),
-        ),
-        (
-            P::Int32,
-            C::Uncompressed,
             E::Unknown(99),
             U::Encoding("unknown (id 99)".into()),
         ),

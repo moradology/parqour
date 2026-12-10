@@ -4,8 +4,7 @@
 PyArrow writes a matrix of files (codec x data-page version x encoding x nulls x
 multiple row groups x nested struct). Each file is read back by PyArrow (ground truth)
 and by `examples/parquet_oracle_dump` (mini-parquet); decoded values and null validity
-must match exactly. Encodings mini-parquet documents as unsupported must fail with an
-explicit "unsupported" error rather than wrong data.
+must match exactly.
 
 Run:  uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
 """
@@ -48,6 +47,7 @@ def build_table(seed=7):
         "s": pa.array(nullable(lambda i: rnd.choice(words) + str(rnd.randint(0, 20))), pa.string()),
         "url": pa.array([f"https://example.com/items/{i // 7}/asset-{i}.tif" for i in range(N)], pa.string()),
         "bin": pa.array(nullable(lambda i: bytes(rnd.getrandbits(8) for _ in range(rnd.randint(0, 12)))), pa.binary()),
+        "fixed5": pa.array(nullable(lambda i: bytes(rnd.getrandbits(8) for _ in range(5))), pa.binary(5)),
         "bbox": pa.StructArray.from_arrays(
             [pa.array(xmin, pa.float64()), pa.array(ymin, pa.float64()),
              pa.array([x + 1 for x in xmin], pa.float64()), pa.array([y + 1 for y in ymin], pa.float64())],
@@ -99,26 +99,25 @@ def cases():
         for ver in ("1.0", "2.4", "2.6"):
             for dp in ("1.0", "2.0"):
                 yield (f"plain-dict/{codec}/format{ver}/pages{dp}", dict(
-                    compression=codec, version=ver, data_page_version=dp, use_dictionary=True), False)
+                    compression=codec, version=ver, data_page_version=dp, use_dictionary=True))
                 yield (f"plain-nodict/{codec}/format{ver}/pages{dp}", dict(
-                    compression=codec, version=ver, data_page_version=dp, use_dictionary=False), False)
+                    compression=codec, version=ver, data_page_version=dp, use_dictionary=False))
     for dp in ("1.0", "2.0"):
         for codec in ("NONE", "ZSTD"):
             base = dict(compression=codec, data_page_version=dp, use_dictionary=False)
             yield (f"delta-binary-packed/{codec}/pages{dp}", dict(
-                base, column_encoding={c: "DELTA_BINARY_PACKED" for c in INT_COLS}), False)
+                base, column_encoding={c: "DELTA_BINARY_PACKED" for c in INT_COLS}))
             yield (f"delta-length-byte-array/{codec}/pages{dp}", dict(
-                base, column_encoding={c: "DELTA_LENGTH_BYTE_ARRAY" for c in STR_COLS}), False)
+                base, column_encoding={c: "DELTA_LENGTH_BYTE_ARRAY" for c in STR_COLS}))
             yield (f"delta-byte-array/{codec}/pages{dp}", dict(
-                base, column_encoding={c: "DELTA_BYTE_ARRAY" for c in STR_COLS}), False)
+                base, column_encoding={c: "DELTA_BYTE_ARRAY" for c in STR_COLS}))
             yield (f"rle-bool/{codec}/pages{dp}", dict(
-                base, column_encoding={"b": "RLE"}), False)
+                base, column_encoding={"b": "RLE"}))
             yield (f"small-pages/{codec}/pages{dp}", dict(
                 compression=codec, data_page_version=dp, use_dictionary=["s", "bin"],
-                data_page_size=512, write_batch_size=100), False)
-            # BYTE_STREAM_SPLIT: README lists it as unsupported -> must error, never mis-decode.
+                data_page_size=512, write_batch_size=100))
             yield (f"byte-stream-split/{codec}/pages{dp}", dict(
-                base, column_encoding={c: "BYTE_STREAM_SPLIT" for c in FLOAT_COLS}), True)
+                base, column_encoding={c: "BYTE_STREAM_SPLIT" for c in FLOAT_COLS + INT_COLS + ["fixed5"]}))
 
 
 def main():
@@ -127,7 +126,7 @@ def main():
     table = build_table()
     failures, ran = [], 0
     with tempfile.TemporaryDirectory() as tmp:
-        for idx, (name, kwargs, expect_unsupported) in enumerate(cases()):
+        for idx, (name, kwargs) in enumerate(cases()):
             path = os.path.join(tmp, f"case{idx}.parquet")
             kwargs = dict(kwargs)
             kwargs.setdefault("row_group_size", 1100)  # 3 row groups
@@ -135,10 +134,6 @@ def main():
             truth = flatten(pq.read_table(path))  # pyarrow round trip, not the in-memory source
             ran += 1
             p = run_dump(path)
-            if expect_unsupported:
-                if p.returncode == 0 or "nsupported" not in p.stderr:
-                    failures.append(f"{name}: expected explicit Unsupported error, got rc={p.returncode} {p.stderr[:200]!r}")
-                continue
             if p.returncode != 0:
                 failures.append(f"{name}: mini-parquet failed: {p.stderr.strip()[:300]}")
                 continue

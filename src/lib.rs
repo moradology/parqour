@@ -10,7 +10,7 @@
 //! - Row-group column byte-range planning and statistics-based pruning
 //! - `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `BROTLI`, `ZSTD`, `LZ4_RAW` (and read-only legacy `LZ4`) pages (`DataPage` v1, `DataPageV2`,
 //!   `DictionaryPage`)
-//! - `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`, and `DELTA_*` encodings
+//! - `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`, `BYTE_STREAM_SPLIT`, and `DELTA_*` encodings
 //! - Flat scalar columns, nested `STRUCT`s (`bbox.{xmin,ymin,xmax,ymax}`), `LIST`s and `MAP`s
 //!
 //! # Reading
@@ -77,7 +77,7 @@ pub mod wkb;
 #[cfg_attr(docsrs, doc(cfg(feature = "writer")))]
 pub mod writer;
 
-pub use encoding::{DecodedColumn, Levels, TypedValues};
+pub use encoding::{DecodedColumn, Levels, TypedValues, int96_to_unix_nanos};
 pub use error::{ErrorKind, ParquetError, ReadError, Stage, Unsupported};
 pub use file::{
     AdmittedRowGroup, DecodeOptions, DecodedRowGroup, FooterRequest, Open, ParquetFile,

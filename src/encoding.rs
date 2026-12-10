@@ -121,6 +121,8 @@ pub enum TypedValues {
     Int32(Vec<i32>),
     /// `INT64` values.
     Int64(Vec<i64>),
+    /// Raw little-endian `INT96` values in Parquet wire order.
+    Int96(Vec<[u8; 12]>),
     /// `FLOAT` values.
     Float(Vec<f32>),
     /// `DOUBLE` values.
@@ -161,8 +163,17 @@ fn extend_dict_copy<T: Copy>(
     Ok(())
 }
 
-fn int96_unsupported() -> ParquetError {
-    Unsupported::Type("INT96".into()).into()
+/// Interpret a legacy INT96 timestamp as Unix nanoseconds. Returns `None` for
+/// an invalid nanosecond-of-day or a timestamp outside the signed 64-bit range.
+pub fn int96_to_unix_nanos(raw: [u8; 12]) -> Option<i64> {
+    const DAY: i128 = 86_400_000_000_000;
+    let (time, date) = raw.split_at(8);
+    let nanos = i128::from(u64::from_le_bytes(time.try_into().ok()?));
+    let julian = i128::from(u32::from_le_bytes(date.try_into().ok()?));
+    if nanos >= DAY {
+        return None;
+    }
+    i64::try_from((julian - 2_440_588) * DAY + nanos).ok()
 }
 
 impl TypedValues {
@@ -172,6 +183,7 @@ impl TypedValues {
             Self::Boolean(v) => v.len(),
             Self::Int32(v) => v.len(),
             Self::Int64(v) => v.len(),
+            Self::Int96(v) => v.len(),
             Self::Float(v) => v.len(),
             Self::Double(v) => v.len(),
             Self::ByteArray(v) => v.len(),
@@ -183,7 +195,15 @@ impl TypedValues {
         self.len() == 0
     }
 
-    fn new_empty(ptype: PhysicalType) -> Result<Self, ParquetError> {
+    /// Consume the dense, non-null values of an INT96 column.
+    pub fn into_int96(self) -> Result<Vec<[u8; 12]>, ParquetError> {
+        match self {
+            Self::Int96(values) => Ok(values),
+            _ => Err(bad_input("expected INT96 column".into())),
+        }
+    }
+
+    fn empty_for(ptype: PhysicalType) -> Result<Self, ParquetError> {
         match ptype {
             PhysicalType::Boolean => Ok(Self::Boolean(Vec::new())),
             PhysicalType::Int32 => Ok(Self::Int32(Vec::new())),
@@ -193,7 +213,7 @@ impl TypedValues {
             PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => {
                 Ok(Self::ByteArray(Vec::new()))
             }
-            PhysicalType::Int96 => Err(int96_unsupported()),
+            PhysicalType::Int96 => Ok(Self::Int96(Vec::new())),
             PhysicalType::Unknown(id) => {
                 Err(Unsupported::Type(format!("physical type id {id}")).into())
             }
@@ -215,6 +235,9 @@ impl TypedValues {
                 extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
             }
             (Self::Int64(dst), Self::Int64(d)) => {
+                extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
+            }
+            (Self::Int96(dst), Self::Int96(d)) => {
                 extend_dict_copy(dst, d, indices, decoded_bytes, max_column_bytes)?
             }
             (Self::Float(dst), Self::Float(d)) => {
@@ -253,6 +276,7 @@ impl TypedValues {
             Self::Boolean(v) => v.len(),
             Self::Int32(v) => v.len().saturating_mul(4),
             Self::Int64(v) => v.len().saturating_mul(8),
+            Self::Int96(v) => v.len().saturating_mul(12),
             Self::Float(v) => v.len().saturating_mul(4),
             Self::Double(v) => v.len().saturating_mul(8),
             Self::ByteArray(v) => v.iter().fold(0usize, |acc, b| {
@@ -272,6 +296,7 @@ impl TypedValues {
             (Self::Boolean(a), Self::Boolean(mut b)) => a.append(&mut b),
             (Self::Int32(a), Self::Int32(mut b)) => a.append(&mut b),
             (Self::Int64(a), Self::Int64(mut b)) => a.append(&mut b),
+            (Self::Int96(a), Self::Int96(mut b)) => a.append(&mut b),
             (Self::Float(a), Self::Float(mut b)) => a.append(&mut b),
             (Self::Double(a), Self::Double(mut b)) => a.append(&mut b),
             (Self::ByteArray(a), Self::ByteArray(mut b)) => a.append(&mut b),
@@ -522,6 +547,12 @@ impl DecodedColumn {
         Self::scatter_flat(&self.levels, vals, Ok)
     }
 
+    /// Consume a scalar INT96 column, preserving raw bytes and null positions.
+    pub fn into_flat_int96(self) -> Result<Vec<Option<[u8; 12]>>, ParquetError> {
+        self.ensure_scalar("into_flat_int96")?;
+        Self::scatter_flat(&self.levels, self.values.into_int96()?, Ok)
+    }
+
     /// Consume a scalar `INT64` or `INT32` column into a row-aligned `Vec<Option<i64>>`.
     pub fn into_flat_i64(self) -> Result<Vec<Option<i64>>, ParquetError> {
         self.ensure_scalar("into_flat_i64")?;
@@ -647,7 +678,7 @@ pub(crate) fn decode_column_chunk(
     let mut def_levels = Vec::new();
     let mut rep_levels = Vec::new();
     let mut slots = 0usize;
-    let mut values = TypedValues::new_empty(leaf.physical_type)?;
+    let mut values = TypedValues::empty_for(leaf.physical_type)?;
     let mut decoded_bytes = 0usize;
     let mut remaining_plain = col_meta.total_uncompressed_size;
 
@@ -802,7 +833,9 @@ pub(crate) fn decode_column_chunk(
                                 "DataPageV2 level lengths exceed uncompressed_page_size".into(),
                             )
                         })?;
-                let val_raw = if is_compressed {
+                let val_raw = if expected_vals == 0 && val_compressed.is_empty() {
+                    Vec::new()
+                } else if is_compressed {
                     decompress_page(col_meta.codec, val_compressed, expected_vals)?
                 } else {
                     if val_compressed.len() != expected_vals
@@ -853,7 +886,7 @@ fn decompress_page(
     src: &[u8],
     uncompressed_len: usize,
 ) -> Result<Vec<u8>, ParquetError> {
-    match codec {
+    let decoded = match codec {
         CompressionCodec::Unknown(_) => Err(Unsupported::Codec(codec.to_string()).into()),
         CompressionCodec::Uncompressed => {
             if src.len() != uncompressed_len || src.len() > MAX_UNCOMPRESSED_PAGE_BYTES {
@@ -883,7 +916,14 @@ fn decompress_page(
         CompressionCodec::Lz4 => {
             crate::codec::lz4_hadoop_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
         }
+    }?;
+    if decoded.len() != uncompressed_len {
+        return Err(ParquetError::codec(format!(
+            "decoded {} bytes, expected {uncompressed_len}",
+            decoded.len()
+        )));
     }
+    Ok(decoded)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -898,6 +938,16 @@ fn decode_page_values(
     max_column_bytes: usize,
     admission: &mut Admission<'_>,
 ) -> Result<(), ParquetError> {
+    if encoding == Encoding::ByteStreamSplit {
+        return decode_byte_stream_split(leaf, src, non_null, out, decoded_bytes, max_column_bytes);
+    }
+    if encoding == Encoding::DeltaLengthByteArray && leaf.physical_type != PhysicalType::ByteArray {
+        return Err(Unsupported::Encoding(format!(
+            "DELTA_LENGTH_BYTE_ARRAY for {:?}",
+            leaf.physical_type
+        ))
+        .into());
+    }
     if non_null == 0 && (src.is_empty() || encoding != Encoding::DeltaBinaryPacked) {
         return Ok(());
     }
@@ -981,9 +1031,19 @@ fn decode_page_values(
             )
         }
         Encoding::DeltaByteArray => {
+            let width = match leaf.physical_type {
+                PhysicalType::FixedLenByteArray => Some(fixed_width(leaf.type_length)?),
+                PhysicalType::ByteArray => None,
+                other => {
+                    return Err(
+                        Unsupported::Encoding(format!("DELTA_BYTE_ARRAY for {other:?}")).into(),
+                    );
+                }
+            };
             let vals = decode_delta_byte_array(
                 src,
                 non_null,
+                width,
                 max_column_bytes.saturating_sub(*decoded_bytes),
                 admission,
             )?;
@@ -1107,7 +1167,7 @@ fn max_encodable_values(
     encoding: Encoding,
     val_len: usize,
 ) -> Result<Option<usize>, ParquetError> {
-    if encoding != Encoding::Plain {
+    if !matches!(encoding, Encoding::Plain | Encoding::ByteStreamSplit) {
         return Ok(None);
     }
     let cap = match ptype {
@@ -1119,7 +1179,7 @@ fn max_encodable_values(
                 .map_err(|_| ParquetError::encoding("negative type_length".into()))?;
             val_len.checked_div(flen).unwrap_or(0)
         }
-        PhysicalType::Int96 => return Err(int96_unsupported()),
+        PhysicalType::Int96 => val_len / 12,
         PhysicalType::Unknown(id) => {
             return Err(Unsupported::Type(format!("physical type id {id}")).into());
         }
@@ -1489,11 +1549,73 @@ fn decode_plain_values(
             }
             Ok((TypedValues::ByteArray(out), &src[need..]))
         }
-        PhysicalType::Int96 => Err(int96_unsupported()),
+        PhysicalType::Int96 => {
+            let (out, rest) = decode_plain_fixed(src, count, "INT96", std::convert::identity)?;
+            Ok((TypedValues::Int96(out), rest))
+        }
         PhysicalType::Unknown(id) => {
             Err(Unsupported::Type(format!("physical type id {id}")).into())
         }
     }
+}
+
+fn fixed_width(type_length: Option<i32>) -> Result<usize, ParquetError> {
+    type_length
+        .filter(|&n| n > 0)
+        .map(|n| n as usize)
+        .ok_or_else(|| {
+            ParquetError::encoding("FIXED_LEN_BYTE_ARRAY requires positive type_length".into())
+        })
+}
+
+fn decode_byte_stream_split(
+    leaf: &LeafColumn,
+    src: &[u8],
+    count: usize,
+    out: &mut TypedValues,
+    decoded_bytes: &mut usize,
+    max_column_bytes: usize,
+) -> Result<(), ParquetError> {
+    let width = match leaf.physical_type {
+        PhysicalType::Int32 | PhysicalType::Float => 4,
+        PhysicalType::Int64 | PhysicalType::Double => 8,
+        PhysicalType::FixedLenByteArray => fixed_width(leaf.type_length)?,
+        other => {
+            return Err(Unsupported::Encoding(format!("BYTE_STREAM_SPLIT for {other:?}")).into());
+        }
+    };
+    if count.checked_mul(width) != Some(src.len()) {
+        return Err(ParquetError::encoding(format!(
+            "BYTE_STREAM_SPLIT length {} disagrees with {count} values of width {width}",
+            src.len()
+        )));
+    }
+    let descriptors = if leaf.physical_type == PhysicalType::FixedLenByteArray {
+        count.saturating_mul(std::mem::size_of::<Vec<u8>>())
+    } else {
+        0
+    };
+    charge_decoded_bytes(
+        decoded_bytes,
+        src.len().saturating_add(descriptors),
+        max_column_bytes,
+    )?;
+
+    // Gather directly into the output so transposition needs no page-sized scratch.
+    fn gather<const N: usize>(src: &[u8], count: usize) -> impl Iterator<Item = [u8; N]> + '_ {
+        (0..count).map(move |i| std::array::from_fn(|lane| src[lane * count + i]))
+    }
+    match out {
+        TypedValues::Int32(v) => v.extend(gather(src, count).map(i32::from_le_bytes)),
+        TypedValues::Int64(v) => v.extend(gather(src, count).map(i64::from_le_bytes)),
+        TypedValues::Float(v) => v.extend(gather(src, count).map(f32::from_le_bytes)),
+        TypedValues::Double(v) => v.extend(gather(src, count).map(f64::from_le_bytes)),
+        TypedValues::ByteArray(v) => {
+            v.extend((0..count).map(|i| (0..width).map(|lane| src[lane * count + i]).collect()))
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }
 
 fn decode_delta_binary_packed(
@@ -1509,6 +1631,7 @@ fn decode_delta_binary_packed(
         || miniblocks_per_block == 0
         || !block_size.is_multiple_of(128)
         || !block_size.is_multiple_of(miniblocks_per_block)
+        || !(block_size / miniblocks_per_block).is_multiple_of(32)
     {
         return Err(ParquetError::encoding(
             "invalid DELTA_BINARY_PACKED block".into(),
@@ -1592,6 +1715,7 @@ fn decode_delta_length_byte_array(src: &[u8], count: usize) -> Result<Vec<Vec<u8
 fn decode_delta_byte_array(
     src: &[u8],
     count: usize,
+    width: Option<usize>,
     remaining_column_bytes: usize,
     admission: &mut Admission<'_>,
 ) -> Result<Vec<Vec<u8>>, ParquetError> {
@@ -1605,7 +1729,13 @@ fn decode_delta_byte_array(
                 let prefix = usize::try_from(prefix).map_err(|_| {
                     ParquetError::encoding("negative DELTA_BYTE_ARRAY prefix".into())
                 })?;
-                Ok::<_, ParquetError>(sum.saturating_add(prefix).saturating_add(suffix.len()))
+                let len = prefix.saturating_add(suffix.len());
+                if width.is_some_and(|w| w != len) {
+                    return Err(ParquetError::encoding(
+                        "DELTA_BYTE_ARRAY value length disagrees with type_length".into(),
+                    ));
+                }
+                Ok::<_, ParquetError>(sum.saturating_add(len))
             })?;
         // Enforce the caller's column budget before growing the reservation or building output.
         if bytes > remaining_column_bytes {

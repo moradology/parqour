@@ -361,14 +361,21 @@ fn rejects_delta_binary_packed_huge_total_count_and_invalid_headers() {
     let err = decode_leaves(&file, 0, &[0]).unwrap_err();
     assert!(matches!(err, ParquetError::Corrupt { .. }));
 
-    // Invalid block_size (not multiple of 128, or not divisible by miniblocks_per_block, or 0)
-    for &(bs, mb) in &[(0u32, 4u32), (128, 0), (64, 2), (129, 3), (128, 3)] {
+    // Invalid block/miniblock geometry, including a 16-value miniblock.
+    for &(bs, mb) in &[
+        (0u32, 4u32),
+        (128, 0),
+        (64, 2),
+        (129, 3),
+        (128, 3),
+        (128, 8),
+    ] {
         let mut bad = Vec::new();
         encode_uleb128(bs, &mut bad);
         encode_uleb128(mb, &mut bad);
         encode_uleb128(2, &mut bad);
         encode_zigzag_i64(0, &mut bad);
-        let err = decode_delta_binary_packed(&bad, 10).unwrap_err();
+        let err = decode_delta_binary_packed(&bad, 2).unwrap_err();
         assert!(matches!(err, ParquetError::Corrupt { .. }));
     }
 
@@ -417,8 +424,8 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
     buf.extend_from_slice(&[0, 0, 0, 0]);
     buf.extend_from_slice(b"ab");
 
-    let err =
-        decode_delta_byte_array(&buf, 2, usize::MAX, &mut admission(&mut unbounded())).unwrap_err();
+    let err = decode_delta_byte_array(&buf, 2, None, usize::MAX, &mut admission(&mut unbounded()))
+        .unwrap_err();
     assert!(matches!(err, ParquetError::Corrupt { .. }));
     assert!(err.to_string().contains("prefix overflow"));
 }
@@ -752,11 +759,12 @@ fn delta_byte_array_enforces_column_budget_before_growing_reservation() {
 
     let pool = BoundedPool::new(1 << 20);
     let mut reservation = Reservation::reserve(&pool, 10).unwrap();
-    let err = decode_delta_byte_array(&buf, 2, 4, &mut admission(&mut reservation)).unwrap_err();
+    let err =
+        decode_delta_byte_array(&buf, 2, None, 4, &mut admission(&mut reservation)).unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
     assert_eq!(reservation.bytes(), 10, "reservation must not have grown");
 
-    let ok = decode_delta_byte_array(&buf, 2, 5, &mut admission(&mut reservation)).unwrap();
+    let ok = decode_delta_byte_array(&buf, 2, None, 5, &mut admission(&mut reservation)).unwrap();
     assert_eq!(ok, vec![b"a".to_vec(), b"abcd".to_vec()]);
 }
 
@@ -989,3 +997,5 @@ fn lz4_pages_report_feature_disabled_only_when_decompressed() {
         assert!(err.to_string().contains("lz4"));
     }
 }
+
+mod conformance;
