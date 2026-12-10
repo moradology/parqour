@@ -49,6 +49,14 @@ def build_table(seed=7):
             [pa.array(xmin, pa.float64()), pa.array(ymin, pa.float64()),
              pa.array([x + 1 for x in xmin], pa.float64()), pa.array([y + 1 for y in ymin], pa.float64())],
             names=["xmin", "ymin", "xmax", "ymax"]),
+        "list_i32": pa.array(
+            nullable(lambda i: [None if rnd.random() < 0.2 else rnd.randint(-1000, 1000) for _ in range(rnd.randint(0, 4))]),
+            pa.list_(pa.int32()),
+        ),
+        "map_str_i32": pa.array(
+            nullable(lambda i: [(f"k{j}", None if j == 1 else i + j) for j in range(rnd.randint(0, 3))]),
+            pa.map_(pa.string(), pa.int32()),
+        ),
     })
 
 

@@ -129,11 +129,14 @@ impl<T> Values<T> {
         matches!(self, Self::Optional(_))
     }
 
-    fn view(&self, rows: std::ops::Range<usize>) -> Vec<Option<&T>> {
-        match self {
-            Self::Required(v) => v[rows].iter().map(Some).collect(),
-            Self::Optional(v) => v[rows].iter().map(Option::as_ref).collect(),
-        }
+    fn view(
+        &self,
+        rows: std::ops::Range<usize>,
+    ) -> impl ExactSizeIterator<Item = Option<&T>> + Clone {
+        rows.map(move |i| match self {
+            Self::Required(v) => Some(&v[i]),
+            Self::Optional(v) => v[i].as_ref(),
+        })
     }
 }
 
@@ -571,7 +574,10 @@ pub fn write_geoparquet(
             )));
         }
         Some(_) => None,
-        None => geo.bbox_column.as_ref().map(|_| Vec::new()),
+        None => geo
+            .bbox_column
+            .as_ref()
+            .map(|_| Vec::with_capacity(values.len())),
     };
     let native = geo.mode != GeoParquetWriteMode::V1_1;
     let mut file = WkbSummary::default();
@@ -580,7 +586,7 @@ pub fn write_geoparquet(
     for start in (0..values.len()).step_by(size) {
         let end = start.saturating_add(size).min(values.len());
         let mut group = WkbSummary::default();
-        for (offset, value) in values.view(start..end).into_iter().enumerate() {
+        for (offset, value) in values.view(start..end).enumerate() {
             let Some(wkb) = value else {
                 if covering.take().is_some() {
                     geo.bbox_column = None;
@@ -859,9 +865,7 @@ fn write_columns(
                 match &col.data {
                     ColumnData::Bbox(boxes) => {
                         for comp in 0..4 {
-                            let slice: Vec<f64> =
-                                boxes[start..end].iter().map(|b| b[comp]).collect();
-                            let view: Vec<Option<&f64>> = slice.iter().map(Some).collect();
+                            let view = boxes[start..end].iter().map(|b| Some(&b[comp]));
                             let mut sink = ChunkSink {
                                 file: &mut file,
                                 leaf: leaf_idx,
@@ -869,7 +873,7 @@ fn write_columns(
                                 ordered: true,
                                 options,
                             };
-                            let chunk = write_float_chunk(&mut sink, &view)?;
+                            let chunk = write_float_chunk(&mut sink, view)?;
                             rg_uncomp_bytes += chunk.total_uncompressed_size;
                             chunks.push(chunk);
                             leaf_idx += 1;
@@ -914,16 +918,13 @@ fn write_columns(
     Ok(file)
 }
 
-/// Encode a Parquet `DataPage` v1 header + already-compressed payload.
-///
-/// Returns `(page_bytes, uncompressed_payload_len, total_page_len)`. Sizes and value counts
-/// that exceed the reader's page caps or do not fit Thrift `i32` fail with an error.
-pub(crate) fn wrap_data_page_v1(
+/// Encode a Parquet DataPage v1 header, enforcing the reader's page limits.
+fn data_page_v1_header(
     uncompressed_len: usize,
-    compressed_payload: &[u8],
+    compressed_len: usize,
     num_values: usize,
     encoding: Encoding,
-) -> Result<(Vec<u8>, usize, usize), ParquetError> {
+) -> Result<Vec<u8>, ParquetError> {
     use crate::encoding::{MAX_PAGE_VALUES, MAX_UNCOMPRESSED_PAGE_BYTES};
     if num_values > MAX_PAGE_VALUES {
         return Err(ParquetError::LimitExceeded(format!(
@@ -941,7 +942,7 @@ pub(crate) fn wrap_data_page_v1(
         i32::try_from(n).map_err(|_| ParquetError::invalid(format!("page {what} {n} exceeds i32")))
     };
     let uncompressed_i32 = to_i32("uncompressed size", uncompressed_len)?;
-    let compressed_i32 = to_i32("compressed size", compressed_payload.len())?;
+    let compressed_i32 = to_i32("compressed size", compressed_len)?;
     let num_values_i32 = to_i32("value count", num_values)?;
     let mut hdr = CompactWriter::new();
     let mut last = 0i16;
@@ -957,29 +958,24 @@ pub(crate) fn wrap_data_page_v1(
     hdr.write_stop();
     hdr.write_stop();
 
-    let mut out = hdr.buf;
-    out.extend_from_slice(compressed_payload);
-    let total_len = out.len();
-    Ok((out, uncompressed_len, total_len))
+    Ok(hdr.buf)
 }
 
 /// Write RLE/bit-packed hybrid definition levels (`bit_width = 1`) prefixed by `u32_le` byte length.
-fn encode_def_levels_bitwidth1(present: &[bool], out: &mut Vec<u8>) {
-    let mut rle = Vec::new();
-    let mut i = 0usize;
-    while i < present.len() {
-        let val = present[i];
-        let mut run = 1usize;
-        while i + run < present.len() && present[i + run] == val {
+fn encode_def_levels_bitwidth1(present: impl Iterator<Item = bool>, out: &mut Vec<u8>) {
+    let prefix = out.len();
+    out.extend_from_slice(&[0; 4]);
+    let mut present = present.peekable();
+    while let Some(val) = present.next() {
+        let mut run = 1u64;
+        while present.next_if_eq(&val).is_some() {
             run += 1;
         }
-        // RLE run header: (run << 1) | 0, encoded as unsigned LEB128 varint, followed by 1-byte value.
-        crate::varint::encode_varint_u64((run as u64) << 1, &mut rle);
-        rle.push(u8::from(val));
-        i += run;
+        crate::varint::encode_varint_u64(run << 1, out);
+        out.push(u8::from(val));
     }
-    out.extend_from_slice(&(rle.len() as u32).to_le_bytes());
-    out.extend_from_slice(&rle);
+    let len = (out.len() - prefix - 4) as u32;
+    out[prefix..prefix + 4].copy_from_slice(&len.to_le_bytes());
 }
 
 enum PageBounds<T> {
@@ -1029,11 +1025,19 @@ fn emit_data_page(
 ) -> Result<WrittenChunk, ParquetError> {
     let data_page_offset = file.len() as i64;
     let codec = options.compression;
-    let comp = crate::codec::compress(raw_page, codec)?;
-    let (page, _, total_comp) =
-        wrap_data_page_v1(raw_page.len(), &comp, num_values, Encoding::Plain)?;
-    let hdr_len = total_comp - comp.len();
-    file.extend_from_slice(&page);
+    let compressed;
+    let payload = if codec == CompressionCodec::Uncompressed {
+        raw_page
+    } else {
+        compressed = crate::codec::compress(raw_page, codec)?;
+        &compressed
+    };
+    let header = data_page_v1_header(raw_page.len(), payload.len(), num_values, Encoding::Plain)?;
+    let hdr_len = header.len();
+    let total_comp = hdr_len + payload.len();
+    file.reserve(total_comp);
+    file.extend_from_slice(&header);
+    file.extend_from_slice(payload);
 
     Ok(WrittenChunk {
         leaf,
@@ -1046,13 +1050,6 @@ fn emit_data_page(
     })
 }
 
-fn encode_nullable_def_levels<T>(values: &[Option<&T>], nullable: bool, raw: &mut Vec<u8>) {
-    if nullable {
-        let present: Vec<bool> = values.iter().map(Option::is_some).collect();
-        encode_def_levels_bitwidth1(&present, raw);
-    }
-}
-
 struct ChunkSink<'a> {
     file: &'a mut Vec<u8>,
     leaf: usize,
@@ -1062,9 +1059,9 @@ struct ChunkSink<'a> {
 }
 
 impl ChunkSink<'_> {
-    fn write_values<'a, T, B: Copy, S>(
+    fn write_values<'a, T: 'a, B: Copy, S>(
         &mut self,
-        values: &[Option<&'a T>],
+        values: impl ExactSizeIterator<Item = Option<&'a T>> + Clone,
         mut state: S,
         mut on_value: impl FnMut(&'a T, &mut S, &mut Vec<u8>, &mut PageBounds<B>),
         finish: impl FnOnce(S, &mut Vec<u8>) -> Option<i64>,
@@ -1077,7 +1074,10 @@ impl ChunkSink<'_> {
         } else {
             PageBounds::Suppressed
         };
-        encode_nullable_def_levels(values, self.nullable, &mut raw);
+        if self.nullable {
+            encode_def_levels_bitwidth1(values.clone().map(|v| v.is_some()), &mut raw);
+        }
+        let num_values = values.len();
         for opt in values {
             match opt {
                 Some(v) => on_value(v, &mut state, &mut raw, &mut bounds),
@@ -1088,7 +1088,7 @@ impl ChunkSink<'_> {
         emit_data_page(
             self.file,
             self.leaf,
-            values.len(),
+            num_values,
             &raw,
             self.options,
             PageStats {
@@ -1163,9 +1163,9 @@ impl FloatChunk for f64 {
     }
 }
 
-fn write_int_chunk<T: Copy + Ord, const N: usize>(
+fn write_int_chunk<'a, T: Copy + Ord + 'a, const N: usize>(
     sink: &mut ChunkSink<'_>,
-    values: &[Option<&T>],
+    values: impl ExactSizeIterator<Item = Option<&'a T>> + Clone,
     to_le: fn(T) -> [u8; N],
 ) -> Result<WrittenChunk, ParquetError> {
     sink.write_values(
@@ -1180,9 +1180,9 @@ fn write_int_chunk<T: Copy + Ord, const N: usize>(
     )
 }
 
-fn write_float_chunk<T: FloatChunk>(
+fn write_float_chunk<'a, T: FloatChunk + 'a>(
     sink: &mut ChunkSink<'_>,
-    values: &[Option<&T>],
+    values: impl ExactSizeIterator<Item = Option<&'a T>> + Clone,
 ) -> Result<WrittenChunk, ParquetError> {
     sink.write_values(
         values,
@@ -1203,9 +1203,9 @@ fn write_float_chunk<T: FloatChunk>(
     )
 }
 
-fn write_bytes_chunk<T: AsRef<[u8]>>(
+fn write_bytes_chunk<'a, T: AsRef<[u8]> + 'a>(
     sink: &mut ChunkSink<'_>,
-    values: &[Option<&T>],
+    values: impl ExactSizeIterator<Item = Option<&'a T>> + Clone,
 ) -> Result<WrittenChunk, ParquetError> {
     sink.write_values(
         values,
@@ -1238,7 +1238,7 @@ fn write_scalar_chunk(
     };
     match data {
         ColumnData::Bool(vals) => sink.write_values(
-            &vals.view(range),
+            vals.view(range),
             (0usize, 0u8),
             |&b, (bit_idx, cur_byte), raw, bounds| {
                 if b {
@@ -1259,12 +1259,12 @@ fn write_scalar_chunk(
             },
             |b, _| vec![u8::from(b)],
         ),
-        ColumnData::Int32(vals) => write_int_chunk(&mut sink, &vals.view(range), i32::to_le_bytes),
-        ColumnData::Int64(vals) => write_int_chunk(&mut sink, &vals.view(range), i64::to_le_bytes),
-        ColumnData::Float(vals) => write_float_chunk(&mut sink, &vals.view(range)),
-        ColumnData::Double(vals) => write_float_chunk(&mut sink, &vals.view(range)),
-        ColumnData::Utf8(vals) => write_bytes_chunk(&mut sink, &vals.view(range)),
-        ColumnData::Binary(vals) => write_bytes_chunk(&mut sink, &vals.view(range)),
+        ColumnData::Int32(vals) => write_int_chunk(&mut sink, vals.view(range), i32::to_le_bytes),
+        ColumnData::Int64(vals) => write_int_chunk(&mut sink, vals.view(range), i64::to_le_bytes),
+        ColumnData::Float(vals) => write_float_chunk(&mut sink, vals.view(range)),
+        ColumnData::Double(vals) => write_float_chunk(&mut sink, vals.view(range)),
+        ColumnData::Utf8(vals) => write_bytes_chunk(&mut sink, vals.view(range)),
+        ColumnData::Binary(vals) => write_bytes_chunk(&mut sink, vals.view(range)),
         ColumnData::Bbox(_) => Err(ParquetError::invalid(
             "bbox struct columns are written leaf by leaf".into(),
         )),

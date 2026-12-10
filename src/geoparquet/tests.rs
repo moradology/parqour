@@ -874,3 +874,166 @@ fn non_wgs84_geographic_and_unresolved_crs_pruning_semantics() {
         assert!(index.can_prune_row_group(0, disjoint_lat));
     }
 }
+
+#[cfg(feature = "writer")]
+#[test]
+fn separated_covering_boxes_use_the_selected_crs_and_file_extent() {
+    use crate::writer::*;
+    let bytes = write_geoparquet(
+        &[Column::binary(
+            "geometry",
+            vec![
+                encode_wkb_point(10., 5.),
+                encode_wkb_point(20., 8.),
+                encode_wkb_point(50., 5.),
+                encode_wkb_point(60., 8.),
+            ],
+        )],
+        &GeoParquetSpec::new().with_mode(GeoParquetWriteMode::V1_1),
+        &WriterOptions::default()
+            .with_row_group_size(2)
+            .with_compression(CompressionCodec::Uncompressed),
+    )
+    .unwrap();
+    let mut meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+    let original: Value = serde_json::from_str(&meta.key_value_metadata["geo"]).unwrap();
+    for (crs, file_bbox, tight) in [
+        ("EPSG:3857", Value::Null, true),
+        ("OGC:CRS84", serde_json::json!([10., 5., 60., 8.]), true),
+        ("OGC:CRS84", serde_json::json!([-180., 5., 60., 8.]), true),
+        ("OGC:CRS84", serde_json::json!([10., 5., 180., 8.]), true),
+        ("OGC:CRS84", serde_json::json!([-180., 5., 180., 8.]), false),
+        ("OGC:CRS84", serde_json::json!([5., 5., -5., 8.]), false),
+        ("OGC:CRS84", Value::Null, false),
+    ] {
+        let mut geo = original.clone();
+        let col = &mut geo["columns"]["geometry"];
+        col["crs"] = crs.into();
+        if file_bbox.is_null() {
+            col.as_object_mut().unwrap().remove("bbox");
+        } else {
+            col["bbox"] = file_bbox;
+        }
+        set_geo_kv(&mut meta, geo.to_string());
+        let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+        let query = [10., 5., 20., 8.];
+        assert!(!index.can_prune_row_group(0, query));
+        assert_eq!(index.can_prune_row_group(1, query), tight);
+        assert!(index.can_prune_row_group(0, [0., 9., 10., 10.]));
+    }
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn covering_with_a_wrapping_feature_retains_both_dateline_endpoints() {
+    use crate::writer::*;
+    let geometry = Column::binary(
+        "geometry",
+        vec![
+            encode_wkb_polygon(&[vec![[179., 3.], [-179., 3.], [-179., 5.], [179., 3.]]]),
+            encode_wkb_point(0., 4.),
+        ],
+    );
+    let boxes = Column::bbox("bbox", [[179., 3., -179., 5.], [0., 4., 0., 4.]]);
+    let bytes = write_geoparquet(
+        &[geometry, boxes],
+        &GeoParquetSpec::new().with_bbox([-180., 3., 180., 5.]),
+        &WriterOptions::default().with_compression(CompressionCodec::Uncompressed),
+    )
+    .unwrap();
+    let mut meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+    let mut geo: Value = serde_json::from_str(&meta.key_value_metadata["geo"]).unwrap();
+    geo["columns"]["geometry"]
+        .as_object_mut()
+        .unwrap()
+        .remove("bbox");
+    set_geo_kv(&mut meta, geo.to_string());
+    let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+    for query in [
+        [179.5, 3., -179.5, 5.],
+        [180., 4., 180., 4.],
+        [-180., 4., -180., 4.],
+        [0., 4., 0., 4.],
+    ] {
+        assert!(!index.can_prune_row_group(0, query));
+        assert!(!index.can_prune_file(query));
+    }
+    assert!(index.can_prune_row_group(0, [179., 6., -179., 7.]));
+    assert!(index.can_prune_file([179., 6., -179., 7.]));
+    geo["columns"]["geometry"]["edges"] = "spherical".into();
+    set_geo_kv(&mut meta, geo.to_string());
+    let spherical = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+    assert_eq!(
+        spherical.row_group_bounds(),
+        &[SpatialBoundEvidence::Unknown]
+    );
+    assert!(!spherical.can_prune_file([179., 6., -179., 7.]));
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn disconnected_features_may_have_a_wrapped_extent_inside_an_ordinary_file_bbox() {
+    use crate::wkb::{WkbCoord, WkbDims, WkbGeometry, encode_wkb};
+    use crate::writer::*;
+    let multi = WkbGeometry::MultiPoint(vec![
+        Some(WkbCoord::xy(179., 4.)),
+        Some(WkbCoord::xy(-179., 4.)),
+    ]);
+    let geometry = Column::binary(
+        "geometry",
+        vec![
+            encode_wkb(&multi, WkbDims::Xy, None).unwrap(),
+            encode_wkb_point(0., 4.),
+        ],
+    );
+    let boxes = Column::bbox("bbox", [[179., 4., -179., 4.], [0., 4., 0., 4.]]);
+    let bytes = write_geoparquet(
+        &[geometry, boxes],
+        &GeoParquetSpec::new(),
+        &WriterOptions::default().with_compression(CompressionCodec::Uncompressed),
+    )
+    .unwrap();
+    let file = crate::ParquetFile::from_slice(&bytes).unwrap();
+    let index = GeoParquetSpatialIndex::from_meta(file.metadata()).unwrap();
+    assert_eq!(
+        index.file_bounds().known_outer_bound(),
+        Some([-179., 4., 179., 4.])
+    );
+    assert_eq!(index.row_group_bounds()[0], index.file_bounds());
+    assert!(index.can_prune_row_group(0, [180., 4., 180., 4.]));
+    for x in [-179., 0., 179.] {
+        assert!(!index.can_prune_row_group(0, [x, 4., x, 4.]));
+    }
+}
+
+#[cfg(feature = "writer")]
+#[test]
+fn wrapping_coverings_share_a_dateline_interval() {
+    use crate::writer::*;
+    let points = [[170., 2., -175., 5.], [179., 3., -169., 6.]];
+    let rows =
+        points.map(|[w, s, e, n]| encode_wkb_polygon(&[vec![[w, s], [e, s], [e, n], [w, s]]]));
+    let bytes = write_geoparquet(
+        &[
+            Column::binary("geometry", rows.to_vec()),
+            Column::bbox("bbox", points),
+        ],
+        &GeoParquetSpec::new().with_bbox([170., 2., -169., 6.]),
+        &WriterOptions::default(),
+    )
+    .unwrap();
+    let file = crate::ParquetFile::from_slice(&bytes).unwrap();
+    let index = GeoParquetSpatialIndex::from_meta(file.metadata()).unwrap();
+    assert_eq!(
+        index.row_group_bounds()[0].known_outer_bound(),
+        Some([170., 2., -169., 6.])
+    );
+    assert!(index.can_prune_row_group(0, [0., 4., 0., 4.]));
+    for x in [170., -169., 180., -180.] {
+        assert!(!index.can_prune_row_group(0, [x, 4., x, 4.]));
+    }
+}

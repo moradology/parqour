@@ -22,7 +22,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["snappy", "gzip", "zstd", "brotli", "lz4", "geoparquet", "writer"]
 snappy = ["dep:snap"]
 gzip = ["dep:flate2"]
-zstd = ["dep:ruzstd"]
+zstd = ["dep:blosc-decode", "dep:ruzstd"]
 brotli = ["dep:brotli"]
 lzo = []
 lz4 = ["dep:lz4_flex"]
@@ -30,6 +30,7 @@ geoparquet = ["dep:serde_json"]
 writer = []
 
 [dependencies]
+blosc-decode = { git = "https://github.com/moradology/blosc-decode", rev = "c94294d", default-features = false, features = ["zstd"], optional = true }
 brotli = { version = "8", default-features = false, features = ["std"], optional = true }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
 ruzstd = { version = "0.9", default-features = false, features = ["std"], optional = true }

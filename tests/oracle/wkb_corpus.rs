@@ -23,9 +23,30 @@ pub fn cases() -> Vec<Case> {
         let a = coord(-179.75, -0.0, 12.25, -80.5);
         let b = coord(179.25, -3.125, -3.5, 100.25);
         let c = coord(1.75, 42.5, 7.125, -2.0);
+        let h0 = coord(0.0, 10.0, 1.0, 1.0);
+        let h1 = coord(0.0, 20.0, 2.0, 2.0);
+        let h2 = coord(10.0, 20.0, 3.0, 3.0);
+        let h3 = coord(10.0, 10.0, 4.0, 4.0);
+        let outer = vec![
+            coord(-20.0, -20.0, 0.5, -1.0),
+            coord(40.0, -20.0, 1.5, -2.0),
+            coord(40.0, 40.0, 2.5, -3.0),
+            coord(-20.0, 40.0, 3.5, -4.0),
+            coord(-20.0, -20.0, 0.5, -1.0),
+        ];
+        let hole = vec![h0, h1, h2, h3, h0];
+        let poly_with_hole = vec![outer.clone(), hole.clone()];
+        let poly_with_hole_verts: Vec<WkbCoord> =
+            outer.iter().chain(&hole).copied().collect();
         let line = vec![b, a];
         let ring = vec![a, b, c, a];
         let polygon = vec![ring.clone()];
+        let multi_poly_rings = vec![poly_with_hole.clone(), polygon.clone()];
+        let multi_poly_rings_verts: Vec<WkbCoord> = poly_with_hole_verts
+            .iter()
+            .chain(&ring)
+            .copied()
+            .collect();
         let point = G::Point(Some(c));
         for (name, kind, geometry, vertices, srid) in [
             ("point", 1, point.clone(), vec![c], None),
@@ -35,6 +56,13 @@ pub fn cases() -> Vec<Case> {
                 3,
                 G::Polygon(polygon.clone()),
                 ring.clone(),
+                None,
+            ),
+            (
+                "polygon_hole",
+                3,
+                G::Polygon(poly_with_hole),
+                poly_with_hole_verts,
                 None,
             ),
             (
@@ -56,6 +84,13 @@ pub fn cases() -> Vec<Case> {
                 6,
                 G::MultiPolygon(vec![polygon]),
                 ring,
+                None,
+            ),
+            (
+                "multipolygon_multi_ring",
+                6,
+                G::MultiPolygon(multi_poly_rings),
+                multi_poly_rings_verts,
                 None,
             ),
             (
