@@ -23,8 +23,12 @@ fn wrap_parquet_footer(meta_bytes: &[u8]) -> Vec<u8> {
 
 #[test]
 fn rejects_list_and_set_with_stop_or_invalid_elem_type() {
-    // Empty list with Stop element type (0x00)
+    // Empty list with Stop element type (0x00) is emitted by fastparquet / thriftpy.
     let mut r = CompactReader::new(&[0x00]);
+    assert_eq!(r.read_list_header().unwrap(), (CompactType::Stop, 0));
+
+    // Non-empty list with Stop element type (0x10) must still be rejected.
+    let mut r = CompactReader::new(&[0x10, 0x00]);
     assert!(matches!(
         r.read_list_header(),
         Err(ParquetError::Corrupt { .. })

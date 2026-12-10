@@ -4,6 +4,7 @@ Paths are tuples of components during comparison. Level streams have one entry
 per slot. The values stream contains only fully defined slots. Projections keep
 the file's original leaf indexes.
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,28 @@ import pyarrow.parquet as pq
 DUMP = os.environ.get("MINI_PARQUET_DUMP") or (
     Path(__file__).resolve().parents[2] / "target/debug/examples/parquet_oracle_dump"
 )
+
+
+def configure_dump():
+    """Use a supplied executable or build the release example for this suite."""
+    global DUMP
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dump-bin", type=Path, default=os.environ.get("MINI_PARQUET_DUMP"))
+    binary = parser.parse_args().dump_bin
+    if binary is None:
+        root = Path(__file__).resolve().parents[2]
+        build = subprocess.run(
+            ["cargo", "build", "--release", "--example", "parquet_oracle_dump",
+             "--all-features", "--message-format=json"], cwd=root, check=True,
+            stdout=subprocess.PIPE, text=True)
+        binary, = (msg["executable"] for msg in map(json.loads, build.stdout.splitlines())
+                   if msg.get("executable") and msg["target"]["name"] == "parquet_oracle_dump")
+    DUMP = Path(binary).resolve()
+    return DUMP
+
+
+# PyArrow's footer decoder calls Parquet LZ4_RAW (7) "LZ4".
+CODEC_IDS = {"UNCOMPRESSED": 0, "SNAPPY": 1, "GZIP": 2, "BROTLI": 4, "ZSTD": 6, "LZ4": 7}
 
 
 def run_dump(path, *options):
@@ -31,6 +54,9 @@ def leaf_fields(field, path):
     if pa.types.is_struct(field.type):
         for child in field.type:
             yield from leaf_fields(child, path + (child.name,))
+    elif pa.types.is_map(field.type):
+        for child in (field.type.key_field, field.type.item_field):
+            yield from leaf_fields(child, path + ("key_value", child.name))
     elif pa.types.is_list(field.type) or pa.types.is_large_list(field.type):
         child = field.type.value_field
         yield from leaf_fields(child, path + ("list", child.name))
@@ -59,10 +85,16 @@ def expected_stream(field, array, path, physical, type_length=None):
                 child = field.type.field(rest[0])
                 visit(child, array.field(rest[0]), i, rest[1:], d, r, depth)
                 return
-            if pa.types.is_list(field.type) or pa.types.is_large_list(field.type):
+            if (pa.types.is_list(field.type) or pa.types.is_large_list(field.type)
+                    or pa.types.is_map(field.type)):
                 items = scalar.values
+                if pa.types.is_map(field.type):
+                    child = items.type.field(rest[1])
+                    items = items.field(rest[1])
+                else:
+                    child = field.type.value_field
                 for j in range(len(items)):
-                    visit(field.type.value_field, items, j, rest[2:], d + 1,
+                    visit(child, items, j, rest[2:], d + 1,
                           depth + 1 if j else r, depth + 1)
                 if len(items):
                     return
@@ -98,11 +130,11 @@ def check(actual, expected, where):
         raise AssertionError(f"{where}: dump={actual!r}, expected={expected!r}")
 
 
-def compare_file(path, doc=None, leaf_index=None):
-    """Compare a full or projected dump to independent PyArrow row-group reads."""
+def compare_file(path, doc=None, leaf_index=None, *, reference_table=None):
+    """Compare a dump to PyArrow row-group reads or an independent reader's Arrow table."""
     if doc is None:
         doc = run_dump(path) if leaf_index is None else run_dump(path, "--leaf", str(leaf_index))
-    pf = pq.ParquetFile(path)
+    pf = pq.ParquetFile(path, arrow_extensions_enabled=False)
     check(doc["schema_version"], 2, "schema version")
     check(doc["num_rows"], pf.metadata.num_rows, "file row count")
     check(doc["num_row_groups"], pf.num_row_groups, "row group count")
@@ -123,14 +155,19 @@ def compare_file(path, doc=None, leaf_index=None):
         check(leaf["max_def_level"], col.max_definition_level, paths[i])
         check(leaf["max_rep_level"], col.max_repetition_level, paths[i])
 
+    if reference_table is not None:
+        check(reference_table.num_rows, pf.metadata.num_rows, "reference row count")
+    offset = 0
     for rg, group in enumerate(doc["row_groups"]):
-        table = pf.read_row_group(rg)
+        rows = pf.metadata.row_group(rg).num_rows
+        table = pf.read_row_group(rg) if reference_table is None else reference_table.slice(offset, rows)
+        offset += rows
         check(group["rg_index"], rg, "row group index")
         check(group["num_rows"], table.num_rows, f"group {rg} rows")
         check(len(group["leaves"]), len(indices), f"group {rg} leaf count")
         for i, leaf in zip(indices, group["leaves"]):
             p = paths[i]
-            where = f"group {rg} leaf {i} {p}"
+            where = f"{Path(path).name} group {rg} leaf {i} {p}"
             check(leaf["leaf_index"], i, where)
             check(tuple(leaf["path"]), p, where)
             check(leaf["ok"], True, f"{where} {leaf.get('error', '')}")

@@ -199,17 +199,17 @@ impl<'a> CompactReader<'a> {
     pub(crate) fn read_list_header(&mut self) -> Result<(CompactType, usize), ParquetError> {
         let b = self.read_u8()?;
         let elem = CompactType::from_nibble(b)?;
-        if elem == CompactType::Stop {
-            return Err(ParquetError::footer(
-                "invalid CompactProtocol list/set element type Stop (0)".into(),
-            ));
-        }
         let n = (b >> 4) as usize;
         let count = if n == 15 {
             self.read_varint_u32()? as usize
         } else {
             n
         };
+        if count > 0 && elem == CompactType::Stop {
+            return Err(ParquetError::footer(
+                "invalid CompactProtocol list/set element type Stop (0)".into(),
+            ));
+        }
         if count > self.remaining() {
             return Err(ParquetError::footer(format!(
                 "list/set element count {count} exceeds remaining {} bytes",
