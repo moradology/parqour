@@ -1163,6 +1163,9 @@ fn decompress_page(
         CompressionCodec::Lz4Raw => {
             crate::codec::lz4_raw_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
         }
+        CompressionCodec::Lzo => {
+            crate::codec::lzo_hadoop_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
+        }
         CompressionCodec::Lz4 => {
             crate::codec::lz4_hadoop_decompress(src, uncompressed_len, MAX_UNCOMPRESSED_PAGE_BYTES)
         }

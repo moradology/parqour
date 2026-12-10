@@ -43,11 +43,12 @@ Errors are a structured, `#[non_exhaustive]` `ParquetError`; match on `err.kind(
 
 ## Features
 
-All on by default; disable them with `default-features = false`.
+LZO is opt-in. The other features are enabled by default and can be disabled with `default-features = false`.
 
 | Feature | Enables |
 | :--- | :--- |
 | `snappy`, `gzip`, `zstd`, `brotli`, `lz4` | That page codec (`lz4` covers `LZ4_RAW`, writable, and read-only legacy Hadoop-framed `LZ4`; pure-Rust `lz4_flex`). Without it, such pages fail with `Unsupported::FeatureDisabled`. |
+| `lzo` | Read-only Hadoop-framed LZO1X (wire ID 3), implemented in safe Rust without additional dependencies. |
 | `geoparquet` | The `geoparquet` module (GeoParquet 1.1 JSON, Parquet 2.11 native geometry/geography, CRS states, and row-group bbox pruning); pulls in `serde_json`. |
 | `writer` | The minimal `writer` module. |
 
@@ -60,7 +61,7 @@ All on by default; disable them with `default-features = false`.
 | Page types | Data page v1, v2, dictionary page | Index pages, bloom filters, page indexes |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY` / `RLE_DICTIONARY`, `RLE`, `DELTA_*`, `BYTE_STREAM_SPLIT` | Other unlisted encodings |
 | Physical types | `BOOLEAN`, `INT32`, `INT64`, `FLOAT`, `DOUBLE`, `BYTE_ARRAY`, `FIXED_LEN_BYTE_ARRAY`, `INT96` (raw 12-byte values) | — |
-| Compression | `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI`, `LZ4_RAW`, legacy `LZ4` (read-only) (each behind its default feature) | `LZO` |
+| Compression | `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI`, `LZ4_RAW`, legacy `LZ4` (read-only), opt-in Hadoop `LZO` (read-only) | — |
 | Nesting | Optional/required leaves, `STRUCT`, `MAP`, repeated leaves | Full Dremel record assembly into row objects |
 | Encryption | — | Parquet modular encryption |
 
