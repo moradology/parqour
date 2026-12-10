@@ -1,10 +1,30 @@
 //! GeoParquet legacy and native metadata parser and row-group bbox pruning helpers.
+//!
+//! ```
+//! # #[cfg(feature = "writer")] {
+//! use mini_parquet::geoparquet::{GeoParquetSpatialIndex, SpatialBoundEvidence};
+//! use mini_parquet::writer::{Column, GeoParquetSpec, WriterOptions, encode_wkb_point, write_geoparquet};
+//! use mini_parquet::{Bbox2D, ParquetFile};
+//!
+//! let cols = [Column::binary("geometry", vec![encode_wkb_point(-122.4, 37.8)])];
+//! let bytes = write_geoparquet(&cols, &GeoParquetSpec::default(), &WriterOptions::default())?;
+//! let file = ParquetFile::from_slice(&bytes)?;
+//! let index = GeoParquetSpatialIndex::from_meta(file.metadata())?;
+//! assert!(index.can_prune_row_group(0, Bbox2D::new(0.0, 0.0, 10.0, 10.0)));
+//! assert!(!index.can_prune_row_group(0, Bbox2D::new(-123.0, 37.0, -122.0, 38.0)));
+//! assert_eq!(
+//!     index.row_group_bounds()[0],
+//!     SpatialBoundEvidence::KnownOuterBound([-122.4, 37.8, -122.4, 37.8])
+//! );
+//! # }
+//! # Ok::<(), mini_parquet::ParquetError>(())
+//! ```
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::metadata::{FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData};
+use crate::metadata::{Bbox2D, FileMetaData, LeafColumn, PhysicalType, RowGroupMetaData};
 use crate::{EdgeInterpolationAlgorithm, LogicalType, ParquetError, Stage};
 
 /// Leaf column indices of a GeoParquet 1.1 `covering.bbox` or conventional `bbox.{xmin,ymin,xmax,ymax}` struct.
@@ -18,6 +38,14 @@ pub struct BboxCols {
     pub xmax: usize,
     /// Leaf index of the `ymax` column.
     pub ymax: usize,
+}
+
+impl BboxCols {
+    /// Return all four leaf indices in `[xmin, ymin, xmax, ymax]` order.
+    #[inline]
+    pub const fn leaves(self) -> [usize; 4] {
+        [self.xmin, self.ymin, self.xmax, self.ymax]
+    }
 }
 
 /// Explicit spatial pruning evidence for a row group, file, or partition.
@@ -49,9 +77,17 @@ impl SpatialBoundEvidence {
         }
     }
 
+    /// Return the proven outer bound as a typed [`Bbox2D`], if known.
+    #[inline]
+    pub fn known_outer_bbox(self) -> Option<Bbox2D> {
+        self.known_outer_bound().map(Bbox2D::from_xy_array)
+    }
+
     /// Test disjointness in WGS84 longitude/latitude degrees. West may exceed east
     /// on either side of the comparison for an arc crossing the antimeridian.
-    pub fn can_prune_for_query(self, query: [f64; 4]) -> bool {
+    #[inline]
+    pub fn can_prune_geographic(self, query: impl Into<Bbox2D>) -> bool {
+        let query = query.into().to_xy_array();
         let Self::KnownOuterBound(bound) = self else {
             return self == Self::Empty;
         };
@@ -76,7 +112,9 @@ impl SpatialBoundEvidence {
 
     /// Test planar disjointness in the column's coordinate units. Non-finite or
     /// inverted bounds and queries cannot exclude a nonempty unit.
-    pub fn can_prune_for_planar_query(self, query: [f64; 4]) -> bool {
+    #[inline]
+    pub fn can_prune_planar(self, query: impl Into<Bbox2D>) -> bool {
+        let query = query.into().to_xy_array();
         let Self::KnownOuterBound(bound) = self else {
             return self == Self::Empty;
         };
@@ -93,7 +131,7 @@ impl SpatialBoundEvidence {
     /// longitude gap. Empty children are ignored and unknown bounds propagate.
     pub fn merge_geographic(self, other: Self) -> Self {
         let (Self::KnownOuterBound(a), Self::KnownOuterBound(b)) = (self, other) else {
-            return self.merge(other);
+            return self.merge_planar(other);
         };
         if !valid_geographic(a) || !valid_geographic(b) {
             return Self::Unknown;
@@ -117,13 +155,13 @@ impl SpatialBoundEvidence {
         Self::KnownOuterBound([west, a[1].min(b[1]), east, a[3].max(b[3])])
     }
 
-    /// Combine two spatial bound evidences across sibling row groups or partitions.
+    /// Combine two planar spatial bound evidences across sibling row groups or partitions.
     ///
     /// - [`Self::Empty`] is the identity element.
     /// - [`Self::Unknown`] is absorbing (any nonempty unknown child makes the aggregate `Unknown`).
     /// - Two valid [`Self::KnownOuterBound`] values combine to their 2D union.
     #[inline]
-    pub fn merge(self, other: Self) -> Self {
+    pub fn merge_planar(self, other: Self) -> Self {
         match (self, other) {
             (Self::Empty, x) | (x, Self::Empty) => x,
             (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
@@ -196,16 +234,19 @@ pub enum GeoCrsState {
 
 impl GeoCrsState {
     /// Return `true` when `"crs"` was omitted and defaults to `OGC:CRS84`.
+    #[inline]
     pub fn is_default_crs84(&self) -> bool {
         matches!(self, Self::DefaultCrs84)
     }
 
     /// Return `true` when `"crs": null` explicitly declared an unknown CRS.
+    #[inline]
     pub fn is_unknown(&self) -> bool {
         matches!(self, Self::Unknown)
     }
 
     /// Return the declared [`GeoCrs`], if any.
+    #[inline]
     pub fn declared(&self) -> Option<&GeoCrs> {
         match self {
             Self::Declared(crs) => Some(crs),
@@ -217,6 +258,7 @@ impl GeoCrsState {
     /// (omitted default `OGC:CRS84`, or explicitly declared `EPSG:4326` / `OGC:CRS84`).
     ///
     /// Returns `false` for [`GeoCrsState::Unknown`] and non-WGS84 declared CRSs.
+    #[inline]
     pub fn is_wgs84(&self) -> bool {
         match self {
             Self::DefaultCrs84 => true,
@@ -240,32 +282,38 @@ pub struct GeoCrs {
 impl GeoCrs {
     /// Authority name (e.g. `EPSG`, `OGC`) from PROJJSON `id.authority` or the `AUTH:` prefix
     /// of a string CRS.
+    #[inline]
     pub fn authority(&self) -> Option<&str> {
         self.authority.as_deref()
     }
 
     /// Numeric authority code, when the code parses as an integer.
+    #[inline]
     pub fn code(&self) -> Option<i64> {
         self.code
     }
 
     /// Authority code as a string (e.g. `4326`, `CRS84`); for a string CRS without `:`, the
     /// whole string.
+    #[inline]
     pub fn code_str(&self) -> Option<&str> {
         self.code_str.as_deref()
     }
 
     /// PROJJSON `name`, or the trimmed CRS string.
+    #[inline]
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
     /// PROJJSON `type` (e.g. `GeographicCRS`, `ProjectedCRS`).
+    #[inline]
     pub fn crs_type(&self) -> Option<&str> {
         self.crs_type.as_deref()
     }
 
     /// The original JSON value.
+    #[inline]
     pub fn raw(&self) -> &Value {
         &self.raw
     }
@@ -428,46 +476,61 @@ pub struct GeoColumnMeta {
 
 impl GeoColumnMeta {
     /// Declared polygon ring orientation.
+    #[inline]
     pub fn orientation(&self) -> Option<&str> {
         self.orientation.as_deref()
     }
 
     /// Coordinate epoch in decimal years.
+    #[inline]
     pub fn epoch(&self) -> Option<f64> {
         self.epoch
     }
 
     /// Vertical extent from a six-coordinate metadata bbox.
+    #[inline]
     pub fn z_range(&self) -> Option<[f64; 2]> {
         self.z_range
     }
 
     /// Geometry encoding (e.g. `WKB`).
+    #[inline]
     pub fn encoding(&self) -> &str {
         &self.encoding
     }
 
     /// Declared geometry types (e.g. `Polygon`); empty means any.
+    #[inline]
     pub fn geometry_types(&self) -> &[String] {
         &self.geometry_types
     }
 
     /// Edge interpolation.
+    #[inline]
     pub fn edges(&self) -> Edges {
         self.edges
     }
 
     /// GeoParquet 1.1 CRS state (`DefaultCrs84`, `Unknown`, or `Declared`).
+    #[inline]
     pub fn crs_state(&self) -> &GeoCrsState {
         &self.crs_state
     }
 
     /// Column-level `[xmin, ymin, xmax, ymax]` bounds, if declared.
+    #[inline]
     pub fn bbox(&self) -> Option<[f64; 4]> {
         self.bbox
     }
 
+    /// Column-level bounds as a typed [`Bbox2D`], if declared.
+    #[inline]
+    pub fn bbox2d(&self) -> Option<Bbox2D> {
+        self.bbox.map(Bbox2D::from_xy_array)
+    }
+
     /// GeoParquet 1.1 `covering.bbox` column paths, if declared.
+    #[inline]
     pub fn covering_bbox(&self) -> Option<&BboxCovering> {
         self.covering_bbox.as_ref()
     }
@@ -483,26 +546,31 @@ pub struct GeoParquetMeta {
 
 impl GeoParquetMeta {
     /// GeoParquet specification version string.
+    #[inline]
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
     }
 
     /// Name of the primary geometry column (`"geometry"` when not declared).
+    #[inline]
     pub fn primary_column(&self) -> &str {
         &self.primary_column
     }
 
     /// Per-geometry-column metadata keyed by column name.
+    #[inline]
     pub fn columns(&self) -> &HashMap<String, GeoColumnMeta> {
         &self.columns
     }
 
     /// Metadata for geometry column `name`.
+    #[inline]
     pub fn column(&self, name: &str) -> Option<&GeoColumnMeta> {
         self.columns.get(name)
     }
 
     /// Metadata for [`Self::primary_column`], if present in [`Self::columns`].
+    #[inline]
     pub fn primary(&self) -> Option<&GeoColumnMeta> {
         self.columns.get(&self.primary_column)
     }
@@ -816,7 +884,6 @@ fn heuristic_bbox(meta: &FileMetaData, geo: Option<&GeoParquetMeta>) -> Option<B
 pub fn extract_rg_geospatial_evidence(
     rg: &RowGroupMetaData,
     geom_leaf_idx: usize,
-    _meta: &FileMetaData,
 ) -> SpatialBoundEvidence {
     if rg.num_rows == 0 {
         return SpatialBoundEvidence::Empty;
@@ -825,7 +892,7 @@ pub fn extract_rg_geospatial_evidence(
         return SpatialBoundEvidence::Unknown;
     };
     if let Some(b) = cm.geospatial_statistics().and_then(|s| s.bbox) {
-        let coords = [b.xmin, b.ymin, b.xmax, b.ymax];
+        let coords = b.to_xy_array();
         if coords.iter().all(|x| x.is_finite()) && b.ymin <= b.ymax {
             return SpatialBoundEvidence::KnownOuterBound(coords);
         }
@@ -889,15 +956,15 @@ pub fn extract_rg_bbox_evidence(
     SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax])
 }
 
-/// Aggregate file-wide or partition-wide [`SpatialBoundEvidence`] across child units.
+/// Aggregate file-wide or partition-wide planar [`SpatialBoundEvidence`] across child units.
 ///
 /// Empty children are ignored; any nonempty child with [`SpatialBoundEvidence::Unknown`] makes
 /// the aggregate [`SpatialBoundEvidence::Unknown`].
 pub fn aggregate_spatial_bounds(evidence: &[SpatialBoundEvidence]) -> SpatialBoundEvidence {
-    evidence
-        .iter()
-        .copied()
-        .fold(SpatialBoundEvidence::Empty, SpatialBoundEvidence::merge)
+    evidence.iter().copied().fold(
+        SpatialBoundEvidence::Empty,
+        SpatialBoundEvidence::merge_planar,
+    )
 }
 
 /// Resolved GeoParquet spatial metadata, bbox column layout, per-row-group spatial bounds,
@@ -969,7 +1036,7 @@ impl GeoParquetSpatialIndex {
                         .and_then(|cm| cm.geospatial_statistics())
                         .is_some()
                 {
-                    let evidence = extract_rg_geospatial_evidence(rg, leaf.leaf_index, meta);
+                    let evidence = extract_rg_geospatial_evidence(rg, leaf.leaf_index);
                     if evidence != SpatialBoundEvidence::Unknown {
                         return evidence;
                     }
@@ -997,11 +1064,13 @@ impl GeoParquetSpatialIndex {
     }
 
     /// Resolved GeoParquet metadata, if present.
+    #[inline]
     pub fn geo_meta(&self) -> Option<&GeoParquetMeta> {
         self.geo_meta.as_ref()
     }
 
     /// Primary geometry column name (`"geometry"` when `geo` metadata is absent).
+    #[inline]
     pub fn primary_column(&self) -> &str {
         self.geo_meta
             .as_ref()
@@ -1009,16 +1078,19 @@ impl GeoParquetSpatialIndex {
     }
 
     /// Metadata for the primary geometry column, if present.
+    #[inline]
     pub fn primary_meta(&self) -> Option<&GeoColumnMeta> {
         self.geo_meta.as_ref()?.primary()
     }
 
     /// Geometry column selected for this index.
+    #[inline]
     pub fn column_name(&self) -> &str {
         &self.column_name
     }
 
     /// CRS state of the selected geometry column, if present.
+    #[inline]
     pub fn crs_state(&self) -> Option<&GeoCrsState> {
         self.geo_meta
             .as_ref()?
@@ -1027,38 +1099,45 @@ impl GeoParquetSpatialIndex {
     }
 
     /// Discovered covering or conventional `bbox` leaf indices, if present.
+    #[inline]
     pub fn bbox_cols(&self) -> Option<BboxCols> {
         self.bbox_cols
     }
 
     /// Per-row-group spatial bound evidence, indexed by row group.
+    #[inline]
     pub fn row_group_bounds(&self) -> &[SpatialBoundEvidence] {
         &self.rg_bounds
     }
 
     /// Test the selected row group in the indexed geometry's CRS.
     /// An out-of-range index supplies no evidence for pruning.
-    pub fn can_prune_row_group(&self, rg_idx: usize, query: [f64; 4]) -> bool {
+    #[inline]
+    pub fn can_prune_row_group(&self, rg_idx: usize, query: impl Into<Bbox2D>) -> bool {
+        let query = query.into();
         self.rg_bounds
             .get(rg_idx)
             .is_some_and(|&b| self.can_prune(b, query))
     }
 
     /// Test the whole file in the indexed geometry's CRS.
-    pub fn can_prune_file(&self, query: [f64; 4]) -> bool {
-        self.can_prune(self.file_bounds, query)
+    #[inline]
+    pub fn can_prune_file(&self, query: impl Into<Bbox2D>) -> bool {
+        self.can_prune(self.file_bounds, query.into())
     }
 
-    fn can_prune(&self, bound: SpatialBoundEvidence, query: [f64; 4]) -> bool {
+    #[inline]
+    fn can_prune(&self, bound: SpatialBoundEvidence, query: Bbox2D) -> bool {
         if self.crs_state().is_some_and(GeoCrsState::is_wgs84) {
-            bound.can_prune_for_query(query)
+            bound.can_prune_geographic(query)
         } else {
-            bound.can_prune_for_planar_query(query)
+            bound.can_prune_planar(query)
         }
     }
 
     /// File-level spatial bound evidence (from the `geo` header `bbox`, else aggregated row
     /// groups).
+    #[inline]
     pub fn file_bounds(&self) -> SpatialBoundEvidence {
         self.file_bounds
     }

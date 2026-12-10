@@ -104,9 +104,11 @@ where
     out
 }
 
-/// Append an axis-aligned `[xmin, ymin, xmax, ymax]` bounding box as a CCW WKB `Polygon` into `out`.
-pub fn encode_wkb_bbox_polygon_into(bbox: [f64; 4], out: &mut Vec<u8>) {
-    let [xmin, ymin, xmax, ymax] = bbox;
+/// Append an axis-aligned bounding box as a CCW WKB `Polygon` into `out`.
+///
+/// Accepts either a typed [`crate::Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
+pub fn encode_wkb_bbox_polygon_into(bbox: impl Into<crate::Bbox2D>, out: &mut Vec<u8>) {
+    let [xmin, ymin, xmax, ymax] = bbox.into().to_xy_array();
     let ring = [
         [xmin, ymin],
         [xmax, ymin],
@@ -117,8 +119,10 @@ pub fn encode_wkb_bbox_polygon_into(bbox: [f64; 4], out: &mut Vec<u8>) {
     encode_wkb_polygon_into(&[ring], out);
 }
 
-/// Encode an axis-aligned `[xmin, ymin, xmax, ymax]` bounding box as a CCW WKB `Polygon`.
-pub fn encode_wkb_bbox_polygon(bbox: [f64; 4]) -> Vec<u8> {
+/// Encode an axis-aligned bounding box as a CCW WKB `Polygon`.
+///
+/// Accepts either a typed [`crate::Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
+pub fn encode_wkb_bbox_polygon(bbox: impl Into<crate::Bbox2D>) -> Vec<u8> {
     let mut out = Vec::with_capacity(9 + 4 + 5 * 16);
     encode_wkb_bbox_polygon_into(bbox, &mut out);
     out

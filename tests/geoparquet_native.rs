@@ -5,19 +5,18 @@ use mini_parquet::geoparquet::{
     Edges, GeoCrs, GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence,
 };
 use mini_parquet::writer::{
-    Column, ColumnData, GeoParquetV11Spec, GeoParquetWriteMode as Mode, Values, WriterOptions,
-    encode_wkb_point, write_geoparquet,
+    Column, GeoParquetSpec, GeoParquetWriteMode as Mode, WriterOptions, encode_wkb_point,
+    write_geoparquet,
 };
 use mini_parquet::{
     Bounds, ColumnOrder, CompressionCodec, DecodeOptions, EdgeInterpolationAlgorithm as Algorithm,
     LogicalType, ParquetError, ParquetFile, Unbounded,
 };
-use std::num::NonZeroUsize;
 
 fn options(size: usize) -> WriterOptions {
     WriterOptions::default()
         .with_compression(CompressionCodec::Uncompressed)
-        .with_row_group_size(NonZeroUsize::new(size).unwrap())
+        .with_row_group_size(size)
 }
 
 fn point(code: u32, coords: &[f64]) -> Vec<u8> {
@@ -30,18 +29,12 @@ fn point(code: u32, coords: &[f64]) -> Vec<u8> {
 #[test]
 fn auto_metadata_and_covering_survive_a_read_of_the_data_pages() {
     for mode in [Mode::V1_1, Mode::Dual1_1And2_0] {
-        let spec = GeoParquetV11Spec {
-            mode,
-            geometry_types: vec![],
-            bbox_column: Some("extent".into()),
-            ..Default::default()
-        };
+        let spec = GeoParquetSpec::new()
+            .with_mode(mode)
+            .with_bbox_column("extent");
         let rows = vec![point(1001, &[4., 3., 12.]), encode_wkb_point(-2., 8.)];
-        let cols = [Column::new(
-            "geometry",
-            ColumnData::Binary(Values::Required(rows.clone())),
-        )];
-        let bytes = write_geoparquet(&cols, &spec, options(1)).unwrap();
+        let cols = [Column::binary("geometry", rows.clone())];
+        let bytes = write_geoparquet(&cols, &spec, &options(1)).unwrap();
         let file = ParquetFile::from_slice(&bytes).unwrap();
         let meta = file.metadata();
         let index = GeoParquetSpatialIndex::from_meta(meta).unwrap();
@@ -51,9 +44,10 @@ fn auto_metadata_and_covering_survive_a_read_of_the_data_pages() {
         assert_eq!(primary.bbox(), Some([-2., 3., 4., 8.]));
         assert_eq!(primary.covering_bbox().unwrap().ymax, ["extent", "ymax"]);
         let native = mode == Mode::Dual1_1And2_0;
+        let expected_logical = LogicalType::Geometry { crs: None };
         assert_eq!(
             meta.leaves()[0].logical_type(),
-            native.then_some(LogicalType::Geometry { crs: None })
+            native.then_some(&expected_logical)
         );
         assert_eq!(
             meta.row_groups()[0]
@@ -110,14 +104,12 @@ fn native_algorithms_crs_and_row_group_pruning_without_a_covering() {
         (Edges::Unknown(41), Some(Algorithm::Unknown(41))),
     ] {
         let crs = serde_json::json!("EPSG:4326");
-        let spec = GeoParquetV11Spec {
-            mode: Mode::Native2_0,
-            edges,
-            primary_column: "shape".into(),
-            bbox_column: None,
-            crs: GeoCrsState::Declared(GeoCrs::from_json(&crs).unwrap()),
-            ..Default::default()
-        };
+        let spec = GeoParquetSpec::new()
+            .with_mode(Mode::Native2_0)
+            .with_edges(edges)
+            .with_primary_column("shape")
+            .without_bbox_column()
+            .with_crs(GeoCrsState::Declared(GeoCrs::from_json(&crs).unwrap()));
         let rows = vec![
             point(3001, &[2., 3., -7., 18.]),
             point(1001, &[1., 4., 9.]),
@@ -126,11 +118,11 @@ fn native_algorithms_crs_and_row_group_pruning_without_a_covering() {
             encode_wkb_point(55., 65.),
         ];
         let cols = [
-            Column::new("id", ColumnData::Int32(Values::Required(vec![1; 5]))),
-            Column::new("shape", ColumnData::Binary(Values::Required(rows))),
+            Column::int32("id", vec![1; 5]),
+            Column::binary("shape", rows),
         ];
         let bytes =
-            write_geoparquet(&cols, &spec, options(3).with_key_value("geo", "stale")).unwrap();
+            write_geoparquet(&cols, &spec, &options(3).with_key_value("geo", "stale")).unwrap();
         let file = ParquetFile::from_slice(&bytes).unwrap();
         let meta = file.metadata();
         assert!(!meta.key_value_metadata().contains_key("geo"));
@@ -142,7 +134,7 @@ fn native_algorithms_crs_and_row_group_pruning_without_a_covering() {
                 algorithm: Some(a),
             },
         };
-        assert_eq!(meta.leaves()[1].logical_type(), Some(expected));
+        assert_eq!(meta.leaves()[1].logical_type(), Some(&expected));
         assert_eq!(
             meta.column_orders(),
             [ColumnOrder::TypeDefinedOrder, ColumnOrder::Undefined]
@@ -174,8 +166,8 @@ fn native_algorithms_crs_and_row_group_pruning_without_a_covering() {
         );
         assert!(index.bbox_cols().is_none());
         let query = [50., 60., 51., 61.];
-        assert!(index.row_group_bounds()[0].can_prune_for_query(query));
-        assert!(!index.row_group_bounds()[1].can_prune_for_query(query));
+        assert!(index.row_group_bounds()[0].can_prune_geographic(query));
+        assert!(!index.row_group_bounds()[1].can_prune_geographic(query));
     }
 }
 
@@ -186,16 +178,9 @@ fn all_null_and_point_empty_have_distinct_evidence() {
         Some(encode_wkb_point(f64::NAN, f64::NAN)),
         Some(encode_wkb_point(3., 5.)),
     ];
-    let cols = [Column::new(
-        "geometry",
-        ColumnData::Binary(Values::Optional(rows)),
-    )];
-    let spec = GeoParquetV11Spec {
-        mode: Mode::Dual1_1And2_0,
-        geometry_types: vec![],
-        ..Default::default()
-    };
-    let bytes = write_geoparquet(&cols, &spec, options(1)).unwrap();
+    let cols = [Column::binary("geometry", rows)];
+    let spec = GeoParquetSpec::new().with_mode(Mode::Dual1_1And2_0);
+    let bytes = write_geoparquet(&cols, &spec, &options(1)).unwrap();
     let file = ParquetFile::from_slice(&bytes).unwrap();
     let index = GeoParquetSpatialIndex::from_meta(file.metadata()).unwrap();
     assert!(index.bbox_cols().is_none());
@@ -221,8 +206,8 @@ fn all_null_and_point_empty_have_distinct_evidence() {
 
 #[test]
 fn invalid_geometry_covering_and_wkb_are_input_errors() {
-    let int = |name| Column::new(name, ColumnData::Int32(Values::Required(vec![1])));
-    let geom = |v| Column::new("geometry", ColumnData::Binary(Values::Required(vec![v])));
+    let int = |name| Column::int32(name, vec![1]);
+    let geom = |v| Column::binary("geometry", vec![v]);
     for columns in [
         vec![int("id")],
         vec![int("geometry")],
@@ -230,7 +215,7 @@ fn invalid_geometry_covering_and_wkb_are_input_errors() {
         vec![geom(vec![1, 0])],
     ] {
         assert!(matches!(
-            write_geoparquet(&columns, &GeoParquetV11Spec::default(), options(1)),
+            write_geoparquet(&columns, &GeoParquetSpec::default(), &options(1)),
             Err(ParquetError::InvalidInput(_))
         ));
     }
@@ -247,17 +232,11 @@ fn geodesic_edges_are_not_pruned_using_only_vertex_extrema() {
             .into_iter()
             .flat_map(f64::to_le_bytes),
     );
-    let cols = [Column::new(
-        "geometry",
-        ColumnData::Binary(Values::Required(vec![line])),
-    )];
-    let spec = GeoParquetV11Spec {
-        edges: Edges::Spherical,
-        mode: Mode::Dual1_1And2_0,
-        geometry_types: vec![],
-        ..Default::default()
-    };
-    let bytes = write_geoparquet(&cols, &spec, options(1)).unwrap();
+    let cols = [Column::binary("geometry", vec![line])];
+    let spec = GeoParquetSpec::new()
+        .with_edges(Edges::Spherical)
+        .with_mode(Mode::Dual1_1And2_0);
+    let bytes = write_geoparquet(&cols, &spec, &options(1)).unwrap();
     let file = ParquetFile::from_slice(&bytes).unwrap();
     let index = GeoParquetSpatialIndex::from_meta(file.metadata()).unwrap();
     assert_eq!(
@@ -265,6 +244,6 @@ fn geodesic_edges_are_not_pruned_using_only_vertex_extrema() {
         ["LineString"]
     );
     for bound in [index.file_bounds(), index.row_group_bounds()[0]] {
-        assert!(!bound.can_prune_for_query([178., -1., 179., 1.]));
+        assert!(!bound.can_prune_geographic([178., -1., 179., 1.]));
     }
 }

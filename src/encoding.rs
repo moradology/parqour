@@ -892,7 +892,8 @@ impl DecodedColumn {
     /// Iterates scalar `BOOLEAN` values in row order without allocating, preserving nulls.
     pub fn iter_flat_bool(
         &self,
-    ) -> Result<impl ExactSizeIterator<Item = Option<bool>> + FusedIterator + '_, ParquetError> {
+    ) -> Result<impl ExactSizeIterator<Item = Option<bool>> + FusedIterator + '_, ParquetError>
+    {
         self.ensure_scalar("iter_flat_bool")?;
         let TypedValues::Boolean(vals) = &self.values else {
             return Err(bad_input(format!(

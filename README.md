@@ -12,14 +12,13 @@ The crate does no I/O: you pass byte slices or a fetch closure and it tells you 
 
 ## Example
 
-Reading is one typestate chain: open the footer, **plan** a row group's leaf columns into checked byte ranges, **admit** the plan against a memory pool, then **decode** the fetched chunks.
+Reading is one typestate chain: open the footer, **plan** a row group's leaf columns into checked byte ranges, **admit** the plan against a memory pool, then **decode** the fetched chunks (or use `ParquetFile::decode_slice` for in-memory files):
 
 ```rust
-use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+use mini_parquet::writer::{Column, WriterOptions, write_parquet};
 use mini_parquet::{BoundedPool, DecodeOptions, Open, ParquetFile};
 
-let cols = [Column::new("id", ColumnData::Int64(Values::Required(vec![1, 2])))];
-let bytes = write_parquet(&cols, &WriterOptions::default())?;
+let bytes = write_parquet(&[Column::int64("id", vec![1, 2])], &WriterOptions::default())?;
 let file_len = bytes.len() as u64;
 
 // 1. Open from a suffix of the file; fetch the footer if the suffix was too short.
@@ -29,13 +28,17 @@ let file = match ParquetFile::open(tail.slice(&bytes).unwrap(), file_len)? {
     Open::NeedFooter(req) => req.finish(req.range().slice(&bytes).unwrap())?,
 };
 
-// 2. Plan, 3. admit under a 64 MiB pool, 4. fetch the ranges and decode.
+// 2. One-call sync decode for in-memory files (unbounded admission):
 let id = file.leaf_index(&["id"])?;
+let mut row_group = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
+assert_eq!(row_group.take_required(id)?.into_flat_i64()?, [Some(1), Some(2)]);
+
+// Or explicit ranged plan -> admit under a 64 MiB pool -> decode fetched ranges:
 let pool = BoundedPool::new(64 << 20);
 let admitted = file.plan(0, &[id])?.admit(&pool)?;
 let chunks: Vec<&[u8]> = admitted.ranges().map(|r| r.slice(&bytes).unwrap()).collect();
 let mut row_group = admitted.decode(&chunks, &DecodeOptions::default())?;
-assert_eq!(row_group.take(id).unwrap().into_flat_i64()?, [Some(1), Some(2)]);
+assert_eq!(row_group.take_required(id)?.into_flat_i64()?, [Some(1), Some(2)]);
 # Ok::<(), mini_parquet::ParquetError>(())
 ```
 
@@ -49,8 +52,8 @@ LZO is opt-in. The other features are enabled by default and can be disabled wit
 | :--- | :--- |
 | `snappy`, `gzip`, `zstd`, `brotli`, `lz4` | That page codec (`lz4` covers `LZ4_RAW`, writable, and read-only legacy Hadoop-framed `LZ4`; pure-Rust `lz4_flex`). Without it, such pages fail with `Unsupported::FeatureDisabled`. |
 | `lzo` | Read-only Hadoop-framed LZO1X (wire ID 3), implemented in safe Rust without additional dependencies. |
-| `geoparquet` | The `geoparquet` module (GeoParquet 1.1 JSON, Parquet 2.11 native geometry/geography, CRS states, and row-group bbox pruning); pulls in `serde_json`. |
-| `writer` | The minimal `writer` module. |
+| `geoparquet` | The `geoparquet` module (GeoParquet 1.1 JSON, Parquet 2.11 native geometry/geography, CRS states, and row-group bbox pruning; pulls in `serde_json`) and the `wkb` module. |
+| `writer` | The minimal `writer` module and the `wkb` module (`pub mod wkb` is enabled whenever either `geoparquet` or `writer` is active). |
 
 ## What this is not
 
@@ -69,8 +72,7 @@ The reader exposes legacy `INT96` values in wire order. Use `DecodedColumn::into
 
 **Caveats:**
 - The writer is minimal (meant for manifests and test fixtures). Its pure-Rust `ruzstd` encoder always writes at the `Fastest` (~level 1) setting; decompression handles all standard zstd frames.
-- A differential oracle (`tests/oracle/pyarrow_oracle.py`, run in CI by `oracle.yml`) compares decoded values and nulls against PyArrow 26.0.1 across codecs, data page v1/v2, dictionary/plain/`DELTA_*`/`RLE`/`BYTE_STREAM_SPLIT` encodings and nested structs. Run locally: `cargo build --example parquet_oracle_dump && uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
-- Fixtures from DuckDB, Polars, and GeoPandas writers are not yet covered by the oracle.
+- Differential oracles (run in CI by `oracle.yml`) compare decoded values, nulls, metadata, WKB geometries, and spatial pruning against PyArrow 26.0.1, DuckDB, Polars, GeoPandas/GDAL, DataFusion, FastParquet, Shapely, writer-interop fixtures, and the pinned Apache `parquet-testing` corpus. Run locally, e.g.: `cargo build --all-features --example parquet_oracle_dump && uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
 
 ## License
 

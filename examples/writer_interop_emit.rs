@@ -4,12 +4,11 @@
 
 use std::env;
 use std::fs;
-use std::num::NonZeroUsize;
 use std::path::Path;
 
 use mini_parquet::CompressionCodec;
 use mini_parquet::writer::{
-    Column, ColumnData, GeoParquetV11Spec, GeoParquetWriteMode, Values, WriterOptions,
+    Column, ColumnData, GeoParquetSpec, GeoParquetWriteMode, Values, WriterOptions,
     encode_wkb_bbox_polygon, write_geoparquet, write_parquet,
 };
 use serde_json::{Value, json};
@@ -208,7 +207,7 @@ fn main() {
         // Row group size 3 over 7 rows: three row groups (3, 3, 1).
         let opts = WriterOptions::default()
             .with_compression(codec)
-            .with_row_group_size(NonZeroUsize::new(3).unwrap());
+            .with_row_group_size(3);
         let name = format!("types_{tag}.parquet");
         write(
             dir,
@@ -276,18 +275,15 @@ fn main() {
     ];
     for (tag, mode) in modes {
         let (cols, boxes) = geo_columns();
-        let geo = GeoParquetV11Spec {
-            mode,
-            ..Default::default()
-        };
+        let geo = GeoParquetSpec::new().with_mode(mode);
         let opts = WriterOptions::default()
             .with_compression(CompressionCodec::Zstd)
-            .with_row_group_size(NonZeroUsize::new(2).unwrap());
+            .with_row_group_size(2);
         let name = format!("geo_{tag}.parquet");
         write(
             dir,
             &name,
-            &write_geoparquet(&cols, &geo, opts).expect("write geo"),
+            &write_geoparquet(&cols, &geo, &opts).expect("write geo"),
         );
         let mut expected_cols: Vec<Value> = cols.iter().map(expected).collect();
         expected_cols.push(expected(&Column::new(

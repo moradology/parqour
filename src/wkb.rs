@@ -1,4 +1,25 @@
 //! Pure-Rust, zero-`unsafe`, bounds-checked ISO WKB / EWKB streaming decoder and LE encoders.
+//!
+//! ```
+//! use mini_parquet::wkb::{WkbDecodeError, WkbValidation, WkbVisitor, encode_wkb_point, walk_wkb, wkb_row_summary};
+//!
+//! let bytes = encode_wkb_point(12.5, -34.25);
+//! let summary = wkb_row_summary(&bytes)?;
+//! assert_eq!(summary.iso_type_code, 1);
+//! assert_eq!(summary.bounds.unwrap().to_xy_array(), [12.5, -34.25, 12.5, -34.25]);
+//!
+//! struct PointCounter(usize);
+//! impl WkbVisitor for PointCounter {
+//!     fn on_point(&mut self, _xy: [f64; 2]) -> Result<(), WkbDecodeError> {
+//!         self.0 += 1;
+//!         Ok(())
+//!     }
+//! }
+//! let mut counter = PointCounter(0);
+//! assert_eq!(walk_wkb(&bytes, WkbValidation::Strict, &mut counter)?, bytes.len());
+//! assert_eq!(counter.0, 1);
+//! # Ok::<(), WkbDecodeError>(())
+//! ```
 
 use std::fmt;
 mod encode;
@@ -376,17 +397,40 @@ pub(crate) fn walk_wkb_inner(
     Ok(cursor.at)
 }
 
+/// Validation strictness for [`walk_wkb`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WkbValidation {
+    /// Enforce matching child geometry type tags inside `MultiPoint` / `MultiLineString` /
+    /// `MultiPolygon` AND reject trailing bytes after the geometry (matches [`wkb_summary`]).
+    #[default]
+    Strict,
+    /// Enforce matching child geometry type tags, but allow trailing bytes after the geometry
+    /// (returning the exact number of bytes consumed).
+    AllowTrailingBytes,
+    /// Relax child geometry type tags in `Multi*` collections and allow trailing bytes
+    /// (returning the exact number of bytes consumed).
+    Lenient,
+}
+
 /// Walk one ISO WKB / EWKB geometry from `wkb`, invoking `visitor` for each element.
 ///
-/// When `enforce_child_kind` is `true`, children of `MultiPoint`, `MultiLineString`, and
-/// `MultiPolygon` must carry the matching WKB type tag. Returns the number of bytes consumed.
+/// Under [`WkbValidation::Strict`], children of `MultiPoint`, `MultiLineString`, and
+/// `MultiPolygon` must carry the matching WKB type tag and trailing bytes after the geometry
+/// are rejected with [`WkbDecodeError::Malformed`]. Returns the number of bytes consumed.
 #[inline]
 pub fn walk_wkb(
     wkb: &[u8],
-    enforce_child_kind: bool,
+    validation: WkbValidation,
     visitor: &mut impl WkbVisitor,
 ) -> Result<usize, WkbDecodeError> {
-    walk_wkb_inner(wkb, enforce_child_kind, true, visitor)
+    let enforce_child_kind = !matches!(validation, WkbValidation::Lenient);
+    let consumed = walk_wkb_inner(wkb, enforce_child_kind, true, visitor)?;
+    if matches!(validation, WkbValidation::Strict) && consumed != wkb.len() {
+        return Err(WkbDecodeError::Malformed(
+            "trailing bytes after WKB geometry".into(),
+        ));
+    }
+    Ok(consumed)
 }
 
 #[inline]

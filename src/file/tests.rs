@@ -476,3 +476,67 @@ fn pyarrow_empty_row_groups_from_slice_and_ranged_open() {
         }
     }
 }
+
+#[test]
+fn one_call_decode_slice_decode_with_and_decoded_row_group_ergonomics() {
+    let bytes = sample_parquet_bytes();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let id = file.leaf_index(&["id"]).unwrap();
+    let label = file.leaf_index(&["label"]).unwrap();
+
+    // Sync 1-call decode_slice + take_required + len/is_empty/iter
+    let mut rg = file
+        .decode_slice(0, &[label, id], &bytes, &DecodeOptions::default())
+        .unwrap();
+    assert_eq!(rg.len(), 2);
+    assert!(!rg.is_empty());
+    let seen: Vec<usize> = (&rg).into_iter().map(|(l, _)| l).collect();
+    assert_eq!(seen, vec![id, label]);
+    assert_eq!(
+        rg.take_required(id).unwrap().into_flat_i64().unwrap(),
+        vec![Some(10), Some(20)]
+    );
+    assert_eq!(rg.len(), 1);
+    assert_eq!(
+        rg.take_required(id).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let rest: Vec<(usize, DecodedColumn)> = rg.into_iter().collect();
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].0, label);
+
+    // Async decode_with + reservation lifecycle via IntoIterator
+    let pool = crate::BoundedPool::new(1 << 20);
+    let admitted = file.plan(0, &[id, label]).unwrap().admit(&pool).unwrap();
+    let rg = block_on(admitted.decode_with(
+        |r| std::future::ready(Ok::<_, ()>(r.slice(&bytes).unwrap().to_vec())),
+        &DecodeOptions::default(),
+    ))
+    .unwrap();
+    assert!(pool.live_bytes() > 0);
+    let iter = rg.into_iter();
+    assert!(pool.live_bytes() > 0, "iterator must hold reservation");
+    let cols: Vec<_> = iter.collect();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(
+        pool.live_bytes(),
+        0,
+        "dropping iterator releases reservation"
+    );
+}
+
+#[test]
+fn open_with_does_not_borrow_tail_across_await() {
+    let bytes = sample_parquet_bytes();
+    let file_len = bytes.len() as u64;
+    let fut = {
+        // Short tail owned in an inner scope and dropped BEFORE polling the future!
+        let tail = bytes[bytes.len() - 8..].to_vec();
+        ParquetFile::open_with(&tail, file_len, |range| {
+            let fetched = range.slice(&bytes).unwrap().to_vec();
+            std::future::ready(Ok::<_, ()>(fetched))
+        })
+    };
+    let file = block_on(fut).unwrap();
+    assert_eq!(file.num_rows(), 2);
+}

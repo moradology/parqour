@@ -24,8 +24,6 @@ use common::decode_leaves;
 use mini_parquet::ParquetFile;
 #[cfg(feature = "writer")]
 use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
-#[cfg(feature = "writer")]
-use std::num::NonZeroUsize;
 
 // ---------------------------------------------------------------------------
 // Low-level Parquet spec helpers for encodings/logical types not emitted by
@@ -37,7 +35,7 @@ use std::num::NonZeroUsize;
 fn writer_options(codec: CompressionCodec, row_group_size: usize) -> WriterOptions {
     WriterOptions::default()
         .with_compression(codec)
-        .with_row_group_size(NonZeroUsize::new(row_group_size).unwrap())
+        .with_row_group_size(row_group_size)
 }
 
 struct SingleColChunk {
@@ -277,9 +275,9 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
     let leaf = file.metadata().leaf_by_path(&["uid"]).unwrap();
     assert_eq!(
         leaf.logical_type(),
-        Some(LogicalType::Integer {
+        Some(&LogicalType::Integer {
             bit_width: 64,
-            is_signed: false
+            is_signed: false,
         })
     );
     assert!(leaf.is_unsigned_int());

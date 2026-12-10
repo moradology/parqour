@@ -4,14 +4,32 @@
 //! `RLE` definition levels, any enabled writable compression codec, v2 `min_value`/`max_value`
 //! statistics on ordered leaves, nested `bbox` structs, GeoParquet 1.1 JSON, and native
 //! geometry/geography annotations with per-row-group spatial statistics).
+//!
+//! ```
+//! use mini_parquet::writer::{Column, WriterOptions, write_parquet};
+//! use mini_parquet::{CompressionCodec, DecodeOptions, ParquetFile};
+//!
+//! let cols = [
+//!     Column::int64("id", vec![1, 2]),
+//!     Column::opt_utf8("tag", [Some("a"), None]),
+//! ];
+//! let opts = WriterOptions::default()
+//!     .with_compression(CompressionCodec::Uncompressed)
+//!     .with_row_group_size(1024);
+//! let bytes = write_parquet(&cols, &opts)?;
+//! let file = ParquetFile::from_slice(&bytes)?;
+//! let id = file.leaf_index(&["id"])?;
+//! let mut rg = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
+//! assert_eq!(rg.take_required(id)?.into_flat_i64()?, [Some(1), Some(2)]);
+//! # Ok::<(), mini_parquet::ParquetError>(())
+//! ```
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 
 use crate::ParquetError;
 use crate::compact::{CompactType, CompactWriter};
 use crate::metadata::{
-    CompressionCodec, Encoding, LogicalType, PARQUET_MAGIC, PhysicalType, Repetition,
+    Bbox2D, CompressionCodec, Encoding, LogicalType, PARQUET_MAGIC, PhysicalType, Repetition,
 };
 
 /// Options controlling Parquet file generation.
@@ -22,8 +40,8 @@ pub struct WriterOptions {
     /// feature is disabled fails with [`crate::Unsupported::FeatureDisabled`]. `Zstd` always
     /// uses the pure-Rust encoder's fastest level. Hadoop LZO and legacy LZ4 are read-only.
     pub compression: CompressionCodec,
-    /// Maximum rows per row group (defaults to 65 536).
-    pub row_group_size: NonZeroUsize,
+    /// Maximum rows per row group (defaults to 65 536; must be > 0).
+    pub row_group_size: usize,
     /// Extra footer key-value metadata entries.
     pub key_value_metadata: BTreeMap<String, String>,
 }
@@ -32,7 +50,7 @@ impl Default for WriterOptions {
     fn default() -> Self {
         Self {
             compression: CompressionCodec::Snappy,
-            row_group_size: NonZeroUsize::new(65_536).unwrap_or(NonZeroUsize::MIN),
+            row_group_size: 65_536,
             key_value_metadata: BTreeMap::new(),
         }
     }
@@ -45,8 +63,8 @@ impl WriterOptions {
         self
     }
 
-    /// Set [`Self::row_group_size`].
-    pub fn with_row_group_size(mut self, rows: NonZeroUsize) -> Self {
+    /// Set [`Self::row_group_size`]. Must be greater than zero when writing.
+    pub fn with_row_group_size(mut self, rows: usize) -> Self {
         self.row_group_size = rows;
         self
     }
@@ -65,6 +83,32 @@ pub enum Values<T> {
     Required(Vec<T>),
     /// Emitted as an `OPTIONAL` column; `None` is a null.
     Optional(Vec<Option<T>>),
+}
+
+impl<T> From<Vec<T>> for Values<T> {
+    #[inline]
+    fn from(v: Vec<T>) -> Self {
+        Self::Required(v)
+    }
+}
+
+impl<T> From<Vec<Option<T>>> for Values<T> {
+    #[inline]
+    fn from(v: Vec<Option<T>>) -> Self {
+        Self::Optional(v)
+    }
+}
+
+impl From<Vec<&str>> for Values<String> {
+    fn from(v: Vec<&str>) -> Self {
+        Self::Required(v.into_iter().map(str::to_owned).collect())
+    }
+}
+
+impl From<Vec<Option<&str>>> for Values<String> {
+    fn from(v: Vec<Option<&str>>) -> Self {
+        Self::Optional(v.into_iter().map(|s| s.map(str::to_owned)).collect())
+    }
 }
 
 impl<T> Values<T> {
@@ -166,12 +210,141 @@ impl Column {
         }
     }
 
+    /// Construct a `BOOLEAN` column from `Vec<bool>`, `Vec<Option<bool>>`, or [`Values<bool>`].
+    pub fn bool(name: impl Into<String>, values: impl Into<Values<bool>>) -> Self {
+        Self::new(name, ColumnData::Bool(values.into()))
+    }
+
+    /// Construct a nullable `BOOLEAN` column.
+    pub fn opt_bool(
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = Option<bool>>,
+    ) -> Self {
+        Self::new(
+            name,
+            ColumnData::Bool(Values::Optional(values.into_iter().collect())),
+        )
+    }
+
+    /// Construct an `INT32` column from `Vec<i32>`, `Vec<Option<i32>>`, or [`Values<i32>`].
+    pub fn int32(name: impl Into<String>, values: impl Into<Values<i32>>) -> Self {
+        Self::new(name, ColumnData::Int32(values.into()))
+    }
+
+    /// Construct a nullable `INT32` column.
+    pub fn opt_int32(
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = Option<i32>>,
+    ) -> Self {
+        Self::new(
+            name,
+            ColumnData::Int32(Values::Optional(values.into_iter().collect())),
+        )
+    }
+
+    /// Construct an `INT64` column from `Vec<i64>`, `Vec<Option<i64>>`, or [`Values<i64>`].
+    pub fn int64(name: impl Into<String>, values: impl Into<Values<i64>>) -> Self {
+        Self::new(name, ColumnData::Int64(values.into()))
+    }
+
+    /// Construct a nullable `INT64` column.
+    pub fn opt_int64(
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = Option<i64>>,
+    ) -> Self {
+        Self::new(
+            name,
+            ColumnData::Int64(Values::Optional(values.into_iter().collect())),
+        )
+    }
+
+    /// Construct a `FLOAT` column from `Vec<f32>`, `Vec<Option<f32>>`, or [`Values<f32>`].
+    pub fn float(name: impl Into<String>, values: impl Into<Values<f32>>) -> Self {
+        Self::new(name, ColumnData::Float(values.into()))
+    }
+
+    /// Construct a nullable `FLOAT` column.
+    pub fn opt_float(
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = Option<f32>>,
+    ) -> Self {
+        Self::new(
+            name,
+            ColumnData::Float(Values::Optional(values.into_iter().collect())),
+        )
+    }
+
+    /// Construct a `DOUBLE` column from `Vec<f64>`, `Vec<Option<f64>>`, or [`Values<f64>`].
+    pub fn double(name: impl Into<String>, values: impl Into<Values<f64>>) -> Self {
+        Self::new(name, ColumnData::Double(values.into()))
+    }
+
+    /// Construct a nullable `DOUBLE` column.
+    pub fn opt_double(
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = Option<f64>>,
+    ) -> Self {
+        Self::new(
+            name,
+            ColumnData::Double(Values::Optional(values.into_iter().collect())),
+        )
+    }
+
+    /// Construct a UTF-8 string column from `Vec<String>`, `Vec<&str>`, `Vec<Option<_>>`, or [`Values<String>`].
+    pub fn utf8(name: impl Into<String>, values: impl Into<Values<String>>) -> Self {
+        Self::new(name, ColumnData::Utf8(values.into()))
+    }
+
+    /// Construct a nullable UTF-8 string column from any iterable of `Option<impl Into<String>>`.
+    pub fn opt_utf8<S: Into<String>>(
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = Option<S>>,
+    ) -> Self {
+        Self::new(
+            name,
+            ColumnData::Utf8(Values::Optional(
+                values.into_iter().map(|v| v.map(Into::into)).collect(),
+            )),
+        )
+    }
+
+    /// Construct a raw binary (`BYTE_ARRAY`) column from `Vec<Vec<u8>>`, `Vec<Option<Vec<u8>>>`, or [`Values<Vec<u8>>`].
+    pub fn binary(name: impl Into<String>, values: impl Into<Values<Vec<u8>>>) -> Self {
+        Self::new(name, ColumnData::Binary(values.into()))
+    }
+
+    /// Construct a nullable binary (`BYTE_ARRAY`) column.
+    pub fn opt_binary<B: Into<Vec<u8>>>(
+        name: impl Into<String>,
+        values: impl IntoIterator<Item = Option<B>>,
+    ) -> Self {
+        Self::new(
+            name,
+            ColumnData::Binary(Values::Optional(
+                values.into_iter().map(|v| v.map(Into::into)).collect(),
+            )),
+        )
+    }
+
+    /// Construct a nested `bbox.{xmin,ymin,xmax,ymax}` struct column from [`Bbox2D`] or `[f64; 4]` values.
+    pub fn bbox(
+        name: impl Into<String>,
+        boxes: impl IntoIterator<Item = impl Into<Bbox2D>>,
+    ) -> Self {
+        Self::new(
+            name,
+            ColumnData::Bbox(boxes.into_iter().map(|b| b.into().to_xy_array()).collect()),
+        )
+    }
+
     /// Top-level column name.
+    #[inline]
     pub fn name(&self) -> &str {
         &self.name
     }
 
     /// Column values.
+    #[inline]
     pub fn data(&self) -> &ColumnData {
         &self.data
     }
@@ -179,6 +352,8 @@ impl Column {
 
 /// GeoParquet metadata representation.
 #[cfg(feature = "geoparquet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GeoParquetWriteMode {
     /// Emit GeoParquet 1.1 JSON.
@@ -191,17 +366,21 @@ pub enum GeoParquetWriteMode {
 }
 
 /// Geometry column and metadata settings for [`write_geoparquet`].
+///
+/// Construct via [`GeoParquetSpec::new`] or [`GeoParquetSpec::default`] and chain builder
+/// methods (`with_mode`, `with_primary_column`, `with_crs`, etc.).
 #[cfg(feature = "geoparquet")]
 #[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
+#[non_exhaustive]
 #[derive(Debug, Clone)]
-pub struct GeoParquetV11Spec {
+pub struct GeoParquetSpec {
     /// Metadata representation (defaults to GeoParquet 1.1).
     pub mode: GeoParquetWriteMode,
     /// Edge interpolation (defaults to planar).
     pub edges: crate::geoparquet::Edges,
     /// Name of the primary geometry column (default `"geometry"`).
     pub primary_column: String,
-    /// Geometry types written to `geometry_types` (default `["Polygon"]`). Pass an empty vector to infer them from WKB.
+    /// Geometry types written to `geometry_types` (default empty: inferred from WKB).
     pub geometry_types: Vec<String>,
     /// Overall `[xmin, ymin, xmax, ymax]` bounds in the column's CRS, inferred when absent.
     pub bbox: Option<[f64; 4]>,
@@ -218,13 +397,13 @@ pub struct GeoParquetV11Spec {
 }
 
 #[cfg(feature = "geoparquet")]
-impl Default for GeoParquetV11Spec {
+impl Default for GeoParquetSpec {
     fn default() -> Self {
         Self {
             mode: GeoParquetWriteMode::default(),
             edges: Default::default(),
             primary_column: "geometry".to_string(),
-            geometry_types: vec!["Polygon".to_string()],
+            geometry_types: Vec::new(),
             bbox: None,
             bbox_column: Some("bbox".to_string()),
             crs: crate::geoparquet::GeoCrsState::DefaultCrs84,
@@ -233,9 +412,71 @@ impl Default for GeoParquetV11Spec {
 }
 
 #[cfg(feature = "geoparquet")]
-impl GeoParquetV11Spec {
-    /// Serialize the GeoParquet v1.1 `"geo"` metadata JSON string.
-    pub fn to_json_string(&self) -> String {
+impl GeoParquetSpec {
+    /// Default GeoParquet specification (v1.1, planar edges, `"geometry"` column, WKB-inferred
+    /// types and bounds, `"bbox"` covering, default `OGC:CRS84`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set [`Self::mode`].
+    pub fn with_mode(mut self, mode: GeoParquetWriteMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Set [`Self::edges`].
+    pub fn with_edges(mut self, edges: crate::geoparquet::Edges) -> Self {
+        self.edges = edges;
+        self
+    }
+
+    /// Set [`Self::primary_column`].
+    pub fn with_primary_column(mut self, name: impl Into<String>) -> Self {
+        self.primary_column = name.into();
+        self
+    }
+
+    /// Set [`Self::geometry_types`]. Pass an empty iterator to infer from WKB.
+    pub fn with_geometry_types<S: Into<String>>(
+        mut self,
+        types: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.geometry_types = types.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set [`Self::bbox`] from a typed [`Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
+    pub fn with_bbox(mut self, bbox: impl Into<Bbox2D>) -> Self {
+        self.bbox = Some(bbox.into().to_xy_array());
+        self
+    }
+
+    /// Set [`Self::bbox_column`] to `Some(name)`.
+    pub fn with_bbox_column(mut self, name: impl Into<String>) -> Self {
+        self.bbox_column = Some(name.into());
+        self
+    }
+
+    /// Disable the covering bbox column (`self.bbox_column = None`).
+    pub fn without_bbox_column(mut self) -> Self {
+        self.bbox_column = None;
+        self
+    }
+
+    /// Set [`Self::crs`].
+    pub fn with_crs(mut self, crs: crate::geoparquet::GeoCrsState) -> Self {
+        self.crs = crs;
+        self
+    }
+
+    /// Serialize the GeoParquet `"geo"` footer metadata JSON string, or `None` for
+    /// [`GeoParquetWriteMode::Native2_0`] (which emits native Parquet metadata without a
+    /// `"geo"` JSON key).
+    pub fn to_json_string(&self) -> Option<String> {
+        if self.mode == GeoParquetWriteMode::Native2_0 {
+            return None;
+        }
         use crate::geoparquet::GeoCrsState;
         use serde_json::{Value, json};
 
@@ -273,12 +514,14 @@ impl GeoParquetV11Spec {
         }
         let mut cols = serde_json::Map::new();
         cols.insert(self.primary_column.clone(), Value::Object(col));
-        json!({
-            "version": "1.1.0",
-            "primary_column": self.primary_column,
-            "columns": Value::Object(cols),
-        })
-        .to_string()
+        Some(
+            json!({
+                "version": "1.1.0",
+                "primary_column": self.primary_column,
+                "columns": Value::Object(cols),
+            })
+            .to_string(),
+        )
     }
 }
 
@@ -293,12 +536,19 @@ pub use crate::wkb::{
 /// For non-planar curves and surfaces, the writer uses full geographic XY bounds:
 /// geodesic edges can extend beyond the extrema of their vertices.
 #[cfg(feature = "geoparquet")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geoparquet")))]
 pub fn write_geoparquet(
     columns: &[Column],
-    geo: &GeoParquetV11Spec,
-    mut options: WriterOptions,
+    geo: &GeoParquetSpec,
+    options: &WriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
     use crate::wkb::{WkbSummary, wkb_row_summary};
+    if options.row_group_size == 0 {
+        return Err(ParquetError::invalid(
+            "WriterOptions::row_group_size must be > 0".into(),
+        ));
+    }
+    let mut options = options.clone();
     let mut geo = geo.clone();
     let find_column = |name: &str| columns.iter().position(|c| c.name == name);
     let primary = find_column(&geo.primary_column).ok_or_else(|| {
@@ -326,7 +576,7 @@ pub fn write_geoparquet(
     let native = geo.mode != GeoParquetWriteMode::V1_1;
     let mut file = WkbSummary::default();
     let mut groups = Vec::new();
-    let size = options.row_group_size.get();
+    let size = options.row_group_size;
     for start in (0..values.len()).step_by(size) {
         let end = start.saturating_add(size).min(values.len());
         let mut group = WkbSummary::default();
@@ -356,7 +606,7 @@ pub fn write_geoparquet(
             }
             if let Some(rows) = &mut covering {
                 if let Some(b) = summary.bounds {
-                    rows.push([b.xmin, b.ymin, b.xmax, b.ymax]);
+                    rows.push(b.to_xy_array());
                 } else {
                     covering = None;
                     geo.bbox_column = None;
@@ -370,7 +620,7 @@ pub fn write_geoparquet(
         }
     }
     if geo.bbox.is_none() {
-        geo.bbox = file.bounds.map(|b| [b.xmin, b.ymin, b.xmax, b.ymax]);
+        geo.bbox = file.bounds.map(crate::GeoBoundingBox::to_xy_array);
     }
     if geo.geometry_types.is_empty() {
         geo.geometry_types = file
@@ -379,12 +629,13 @@ pub fn write_geoparquet(
             .map(|&code| geometry_type_name(code))
             .collect();
     }
-    if geo.mode == GeoParquetWriteMode::Native2_0 {
-        options.key_value_metadata.remove("geo");
-    } else {
-        options
-            .key_value_metadata
-            .insert("geo".into(), geo.to_json_string());
+    match geo.to_json_string() {
+        Some(json) => {
+            options.key_value_metadata.insert("geo".into(), json);
+        }
+        None => {
+            options.key_value_metadata.remove("geo");
+        }
     }
     let extra = geo
         .bbox_column
@@ -421,7 +672,7 @@ fn geometry_type_name(code: i32) -> String {
 }
 
 #[cfg(feature = "geoparquet")]
-fn native_annotation(geo: &GeoParquetV11Spec) -> LogicalType {
+fn native_annotation(geo: &GeoParquetSpec) -> LogicalType {
     use crate::{EdgeInterpolationAlgorithm as Algorithm, geoparquet::Edges};
     let crs = geo.crs.declared().map(|c| {
         c.raw()
@@ -526,6 +777,11 @@ fn write_columns(
     options: &WriterOptions,
     native: Option<&NativeColumn>,
 ) -> Result<Vec<u8>, ParquetError> {
+    if options.row_group_size == 0 {
+        return Err(ParquetError::invalid(
+            "WriterOptions::row_group_size must be > 0".into(),
+        ));
+    }
     let Some(first) = columns.first() else {
         return Err(ParquetError::invalid(
             "cannot write Parquet file with zero columns".into(),
@@ -587,7 +843,7 @@ fn write_columns(
     }
 
     let mut file = Vec::from(*PARQUET_MAGIC);
-    let rg_size = options.row_group_size.get();
+    let rg_size = options.row_group_size;
     let mut row_groups = Vec::new();
 
     if num_rows > 0 {

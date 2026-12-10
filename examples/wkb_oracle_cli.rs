@@ -54,7 +54,7 @@ fn decode(hex: &str) -> Result<Value, WkbDecodeError> {
         .collect::<Result<Vec<_>, WkbDecodeError>>()?;
     let summary = wkb_summary(&data)?;
     let mut counts = Counts::default();
-    let consumed = walk_wkb(&data, true, &mut counts)?;
+    let consumed = walk_wkb(&data, mini_parquet::wkb::WkbValidation::Strict, &mut counts)?;
     let b = summary.bounds;
     Ok(json!({
         "ok": true,

@@ -30,20 +30,17 @@
 //!
 //! ```
 //! # #[cfg(feature = "writer")] {
-//! use mini_parquet::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
-//! use mini_parquet::{DecodeOptions, ParquetFile, Unbounded};
+//! use mini_parquet::writer::{Column, WriterOptions, write_parquet};
+//! use mini_parquet::{DecodeOptions, ParquetFile};
 //!
-//! let cols = [Column::new("id", ColumnData::Int64(Values::Required(vec![1, 2])))];
-//! let bytes = write_parquet(&cols, &WriterOptions::default())?;
+//! let bytes = write_parquet(&[Column::int64("id", vec![1, 2])], &WriterOptions::default())?;
 //!
 //! let file = ParquetFile::from_slice(&bytes)?;
 //! assert_eq!(file.num_rows(), 2);
 //!
 //! let id = file.leaf_index(&["id"])?;
-//! let admitted = file.plan(0, &[id])?.admit(&Unbounded)?;
-//! let chunks: Vec<&[u8]> = admitted.ranges().map(|r| r.slice(&bytes).unwrap()).collect();
-//! let mut decoded = admitted.decode(&chunks, &DecodeOptions::default())?;
-//! let ids = decoded.take(id).unwrap().into_flat_i64()?;
+//! let mut decoded = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
+//! let ids = decoded.take_required(id)?.into_flat_i64()?;
 //! assert_eq!(ids, [Some(1), Some(2)]);
 //! # }
 //! # Ok::<(), mini_parquet::ParquetError>(())
@@ -55,8 +52,8 @@
 //! |---|---|---|
 //! | `snappy`, `gzip`, `zstd`, `brotli`, `lz4` | yes | that page codec (`lz4`: `LZ4_RAW` plus read-only legacy `LZ4`); without it, pages using it fail with [`Unsupported::FeatureDisabled`] |
 //! | `lzo` | no | read-only Hadoop-framed LZO1X (wire ID 3), implemented in safe Rust without additional dependencies |
-//! | `geoparquet` | yes | the `geoparquet` module (pulls in `serde_json`) |
-//! | `writer` | yes | the `writer` module |
+//! | `geoparquet` | yes | the `geoparquet` module (pulls in `serde_json`) and the `wkb` module |
+//! | `writer` | yes | the `writer` module and the `wkb` module (`wkb` is enabled whenever either `geoparquet` or `writer` is active) |
 
 mod codec;
 mod compact;
@@ -83,14 +80,15 @@ pub use encoding::{
 };
 pub use error::{ErrorKind, ParquetError, ReadError, Stage, Unsupported};
 pub use file::{
-    AdmittedRowGroup, DecodeOptions, DecodedRowGroup, FooterRequest, Open, ParquetFile,
-    RowGroupPlan,
+    AdmittedRowGroup, DecodeOptions, DecodedRowGroup, DecodedRowGroupIter, FooterRequest, Open,
+    ParquetFile, RowGroupPlan,
 };
 pub use memory::{BoundedPool, MemoryError, MemoryPool, MemoryReservation, Reservation, Unbounded};
 pub use metadata::{
-    Bounds, ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec,
-    EdgeInterpolationAlgorithm, Encoding, FileMetaData, GeoBoundingBox, GeospatialStatistics,
-    LeafColumn, LogicalType, PhysicalType, Repetition, RowGroupMetaData, SchemaElement, TimeUnit,
+    Bbox2D, Bounds, ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats,
+    CompressionCodec, DecimalParams, EdgeInterpolationAlgorithm, Encoding, FileMetaData,
+    GeoBoundingBox, GeospatialStatistics, LeafColumn, LogicalType, PhysicalType, Repetition,
+    RowGroupMetaData, SchemaElement, TemporalUnit, TimeUnit,
 };
 pub use range::ByteRange;
 

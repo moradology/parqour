@@ -31,6 +31,17 @@ jobs:
       - run: cargo test --no-default-features
       - run: cargo doc --no-deps --all-features
         env:
+          RUSTDOCFLAGS: -D warnings
+
+  docsrs:
+    name: docs.rs (nightly)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --no-deps --all-features
+        env:
           RUSTDOCFLAGS: "--cfg docsrs -D warnings"
 
   wasm:

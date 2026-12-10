@@ -1,6 +1,4 @@
-use super::{
-    WkbCoord, WkbCoordIter, WkbDecodeError, WkbDims, WkbKind, WkbVisitor, walk_wkb_inner,
-};
+use super::{WkbCoord, WkbCoordIter, WkbDecodeError, WkbDims, WkbKind, WkbVisitor, walk_wkb_inner};
 
 /// Finite axis-aligned coordinate bounds.
 pub type WkbBounds = crate::GeoBoundingBox;
