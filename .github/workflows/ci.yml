@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -11,11 +12,12 @@ env:
 
 jobs:
   ci:
+    if: matrix.os != 'ubuntu-24.04-arm' || github.event_name == 'workflow_dispatch'
     name: stable (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm]
+        os: [thales, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,7 +37,7 @@ jobs:
 
   docsrs:
     name: docs.rs (nightly)
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
@@ -46,7 +48,7 @@ jobs:
 
   wasm:
     name: wasm32-unknown-unknown
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -59,7 +61,7 @@ jobs:
 
   msrv:
     name: MSRV 1.88
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
@@ -69,7 +71,7 @@ jobs:
 
   package:
     name: package contents
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -80,7 +82,7 @@ jobs:
   semver:
     name: semver checks
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
         with:
