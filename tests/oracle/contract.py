@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
-DUMP = os.environ.get("MINI_PARQUET_DUMP") or (
+DUMP = os.environ.get("PARQOUR_DUMP") or (
     Path(__file__).resolve().parents[2] / "target/debug/examples/parquet_oracle_dump"
 )
 
@@ -23,7 +23,7 @@ def configure_dump():
     """Use a supplied executable or build the release example for this suite."""
     global DUMP
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dump-bin", type=Path, default=os.environ.get("MINI_PARQUET_DUMP"))
+    parser.add_argument("--dump-bin", type=Path, default=os.environ.get("PARQOUR_DUMP"))
     binary = parser.parse_args().dump_bin
     if binary is None:
         root = Path(__file__).resolve().parents[2]

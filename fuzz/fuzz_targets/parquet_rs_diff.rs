@@ -1,11 +1,11 @@
 //! Differential fuzzer between Apache `parquet-rs` (`parquet` crate) writer and
-//! `mini-parquet` reader:
+//! `parqour` reader:
 //!
 //! Writes multi-column, multi-page Parquet files using Apache
 //! `parquet::file::writer::SerializedFileWriter` across `PARQUET_1_0` and `PARQUET_2_0`
 //! (`DataPageV2`), all 6 codecs, dictionary encoding + forced dict-to-plain fallback, `PLAIN`,
 //! `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT`,
-//! optional nulls, and nested `LIST` (`repeated`), then reads with `mini-parquet` and asserts
+//! optional nulls, and nested `LIST` (`repeated`), then reads with `parqour` and asserts
 //! 100% bit-exact agreement.
 #![no_main]
 
@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::{DecodeOptions, ParquetFile, TypedValues};
-use mini_parquet_fuzz::assert_decoded_invariants;
+use parqour::{DecodeOptions, ParquetFile, TypedValues};
+use parqour_fuzz::assert_decoded_invariants;
 use parquet::basic::{Compression, Encoding as PqEncoding};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::ByteArray as PqByteArray;
@@ -251,12 +251,12 @@ fn run_direction_a(inp: &DiffInput) {
     }
     writer.close().unwrap();
 
-    // Decode with mini-parquet and verify bit-exact match on every single column!
-    let pf = ParquetFile::from_slice(&buf).expect("mini-parquet must open parquet-rs file");
+    // Decode with parqour and verify bit-exact match on every single column!
+    let pf = ParquetFile::from_slice(&buf).expect("parqour must open parquet-rs file");
     assert_eq!(pf.num_rows(), n as u64);
     let mut rg = pf
         .decode_slice(0, &[0, 1, 2, 3, 4, 5], &buf, &DecodeOptions::default())
-        .expect("mini-parquet must decode parquet-rs file");
+        .expect("parqour must decode parquet-rs file");
 
     for leaf_idx in 0..6 {
         let col = rg.take_required(leaf_idx).unwrap();
@@ -284,7 +284,7 @@ fn run_direction_a(inp: &DiffInput) {
                 assert_eq!(got, opt_bin);
             }
             5 => {
-                // Reconstruct nested lists from mini-parquet's rep/def/values and compare!
+                // Reconstruct nested lists from parqour's rep/def/values and compare!
                 let reps = col.levels().rep_levels().unwrap();
                 let defs = col.levels().def_levels().unwrap();
                 let TypedValues::Int32(vals) = col.values() else {

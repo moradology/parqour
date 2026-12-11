@@ -12,10 +12,10 @@ use std::future::ready;
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::{
+use parqour::{
     BoundedPool, ByteRange, DecodeOptions, ErrorKind, FileMetaData, Open, ParquetFile, ReadError,
 };
-use mini_parquet_fuzz::{assert_decoded_invariants, block_on};
+use parqour_fuzz::{assert_decoded_invariants, block_on};
 
 #[derive(Arbitrary, Debug, Clone, Copy)]
 enum ResponseMode {

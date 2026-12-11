@@ -7,7 +7,7 @@ use std::ops::Range;
 /// type is `Copy`, and it converts losslessly to `Range<u64>`.
 ///
 /// ```
-/// use mini_parquet::ByteRange;
+/// use parqour::ByteRange;
 ///
 /// let range = ByteRange::from_offset_len(16, 32).unwrap();
 /// assert_eq!((range.start(), range.end(), range.len()), (16, 48, 32));

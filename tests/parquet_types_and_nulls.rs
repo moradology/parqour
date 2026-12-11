@@ -16,11 +16,11 @@ mod common;
 
 use common::decode_path;
 use common::pages::{encode_uleb128, encode_v1_def_levels, encode_zigzag_i64, wrap_data_page_v1};
-use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 use common::decode_leaves;
 use common::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
-use mini_parquet::ParquetFile;
+use parqour::ParquetFile;
 
 // ---------------------------------------------------------------------------
 // Low-level Parquet spec helpers for encodings/logical types not emitted by
@@ -224,7 +224,7 @@ fn wide_int64_above_2_53_preserves_bit_exact_values_and_stats() {
 #[cfg(feature = "snappy")]
 #[test]
 fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
-    use mini_parquet::{ColumnOrder, LogicalType, ParquetFile};
+    use parqour::{ColumnOrder, LogicalType, ParquetFile};
 
     let u64_vals: [Option<u64>; 6] = [
         Some(0),
@@ -316,7 +316,7 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
 #[cfg(feature = "snappy")]
 #[test]
 fn nullable_columns_interleaved_all_null_and_non_null_across_row_groups() {
-    use mini_parquet::Bounds;
+    use parqour::Bounds;
 
     // 3 row groups of 4 rows each (12 total rows):
     //   RG 0: interleaved nulls [Some, None, Some, None]
@@ -888,7 +888,7 @@ fn delta_binary_packed_and_rle_bool_and_datapage_v2_roundtrip() {
 #[cfg(feature = "snappy")]
 #[test]
 fn typed_column_conversions_enforce_type_and_utf8_validity() {
-    use mini_parquet::{ErrorKind, ParquetError, Stage, TypedValues};
+    use parqour::{ErrorKind, ParquetError, Stage, TypedValues};
 
     let cols = [
         Column::new("i64_col", ColumnData::Int64(Values::Required(vec![7, 8]))),

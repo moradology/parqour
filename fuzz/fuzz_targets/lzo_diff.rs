@@ -1,4 +1,4 @@
-//! Differential fuzzer for `mini-parquet`'s pure-Rust Hadoop LZO1X decoder against
+//! Differential fuzzer for `parqour`'s pure-Rust Hadoop LZO1X decoder against
 //! `lzokay-native`.
 //!
 //! Mode 0: arbitrary raw LZO1X block wrapped in a single-block Hadoop frame and decoded via
@@ -12,11 +12,11 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::{
+use parqour::{
     CompressionCodec, DecodeOptions, Encoding, ParquetFile, PhysicalType, Repetition, TypedValues,
 };
-use mini_parquet_fuzz::fixture::{FixtureChunk, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder};
-use mini_parquet_fuzz::pages::wrap_data_page_v1;
+use parqour_fuzz::fixture::{FixtureChunk, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder};
+use parqour_fuzz::pages::wrap_data_page_v1;
 
 const MAX_EXPECTED: usize = 65_536;
 
@@ -104,7 +104,7 @@ fuzz_target!(|data: &[u8]| {
             (Ok(got), Ok(want)) => {
                 assert!(
                     consumed_all,
-                    "mini-parquet LZO accepted block with trailing bytes after EOF: pos={} len={} block={block:?}",
+                    "parqour LZO accepted block with trailing bytes after EOF: pos={} len={} block={block:?}",
                     cursor.position(),
                     block.len()
                 );
@@ -119,7 +119,7 @@ fuzz_target!(|data: &[u8]| {
             }
             (Ok(got), Err(e)) => {
                 panic!(
-                    "mini-parquet LZO accepted ({} bytes) input that lzokay-native rejected ({e:?}): expected={expected_len}, block={block:?}",
+                    "parqour LZO accepted ({} bytes) input that lzokay-native rejected ({e:?}): expected={expected_len}, block={block:?}",
                     got.len()
                 );
             }
@@ -129,7 +129,7 @@ fuzz_target!(|data: &[u8]| {
                     && block.ends_with(&[17, 0, 0]) =>
             {
                 panic!(
-                    "mini-parquet LZO rejected ({e}) strict-EOF input that lzokay-native decoded to exact expected_len={expected_len}: block={block:?}"
+                    "parqour LZO rejected ({e}) strict-EOF input that lzokay-native decoded to exact expected_len={expected_len}: block={block:?}"
                 );
             }
             (Err(_), Ok(_)) | (Err(_), Err(_)) => {}

@@ -1,5 +1,5 @@
 //! Source geometries and expected vertex order, independent of either WKB codec.
-use mini_parquet::wkb::{WkbCoord, WkbDims, WkbGeometry as G};
+use parqour::wkb::{WkbCoord, WkbDims, WkbGeometry as G};
 
 pub struct Case {
     pub name: String,

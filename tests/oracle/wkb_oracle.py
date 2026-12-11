@@ -173,7 +173,7 @@ def corpus(engines):
     rows = cli("--emit-corpus")
     expected_codes = {band + kind for band in (0, 1000, 2000, 3000) for kind in range(1, 8)}
     if {r["expected_types"][0] for r in rows if r["expected_coordinates"]} != expected_codes:
-        raise ValueError("incomplete mini-parquet corpus")
+        raise ValueError("incomplete parqour corpus")
     for row in rows:
         data = bytes.fromhex(row["hex"])
         truth = dict(bounds=row["expected_bounds"], z=row["expected_z"], m=row["expected_m"],
@@ -185,7 +185,7 @@ def corpus(engines):
             check(f"{name} {row['name']}", observed, truth)
             if name == "GEOS":
                 check(row["name"], {"srid": outer_srid(encoded)}, {"srid": row["srid"]})
-    print(f"{len(batch)} external payloads → mini-parquet; {len(rows)} mini-parquet payloads → "
+    print(f"{len(batch)} external payloads → parqour; {len(rows)} parqour payloads → "
           + ", ".join(engines))
 
 
@@ -202,7 +202,7 @@ def compare(value, engines):
     data = value if isinstance(value, bytes) else (batch[0][1] if batch else None)
     if data is not None:
         row, = cli("--decode-stdin", [data.hex()])
-        results["mini-parquet"] = row
+        results["parqour"] = row
     if results:
         fields = ("geospatial_types", "bounds", "z", "m", "vertices", "srid", "error")
         table = [["field", *results]]

@@ -1,5 +1,5 @@
 [package]
-name = "mini-parquet-fuzz"
+name = "parqour-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -14,7 +14,7 @@ geoparquet = []
 [dependencies]
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
-mini-parquet = { path = "..", features = ["lzo"] }
+parqour = { path = "..", features = ["lzo"] }
 serde_json = "1"
 lzokay-native = "0.2.1"
 wkb = "0.9.3"

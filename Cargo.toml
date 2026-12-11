@@ -1,10 +1,10 @@
 [package]
-name = "mini-parquet"
+name = "parqour"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-repository = "https://github.com/moradology/mini-parquet"
+repository = "https://github.com/moradology/parqour"
 description = "Minimal pure-Rust, sans-IO ranged Apache Parquet reader with GeoParquet bbox pruning; no arrow/parquet/thrift"
 readme = "README.md"
 keywords = ["parquet", "geoparquet", "ranged-read", "wasm", "gis"]

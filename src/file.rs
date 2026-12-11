@@ -1,7 +1,7 @@
 //! Opened Parquet file and the `plan -> admit -> decode` row-group chain.
 //!
 //! ```no_run
-//! use mini_parquet::{DecodeOptions, ParquetFile};
+//! use parqour::{DecodeOptions, ParquetFile};
 //!
 //! let bytes = std::fs::read("example.parquet").unwrap();
 //! let file = ParquetFile::from_slice(&bytes)?;
@@ -9,7 +9,7 @@
 //! let mut rg = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
 //! let ids = rg.take_required(id)?.into_flat_i64()?;
 //! println!("read {} rows", ids.len());
-//! # Ok::<(), mini_parquet::ParquetError>(())
+//! # Ok::<(), parqour::ParquetError>(())
 //! ```
 
 use std::fmt;

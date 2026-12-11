@@ -1,6 +1,6 @@
 //! Hand-built Parquet page encoders for encodings and layouts the writer does not emit.
 
-use mini_parquet::Encoding;
+use parqour::Encoding;
 
 use super::thrift::{CompactType, CompactWriter};
 

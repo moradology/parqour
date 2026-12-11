@@ -1,6 +1,6 @@
 //! Regression tests for PyArrow-generated empty row groups and zero-row-group files.
 
-use mini_parquet::{
+use parqour::{
     ByteRange, DecodeOptions, ErrorKind, Open, ParquetError, ParquetFile, Unbounded, Unsupported,
 };
 

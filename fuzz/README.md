@@ -1,4 +1,4 @@
-# mini-parquet fuzz targets
+# parqour fuzz targets
 
 Requires nightly and [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz).
 

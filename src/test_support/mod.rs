@@ -12,7 +12,7 @@ pub mod pages;
 pub mod thrift;
 pub mod writer;
 
-use mini_parquet::{
+use parqour::{
     DecodeOptions, DecodedColumn, DecodedRowGroup, ParquetError, ParquetFile, Unbounded,
 };
 

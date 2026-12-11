@@ -1,7 +1,7 @@
 //! Pure-Rust, zero-`unsafe`, bounds-checked ISO WKB / EWKB streaming decoder and LE encoders.
 //!
 //! ```
-//! use mini_parquet::wkb::{WkbDecodeError, WkbValidation, WkbVisitor, encode_wkb_point, walk_wkb, wkb_row_summary};
+//! use parqour::wkb::{WkbDecodeError, WkbValidation, WkbVisitor, encode_wkb_point, walk_wkb, wkb_row_summary};
 //!
 //! let bytes = encode_wkb_point(12.5, -34.25);
 //! let summary = wkb_row_summary(&bytes)?;

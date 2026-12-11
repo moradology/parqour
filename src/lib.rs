@@ -29,7 +29,7 @@
 //!    [`DecodedRowGroup`] of [`DecodedColumn`]s.
 //!
 //! ```no_run
-//! use mini_parquet::{DecodeOptions, ParquetFile};
+//! use parqour::{DecodeOptions, ParquetFile};
 //!
 //! let bytes = std::fs::read("example.parquet").unwrap();
 //! let file = ParquetFile::from_slice(&bytes)?;
@@ -38,7 +38,7 @@
 //! let mut decoded = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
 //! let ids = decoded.take_required(id)?.into_flat_i64()?;
 //! println!("read {} rows", ids.len());
-//! # Ok::<(), mini_parquet::ParquetError>(())
+//! # Ok::<(), parqour::ParquetError>(())
 //! ```
 //!
 //! # Features
@@ -95,7 +95,7 @@ pub mod limits {
 }
 
 #[cfg(test)]
-extern crate self as mini_parquet;
+extern crate self as parqour;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

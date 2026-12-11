@@ -9,7 +9,7 @@ use geo_types::{
     Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon, Point,
     Polygon,
 };
-use mini_parquet::wkb::*;
+use parqour::wkb::*;
 use wkb::Endianness;
 use wkb::writer::{WriteOptions, write_geometry};
 
@@ -38,7 +38,7 @@ impl WkbVisitor for Vertices {
 }
 
 #[test]
-fn georust_to_mini_parquet() {
+fn georust_to_parqour() {
     let a = [-179.125, -0.0];
     let b = [179.75, -4.5];
     let shell = vec![a, b, [5., 52.], a];
@@ -85,12 +85,7 @@ fn georust_to_mini_parquet() {
             write_geometry(&mut bytes, &geom, &WriteOptions { endianness }).unwrap();
             let mut vertices = Vertices::default();
             assert_eq!(
-                walk_wkb(
-                    &bytes,
-                    mini_parquet::wkb::WkbValidation::Strict,
-                    &mut vertices
-                )
-                .unwrap(),
+                walk_wkb(&bytes, parqour::wkb::WkbValidation::Strict, &mut vertices).unwrap(),
                 bytes.len()
             );
             assert_eq!(
@@ -201,7 +196,7 @@ fn check(bytes: &[u8], code: i32, srid: Option<u32>, expected: Bits, name: &str)
 }
 
 #[test]
-fn mini_parquet_to_georust() {
+fn parqour_to_georust() {
     for case in corpus::cases() {
         let bytes = encode_wkb(&case.geometry, case.dims, case.srid).unwrap();
         let expected = case

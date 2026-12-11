@@ -7,8 +7,8 @@
 //! geometry/geography annotations with per-row-group spatial statistics).
 //!
 //! ```
-//! use mini_parquet::writer::{Column, WriterOptions, write_parquet};
-//! use mini_parquet::{CompressionCodec, DecodeOptions, ParquetFile};
+//! use parqour::writer::{Column, WriterOptions, write_parquet};
+//! use parqour::{CompressionCodec, DecodeOptions, ParquetFile};
 //!
 //! let cols = [
 //!     Column::int64("id", vec![1, 2]),
@@ -22,13 +22,13 @@
 //! let id = file.leaf_index(&["id"])?;
 //! let mut rg = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
 //! assert_eq!(rg.take_required(id)?.into_flat_i64()?, [Some(1), Some(2)]);
-//! # Ok::<(), mini_parquet::ParquetError>(())
+//! # Ok::<(), parqour::ParquetError>(())
 //! ```
 
 use std::collections::BTreeMap;
 
 use super::thrift::{CompactType, CompactWriter};
-use mini_parquet::{
+use parqour::{
     Bbox2D, CompressionCodec, Encoding, LogicalType, ParquetError, PhysicalType, Repetition,
 };
 
@@ -382,7 +382,7 @@ pub struct GeoParquetSpec {
     /// Metadata representation (defaults to GeoParquet 1.1).
     pub mode: GeoParquetWriteMode,
     /// Edge interpolation (defaults to planar).
-    pub edges: mini_parquet::geoparquet::Edges,
+    pub edges: parqour::geoparquet::Edges,
     /// Name of the primary geometry column (default `"geometry"`).
     pub primary_column: String,
     /// Geometry types written to `geometry_types` (default empty: inferred from WKB).
@@ -398,7 +398,7 @@ pub struct GeoParquetSpec {
     /// [`GeoCrsState::DefaultCrs84`]: crate::geoparquet::GeoCrsState::DefaultCrs84
     /// [`GeoCrsState::Unknown`]: crate::geoparquet::GeoCrsState::Unknown
     /// [`GeoCrsState::Declared`]: crate::geoparquet::GeoCrsState::Declared
-    pub crs: mini_parquet::geoparquet::GeoCrsState,
+    pub crs: parqour::geoparquet::GeoCrsState,
 }
 
 #[cfg(feature = "geoparquet")]
@@ -411,7 +411,7 @@ impl Default for GeoParquetSpec {
             geometry_types: Vec::new(),
             bbox: None,
             bbox_column: Some("bbox".to_string()),
-            crs: mini_parquet::geoparquet::GeoCrsState::DefaultCrs84,
+            crs: parqour::geoparquet::GeoCrsState::DefaultCrs84,
         }
     }
 }
@@ -431,7 +431,7 @@ impl GeoParquetSpec {
     }
 
     /// Set [`Self::edges`].
-    pub fn with_edges(mut self, edges: mini_parquet::geoparquet::Edges) -> Self {
+    pub fn with_edges(mut self, edges: parqour::geoparquet::Edges) -> Self {
         self.edges = edges;
         self
     }
@@ -470,7 +470,7 @@ impl GeoParquetSpec {
     }
 
     /// Set [`Self::crs`].
-    pub fn with_crs(mut self, crs: mini_parquet::geoparquet::GeoCrsState) -> Self {
+    pub fn with_crs(mut self, crs: parqour::geoparquet::GeoCrsState) -> Self {
         self.crs = crs;
         self
     }
@@ -482,13 +482,13 @@ impl GeoParquetSpec {
         if self.mode == GeoParquetWriteMode::Native2_0 {
             return None;
         }
-        use mini_parquet::geoparquet::GeoCrsState;
+        use parqour::geoparquet::GeoCrsState;
         use serde_json::{Value, json};
 
         let mut col = serde_json::Map::new();
         col.insert("encoding".to_string(), Value::String("WKB".to_string()));
         col.insert("geometry_types".to_string(), json!(self.geometry_types));
-        if self.edges != mini_parquet::geoparquet::Edges::Planar {
+        if self.edges != parqour::geoparquet::Edges::Planar {
             // Legacy metadata only distinguishes planar and spherical edges.
             col.insert("edges".into(), json!("spherical"));
         }
@@ -531,7 +531,7 @@ impl GeoParquetSpec {
 }
 
 #[cfg(feature = "geoparquet")]
-pub use mini_parquet::wkb::{
+pub use parqour::wkb::{
     encode_wkb_bbox_polygon, encode_wkb_bbox_polygon_into, encode_wkb_multipolygon,
     encode_wkb_multipolygon_into, encode_wkb_point, encode_wkb_point_into, encode_wkb_polygon,
     encode_wkb_polygon_into,
@@ -548,7 +548,7 @@ pub fn write_geoparquet(
     geo: &GeoParquetSpec,
     options: &WriterOptions,
 ) -> Result<Vec<u8>, ParquetError> {
-    use mini_parquet::wkb::{WkbSummary, wkb_row_summary};
+    use parqour::wkb::{WkbSummary, wkb_row_summary};
     if options.row_group_size == 0 {
         return Err(ParquetError::InvalidInput(
             "WriterOptions::row_group_size must be > 0".into(),
@@ -603,7 +603,7 @@ pub fn write_geoparquet(
                     start + offset
                 ))
             })?;
-            if geo.edges != mini_parquet::geoparquet::Edges::Planar
+            if geo.edges != parqour::geoparquet::Edges::Planar
                 && !matches!(summary.iso_type_code % 1000, 1 | 4)
                 && let Some(b) = &mut summary.bounds
             {
@@ -629,7 +629,7 @@ pub fn write_geoparquet(
         }
     }
     if geo.bbox.is_none() {
-        geo.bbox = file.bounds.map(mini_parquet::GeoBoundingBox::to_xy_array);
+        geo.bbox = file.bounds.map(parqour::GeoBoundingBox::to_xy_array);
     }
     if geo.geometry_types.is_empty() {
         geo.geometry_types = file
@@ -682,7 +682,7 @@ fn geometry_type_name(code: i32) -> String {
 
 #[cfg(feature = "geoparquet")]
 fn native_annotation(geo: &GeoParquetSpec) -> LogicalType {
-    use mini_parquet::{EdgeInterpolationAlgorithm as Algorithm, geoparquet::Edges};
+    use parqour::{EdgeInterpolationAlgorithm as Algorithm, geoparquet::Edges};
     let crs = geo.crs.declared().map(|c| {
         c.raw()
             .as_str()
@@ -709,7 +709,7 @@ fn native_annotation(geo: &GeoParquetSpec) -> LogicalType {
 struct NativeColumn {
     column: usize,
     annotation: LogicalType,
-    groups: Vec<mini_parquet::wkb::WkbSummary>,
+    groups: Vec<parqour::wkb::WkbSummary>,
 }
 
 struct LeafSpec {
@@ -729,7 +729,7 @@ impl LeafSpec {
     }
 }
 
-fn write_geospatial_statistics(w: &mut CompactWriter, summary: &mini_parquet::wkb::WkbSummary) {
+fn write_geospatial_statistics(w: &mut CompactWriter, summary: &parqour::wkb::WkbSummary) {
     let mut last = 0;
     if let Some(b) = summary.bounds {
         w.write_field_hdr(&mut last, 1, CompactType::Struct);
@@ -930,7 +930,7 @@ fn data_page_v1_header(
     num_values: usize,
     encoding: Encoding,
 ) -> Result<Vec<u8>, ParquetError> {
-    use mini_parquet::limits::{MAX_PAGE_VALUES, MAX_UNCOMPRESSED_PAGE_BYTES};
+    use parqour::limits::{MAX_PAGE_VALUES, MAX_UNCOMPRESSED_PAGE_BYTES};
     if num_values > MAX_PAGE_VALUES {
         return Err(ParquetError::LimitExceeded(format!(
             "page holds {num_values} values, above the {MAX_PAGE_VALUES} cap; \
@@ -1403,7 +1403,7 @@ fn encode_file_metadata(
     }
 
     // Field 6: created_by
-    fmd.write_str_field(&mut fl, 6, "mini-parquet");
+    fmd.write_str_field(&mut fl, 6, "parqour");
 
     // Field 7: native geometry leaves have undefined order.
     fmd.write_field_hdr(&mut fl, 7, CompactType::List);

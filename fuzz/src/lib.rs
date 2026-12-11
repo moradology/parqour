@@ -1,4 +1,4 @@
-//! Shared helpers for the `mini-parquet` fuzz targets.
+//! Shared helpers for the `parqour` fuzz targets.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::future::Future;
@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
-use mini_parquet::{DecodedColumn, LeafColumn};
+use parqour::{DecodedColumn, LeafColumn};
 
 // Hand-built Parquet fixtures shared with the crate's own tests.
 #[path = "../../src/test_support/codecs.rs"]
@@ -98,7 +98,7 @@ pub fn assert_decoded_invariants(leaf: &LeafColumn, dc: &DecodedColumn, num_rows
         dc.values().len(),
         "non-null slots != decoded values"
     );
-    if let mini_parquet::TypedValues::ByteArray(values) = dc.values() {
+    if let parqour::TypedValues::ByteArray(values) = dc.values() {
         assert_eq!(values.offsets().first(), Some(&0));
         assert_eq!(values.offsets().len(), non_null + 1);
         assert!(values.offsets().windows(2).all(|w| w[0] <= w[1]));

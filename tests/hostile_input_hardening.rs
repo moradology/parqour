@@ -6,8 +6,8 @@ mod common;
 use common::block_on;
 use common::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
 use common::pages::{encode_uleb128, wrap_data_page_v1, wrap_footer};
-use mini_parquet::limits::MAX_ROW_GROUPS;
-use mini_parquet::{
+use parqour::limits::MAX_ROW_GROUPS;
+use parqour::{
     CompressionCodec, DecodedColumn, Encoding, ErrorKind, Levels, ParquetError, ParquetFile,
     PhysicalType, ReadError, Repetition, Stage, TypedValues,
 };
@@ -21,7 +21,7 @@ fn map_column(
     values: &[&str],
 ) -> Result<DecodedColumn, ParquetError> {
     DecodedColumn::new(
-        TypedValues::ByteArray(mini_parquet::ByteArrayBuffer::from_slices(values).unwrap()),
+        TypedValues::ByteArray(parqour::ByteArrayBuffer::from_slices(values).unwrap()),
         Levels::Repeated {
             max_def: 2,
             max_rep: 1,
@@ -272,8 +272,8 @@ fn cardinality_file(
 
 fn ranged_open(bytes: &[u8]) -> Result<ParquetFile, ParquetError> {
     match ParquetFile::open(&bytes[bytes.len() - 8..], bytes.len() as u64)? {
-        mini_parquet::Open::NeedFooter(req) => req.finish(req.range().slice(bytes).unwrap()),
-        mini_parquet::Open::Ready(file) => Ok(file),
+        parqour::Open::NeedFooter(req) => req.finish(req.range().slice(bytes).unwrap()),
+        parqour::Open::Ready(file) => Ok(file),
     }
 }
 

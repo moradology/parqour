@@ -2,14 +2,14 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use mini_parquet::{BoundedPool, MemoryPool};
+//! use parqour::{BoundedPool, MemoryPool};
 //!
 //! let pool = Arc::new(BoundedPool::new(1024));
 //! let guard = pool.try_reserve(256)?;
 //! assert_eq!(pool.live_bytes(), 256);
 //! drop(guard);
 //! assert_eq!(pool.live_bytes(), 0);
-//! # Ok::<(), mini_parquet::MemoryError>(())
+//! # Ok::<(), parqour::MemoryError>(())
 //! ```
 
 use std::fmt;

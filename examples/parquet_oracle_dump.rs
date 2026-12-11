@@ -4,7 +4,7 @@
 
 use std::{env, error::Error, fs, process::ExitCode};
 
-use mini_parquet::{
+use parqour::{
     DecodeOptions, LeafColumn, ParquetError, ParquetFile, TypedValues, Unbounded, Unsupported,
 };
 use serde_json::{Value, json};

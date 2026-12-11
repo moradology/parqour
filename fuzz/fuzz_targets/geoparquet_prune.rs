@@ -1,4 +1,4 @@
-//! Adversarial fuzzer for `mini_parquet::geoparquet`:
+//! Adversarial fuzzer for `parqour::geoparquet`:
 //!
 //! - Mode 0: hostile `"geo"` JSON metadata embedded in a Parquet footer, fed through
 //!   `parse_geo_metadata`, `validate_geo_schema`, `GeoParquetSpatialIndex::from_meta`,
@@ -13,17 +13,17 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::geoparquet::{
+use parqour::geoparquet::{
     Edges, GeoParquetSpatialIndex, SpatialBoundEvidence, aggregate_spatial_bounds,
     parse_geo_metadata, validate_geo_schema,
 };
-use mini_parquet::wkb::encode_wkb_point;
-use mini_parquet_fuzz::writer::{
+use parqour::wkb::encode_wkb_point;
+use parqour_fuzz::writer::{
     Column, GeoParquetSpec, GeoParquetWriteMode, WriterOptions, write_geoparquet,
 };
-use mini_parquet::{Bbox2D, CompressionCodec, Encoding, ParquetFile, PhysicalType, Repetition};
-use mini_parquet_fuzz::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
-use mini_parquet_fuzz::pages::wrap_data_page_v1;
+use parqour::{Bbox2D, CompressionCodec, Encoding, ParquetFile, PhysicalType, Repetition};
+use parqour_fuzz::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+use parqour_fuzz::pages::wrap_data_page_v1;
 
 fn point_in_planar(x: f64, y: f64, q: Bbox2D) -> bool {
     x.is_finite()

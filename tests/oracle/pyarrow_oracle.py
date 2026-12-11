@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Differential oracle: mini-parquet's reader vs. PyArrow (Apache Arrow C++ parquet).
+"""Differential oracle: parqour's reader vs. PyArrow (Apache Arrow C++ parquet).
 
 PyArrow writes a matrix of files (codec x data-page version x encoding x nulls x
 multiple row groups x nested struct). Each file is read back by PyArrow (ground truth)
-and by `examples/parquet_oracle_dump` (mini-parquet); decoded values and null validity
+and by `examples/parquet_oracle_dump` (parqour); decoded values and null validity
 must match exactly.
 
 Run:  uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py

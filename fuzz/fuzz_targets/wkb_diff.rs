@@ -1,4 +1,4 @@
-//! Differential fuzzer for `mini_parquet::wkb` (`walk_wkb`, `wkb_row_summary`, `wkb_summary`,
+//! Differential fuzzer for `parqour::wkb` (`walk_wkb`, `wkb_row_summary`, `wkb_summary`,
 //! and LE encoders) against the `wkb 0.9.3` reference crate.
 //!
 //! Mode 0: raw bytes fed to `walk_wkb` (Strict + AllowTrailingBytes + Lenient), `wkb_row_summary`,
@@ -15,7 +15,7 @@ use geo_traits::{
     MultiLineStringTrait, MultiPointTrait, MultiPolygonTrait, PointTrait, PolygonTrait,
 };
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::wkb::{
+use parqour::wkb::{
     WkbCoordIter, WkbDecodeError, WkbDims, WkbKind, WkbValidation, WkbVisitor, encode_wkb_point,
     encode_wkb_multipolygon, encode_wkb_polygon, walk_wkb, wkb_row_summary, wkb_summary,
 };

@@ -9,7 +9,7 @@
 
 use std::{env, error::Error, fs, process::ExitCode};
 
-use mini_parquet::{
+use parqour::{
     DecodeOptions, ParquetFile, TypedValues, Unbounded,
     geoparquet::{GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence},
     wkb::wkb_summary,

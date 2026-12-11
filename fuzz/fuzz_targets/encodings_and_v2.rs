@@ -1,4 +1,4 @@
-//! Structured + adversarial fuzzer for `mini-parquet` encodings, `DataPageV2`, all 8 physical
+//! Structured + adversarial fuzzer for `parqour` encodings, `DataPageV2`, all 8 physical
 //! types, all compression codecs (including `blosc_decode::zstd`), `RLE_DICTIONARY` fast paths
 //! (with multi-page dict-to-PLAIN fallback), `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`,
 //! `BYTE_STREAM_SPLIT`, `RLE` booleans, and `Admission::charge_plain_excess`.
@@ -8,15 +8,15 @@ use std::io::Write;
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::{
+use parqour::{
     BoundedPool, CompressionCodec, DecodeOptions, Encoding, ParquetFile, PhysicalType, Repetition,
     TypedValues, Unbounded,
 };
-use mini_parquet_fuzz::assert_decoded_invariants;
-use mini_parquet_fuzz::fixture::{
+use parqour_fuzz::assert_decoded_invariants;
+use parqour_fuzz::fixture::{
     FixtureChunk, FixtureLogicalType, FixtureSchema, ParquetFixtureBuilder,
 };
-use mini_parquet_fuzz::pages::{
+use parqour_fuzz::pages::{
     encode_rle_bits, encode_uleb128, encode_zigzag_i64, wrap_data_page_v1, wrap_data_page_v2,
     wrap_dict_page,
 };

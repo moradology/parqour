@@ -1,8 +1,8 @@
 //! GeoParquet legacy and native metadata parser and row-group bbox pruning helpers.
 //!
 //! ```no_run
-//! use mini_parquet::geoparquet::GeoParquetSpatialIndex;
-//! use mini_parquet::{Bbox2D, ParquetFile};
+//! use parqour::geoparquet::GeoParquetSpatialIndex;
+//! use parqour::{Bbox2D, ParquetFile};
 //!
 //! let bytes = std::fs::read("example.parquet").unwrap();
 //! let file = ParquetFile::from_slice(&bytes)?;
@@ -13,7 +13,7 @@
 //!         println!("row group {rg} may intersect query");
 //!     }
 //! }
-//! # Ok::<(), mini_parquet::ParquetError>(())
+//! # Ok::<(), parqour::ParquetError>(())
 //! ```
 
 use std::collections::HashMap;

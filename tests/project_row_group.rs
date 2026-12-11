@@ -4,8 +4,8 @@
 mod common;
 
 use common::block_on;
-use mini_parquet::{ByteRange, ParquetError, ReadError, Stage};
-use mini_parquet::{
+use parqour::{ByteRange, ParquetError, ReadError, Stage};
+use parqour::{
     DecodeOptions, DecodedColumn, ErrorKind, Levels, ParquetFile, TypedValues, Unbounded,
 };
 
@@ -154,7 +154,7 @@ fn scalar_conversions_reject_repeated_schema_even_when_all_observed_rep_levels_a
             .is_err()
     );
     let str_col = col(TypedValues::ByteArray(
-        mini_parquet::ByteArrayBuffer::from_slices([b"a", b"b"]).unwrap(),
+        parqour::ByteArrayBuffer::from_slices([b"a", b"b"]).unwrap(),
     ));
     assert!(str_col.clone().into_flat_strings().is_err());
     assert!(str_col.into_flat_bytes().is_err());
@@ -268,12 +268,12 @@ fn open_rejects_chunks_whose_path_disagrees_with_the_schema_leaf() {
 }
 
 fn mixed_fixture(
-    pt: mini_parquet::PhysicalType,
-    codec: mini_parquet::CompressionCodec,
-    encoding: mini_parquet::Encoding,
+    pt: parqour::PhysicalType,
+    codec: parqour::CompressionCodec,
+    encoding: parqour::Encoding,
 ) -> common::fixture::ParquetFixtureBuilder {
     use common::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
-    use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition::Required};
+    use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition::Required};
     let mut builder = ParquetFixtureBuilder::new();
     builder.set_schema(vec![
         FixtureSchema::group("schema", Required, 2),
@@ -326,7 +326,7 @@ fn mixed_fixture(
 
 #[test]
 fn unsupported_wire_ids_are_local_to_the_selected_leaf_or_page() {
-    use mini_parquet::{
+    use parqour::{
         CompressionCodec as C, Encoding as E, ParquetError, PhysicalType as P, Unsupported as U,
     };
     for (pt, codec, enc, expected) in [
@@ -376,7 +376,7 @@ fn unsupported_wire_ids_are_local_to_the_selected_leaf_or_page() {
 #[cfg(feature = "lzo")]
 #[test]
 fn projects_hadoop_lzo_page() {
-    use mini_parquet::{CompressionCodec, Encoding, PhysicalType};
+    use parqour::{CompressionCodec, Encoding, PhysicalType};
     let (bytes, _) =
         mixed_fixture(PhysicalType::Int32, CompressionCodec::Lzo, Encoding::Plain).finish();
     let file = ParquetFile::from_slice(&bytes).unwrap();
@@ -395,7 +395,7 @@ fn projects_hadoop_lzo_page() {
 
 #[test]
 fn opaque_footer_metadata_preserves_bytes_and_integer_projection() {
-    use mini_parquet::{CompressionCodec, Encoding, PhysicalType};
+    use parqour::{CompressionCodec, Encoding, PhysicalType};
     let mut builder = mixed_fixture(
         PhysicalType::Int32,
         CompressionCodec::Uncompressed,
@@ -426,9 +426,9 @@ fn opaque_footer_metadata_preserves_bytes_and_integer_projection() {
     );
     #[cfg(feature = "geoparquet")]
     {
-        let err = mini_parquet::geoparquet::parse_geo_metadata(meta).unwrap_err();
+        let err = parqour::geoparquet::parse_geo_metadata(meta).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Corrupt);
-        assert_eq!(err.stage(), Some(mini_parquet::Stage::GeoMetadata));
+        assert_eq!(err.stage(), Some(parqour::Stage::GeoMetadata));
         assert!(err.to_string().contains("UTF-8"), "{err}");
     }
 }
@@ -438,7 +438,7 @@ mod repeated_strings {
     use Repetition::{Optional, Repeated, Required};
     use common::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
     use common::pages::wrap_data_page_v1;
-    use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+    use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
     fn container(name: &str, rep: Repetition, converted_type: i32) -> FixtureSchema {
         FixtureSchema::Group {
@@ -600,7 +600,7 @@ mod repeated_strings {
     fn manually_assembled_column_needs_a_threshold_only_for_ambiguous_slots() {
         let manual = |def| {
             DecodedColumn::new(
-                TypedValues::ByteArray(mini_parquet::ByteArrayBuffer::from_slices([b"a"]).unwrap()),
+                TypedValues::ByteArray(parqour::ByteArrayBuffer::from_slices([b"a"]).unwrap()),
                 Levels::Repeated {
                     max_def: 2,
                     max_rep: 1,

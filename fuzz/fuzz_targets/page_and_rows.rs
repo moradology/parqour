@@ -15,15 +15,15 @@
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use mini_parquet::limits::MAX_SCHEMA_PATH_BYTES;
-use mini_parquet::{
+use parqour::limits::MAX_SCHEMA_PATH_BYTES;
+use parqour::{
     BoundedPool, CompressionCodec, DecodeOptions, DecodedColumn, Encoding, ParquetFile,
     PhysicalType, Repetition, TypedValues, Unbounded,
 };
-use mini_parquet_fuzz::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
-use mini_parquet_fuzz::pages::{wrap_data_page_v1, wrap_footer};
-use mini_parquet_fuzz::thrift::{CompactType, CompactWriter};
-use mini_parquet_fuzz::{CountingAlloc, assert_decoded_invariants, measure_peak_growth};
+use parqour_fuzz::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+use parqour_fuzz::pages::{wrap_data_page_v1, wrap_footer};
+use parqour_fuzz::thrift::{CompactType, CompactWriter};
+use parqour_fuzz::{CountingAlloc, assert_decoded_invariants, measure_peak_growth};
 
 #[global_allocator]
 static ALLOC: CountingAlloc = CountingAlloc;
@@ -541,7 +541,7 @@ fuzz_target!(|input: Input| {
             if consistent {
                 assert_eq!(
                     e.kind(),
-                    mini_parquet::ErrorKind::LimitExceeded,
+                    parqour::ErrorKind::LimitExceeded,
                     "well-formed bounded decode failed for a non-memory reason: {e}"
                 );
             }

@@ -20,8 +20,8 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: cargo build --release --all-features --example parquet_oracle_dump --example geo_oracle_probe
       - run: |
-          echo "MINI_PARQUET_DUMP=$PWD/target/release/examples/parquet_oracle_dump" >> "$GITHUB_ENV"
-          echo "MINI_PARQUET_GEO_PROBE=$PWD/target/release/examples/geo_oracle_probe" >> "$GITHUB_ENV"
+          echo "PARQOUR_DUMP=$PWD/target/release/examples/parquet_oracle_dump" >> "$GITHUB_ENV"
+          echo "PARQOUR_GEO_PROBE=$PWD/target/release/examples/geo_oracle_probe" >> "$GITHUB_ENV"
       - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
       - name: Check out pinned Apache corpus
         run: |

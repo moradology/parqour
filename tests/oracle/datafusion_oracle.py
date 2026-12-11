@@ -8,7 +8,7 @@ For each file:
 1. the effective wire metadata is read back with `pyarrow.parquet.read_metadata` and the
    requested options are asserted to be in force (so the case really exercises what its
    name claims), and
-2. every leaf of every row group decoded by mini-parquet (`parquet_oracle_dump`) is compared
+2. every leaf of every row group decoded by parqour (`parquet_oracle_dump`) is compared
    to PyArrow ground truth through `contract.compare_file`.
 
 Run (after `cargo build --example parquet_oracle_dump`):

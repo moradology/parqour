@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""End-to-end GeoParquet oracle: GeoPandas / GDAL writers vs mini-parquet's spatial pruning.
+"""End-to-end GeoParquet oracle: GeoPandas / GDAL writers vs parqour's spatial pruning.
 
 Real GeoPandas `to_parquet` files (and GDAL `ogr2ogr` output when `ogr2ogr` is on PATH) are
 opened by `examples/geo_oracle_probe`. For every file and geometry column:
 
 * the reported GeoParquet metadata (primary column, CRS state, encoding, geometry types,
   covering bbox) is checked against what the writer was asked to produce;
-* every WKB value's envelope decoded by mini-parquet equals Shapely's bounds;
+* every WKB value's envelope decoded by parqour equals Shapely's bounds;
 * every row-group bound is sound (contains all member geometries; "empty" only when no
   non-empty geometry exists);
-* for many query boxes, the row groups pruned by mini-parquet are compared with a full
+* for many query boxes, the row groups pruned by parqour are compared with a full
   external Shapely scan: a pruned row group containing any geometry that intersects the
   query is a false exclusion and fails the run.
 
@@ -32,7 +32,7 @@ import pyarrow.parquet as pq
 import shapely
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 
-PROBE = os.environ.get("MINI_PARQUET_GEO_PROBE") or (
+PROBE = os.environ.get("PARQOUR_GEO_PROBE") or (
     Path(__file__).resolve().parents[2] / "target/debug/examples/geo_oracle_probe"
 )
 ROWS_PER_GROUP = 40
@@ -177,7 +177,7 @@ class Suite:
 
 def check_column(path, column, series, geographic, rng, *, expect_wkb=True, expect_known=False,
                  expect_pruning=False, label=""):
-    """Compare mini-parquet's view of one geometry column against a Shapely scan."""
+    """Compare parqour's view of one geometry column against a Shapely scan."""
     slices = list(rg_slices(path))
     geoms = list(series)
     truth_env, truth_geoms = [], []

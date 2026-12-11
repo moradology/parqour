@@ -8,10 +8,10 @@ use common::writer::{
     Column, GeoParquetSpec, GeoParquetWriteMode as Mode, WriterOptions, encode_wkb_point,
     write_geoparquet,
 };
-use mini_parquet::geoparquet::{
+use parqour::geoparquet::{
     Edges, GeoCrs, GeoCrsState, GeoParquetSpatialIndex, SpatialBoundEvidence,
 };
-use mini_parquet::{
+use parqour::{
     Bounds, ColumnOrder, CompressionCodec, DecodeOptions, EdgeInterpolationAlgorithm as Algorithm,
     LogicalType, ParquetError, ParquetFile, Unbounded,
 };

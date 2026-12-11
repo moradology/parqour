@@ -1,6 +1,6 @@
 //! Minimal Thrift Parquet fixture builder for hand-crafted (including hostile) files.
 
-use mini_parquet::{CompressionCodec, Encoding, PhysicalType, Repetition};
+use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition};
 
 use super::thrift::{CompactType, CompactWriter};
 

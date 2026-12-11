@@ -6,7 +6,7 @@ mod common;
 
 #[test]
 fn geoparquet_default_unknown_and_declared_crs_are_distinct() {
-    use mini_parquet::geoparquet::{GeoCrsState, parse_geo_metadata};
+    use parqour::geoparquet::{GeoCrsState, parse_geo_metadata};
 
     let default_meta = parquet_metadata(&parquet_fixture(None));
     let default_geo = parse_geo_metadata(&default_meta).unwrap().unwrap();
@@ -32,8 +32,8 @@ fn geoparquet_default_unknown_and_declared_crs_are_distinct() {
 
 #[test]
 fn geoparquet_crs_state_handles_default_unknown_crs84_projected_and_invalid() {
-    use mini_parquet::geoparquet::parse_geo_metadata;
-    use mini_parquet::{ErrorKind, ParquetError, Stage};
+    use parqour::geoparquet::parse_geo_metadata;
+    use parqour::{ErrorKind, ParquetError, Stage};
 
     // Omitted CRS -> DefaultCrs84, treated as WGS84, no "crs" key written
     let default_meta = parquet_metadata(&parquet_fixture(None));
@@ -148,8 +148,8 @@ fn parquet_fixture(crs_json: Option<&str>) -> Vec<u8> {
     write_parquet(&cols, &options).unwrap()
 }
 
-fn parquet_metadata(file: &[u8]) -> mini_parquet::FileMetaData {
-    mini_parquet::ParquetFile::from_slice(file)
+fn parquet_metadata(file: &[u8]) -> parqour::FileMetaData {
+    parqour::ParquetFile::from_slice(file)
         .unwrap()
         .into_metadata()
 }

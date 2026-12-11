@@ -1,4 +1,4 @@
-# `mini-parquet`
+# `parqour`
 
 **A small, pure-Rust, sans-IO ranged Apache Parquet reader with no `arrow`, `parquet`, or `thrift` dependency tree.** Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
@@ -15,7 +15,7 @@ The crate does no I/O: you pass byte slices or a fetch closure and it tells you 
 Reading is one typestate chain: open the footer, **plan** a row group's leaf columns into checked byte ranges, **admit** the plan against a memory pool, then **decode** the fetched chunks (or use `ParquetFile::decode_slice` for in-memory files):
 
 ```rust,no_run
-use mini_parquet::{BoundedPool, DecodeOptions, Open, ParquetFile};
+use parqour::{BoundedPool, DecodeOptions, Open, ParquetFile};
 
 let bytes = std::fs::read("example.parquet").unwrap();
 let file_len = bytes.len() as u64;
@@ -39,7 +39,7 @@ let admitted = file.plan(0, &[id])?.admit(&pool)?;
 let chunks: Vec<&[u8]> = admitted.ranges().map(|r| r.slice(&bytes).unwrap()).collect();
 let mut row_group = admitted.decode(&chunks, &DecodeOptions::default())?;
 let _ids = row_group.take_required(id)?.into_flat_i64()?;
-# Ok::<(), mini_parquet::ParquetError>(())
+# Ok::<(), parqour::ParquetError>(())
 ```
 
 Errors are a structured, `#[non_exhaustive]` `ParquetError`; match on `err.kind()` (`Corrupt`, `Unsupported`, `NotFound`, `InvalidInput`, `LimitExceeded`, `Busy`, `Cancelled`) rather than on messages.

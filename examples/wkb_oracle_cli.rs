@@ -3,7 +3,7 @@
 #[path = "../tests/oracle/wkb_corpus.rs"]
 mod corpus;
 
-use mini_parquet::wkb::*;
+use parqour::wkb::*;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
@@ -54,7 +54,7 @@ fn decode(hex: &str) -> Result<Value, WkbDecodeError> {
         .collect::<Result<Vec<_>, WkbDecodeError>>()?;
     let summary = wkb_summary(&data)?;
     let mut counts = Counts::default();
-    let consumed = walk_wkb(&data, mini_parquet::wkb::WkbValidation::Strict, &mut counts)?;
+    let consumed = walk_wkb(&data, parqour::wkb::WkbValidation::Strict, &mut counts)?;
     let b = summary.bounds;
     Ok(json!({
         "ok": true,

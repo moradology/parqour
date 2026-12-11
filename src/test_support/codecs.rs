@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use mini_parquet::CompressionCodec;
+use parqour::CompressionCodec;
 
 /// Compress `raw` with `codec`.
 pub fn compress(raw: &[u8], codec: CompressionCodec) -> Vec<u8> {

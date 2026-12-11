@@ -50,7 +50,7 @@ def verify_fixture(path, reference, engine, writer):
     doc = compare_physical(path, reference)
     meta = pq.read_metadata(path)
     check(meta.created_by, writer, f"{path.name} upstream writer")
-    check(doc["created_by"], writer, f"{path.name} mini-parquet writer")
+    check(doc["created_by"], writer, f"{path.name} parqour writer")
     kv = meta.metadata or {}
     if engine.startswith("Spark"):
         check(b"org.apache.spark.sql.parquet.row.metadata" in kv, True, "Spark SQL schema")
