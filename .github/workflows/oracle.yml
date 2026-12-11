@@ -22,21 +22,21 @@ jobs:
       - run: |
           echo "PARQOUR_DUMP=$PWD/target/release/examples/parquet_oracle_dump" >> "$GITHUB_ENV"
           echo "PARQOUR_GEO_PROBE=$PWD/target/release/examples/geo_oracle_probe" >> "$GITHUB_ENV"
-      - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
+      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
       - name: Check out pinned Apache corpus
         run: |
           pin=$(python3 -c 'import json; print(json.load(open("tests/oracle/apache_corpus_manifest.json"))["commit"])')
           git init "$RUNNER_TEMP/parquet-testing"
           git -C "$RUNNER_TEMP/parquet-testing" fetch --depth=1 https://github.com/apache/parquet-testing.git "$pin"
           git -C "$RUNNER_TEMP/parquet-testing" checkout --detach "$pin"
-      - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/apache_corpus_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
-      - run: uv run --no-project --with pyarrow==26.0.1 python tests/oracle/hadoop_provenance_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
+      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/apache_corpus_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
+      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/hadoop_provenance_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
       - run: uv run --no-project --with shapely --with duckdb python tests/oracle/wkb_oracle.py
-      - run: uv run --no-project --with datafusion --with pyarrow python tests/oracle/datafusion_oracle.py
+      - run: uv run --no-project --with datafusion --with 'numpy>=2' --with pyarrow python tests/oracle/datafusion_oracle.py
       # GDAL's ogr2ogr (with the Parquet driver) is optional; geo_oracle.py exercises it when found.
       - run: |
           sudo apt-get update && sudo apt-get install -y gdal-bin || true
-          uv run --no-project --with geopandas --with pyarrow --with shapely python tests/oracle/geo_oracle.py
-      - run: uv run --no-project --with pyarrow==26.0.1 --with polars tests/oracle/polars_oracle.py
-      - run: uv run --no-project --with pyarrow==26.0.1 --with duckdb tests/oracle/duckdb_oracle.py
-      - run: uv run --no-project --with pyarrow==26.0.1 --with fastparquet --with 'pandas>=2,<3' tests/oracle/fastparquet_oracle.py
+          uv run --no-project --with geopandas --with 'numpy>=2' --with pyarrow --with shapely python tests/oracle/geo_oracle.py
+      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 --with polars tests/oracle/polars_oracle.py
+      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 --with duckdb tests/oracle/duckdb_oracle.py
+      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 --with fastparquet --with 'pandas>=2,<3' tests/oracle/fastparquet_oracle.py
