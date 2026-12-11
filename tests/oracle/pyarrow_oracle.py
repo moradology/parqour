@@ -6,7 +6,7 @@ multiple row groups x nested struct). Each file is read back by PyArrow (ground 
 and by `examples/parquet_oracle_dump` (parqour); decoded values and null validity
 must match exactly.
 
-Run:  uv run --no-project --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
+Run:  uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
 """
 import os
 import random

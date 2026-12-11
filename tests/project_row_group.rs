@@ -13,9 +13,7 @@ const REPEATED: &[u8] = include_bytes!("fixtures/repeated_projection.parquet");
 const LIST: &[&str] = &["values", "list", "element"];
 
 fn parquet_fixture() -> Vec<u8> {
-    use common::writer::{
-        Column, ColumnData, Values, WriterOptions, encode_wkb_point, write_parquet,
-    };
+    use common::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
 
     let cols = [
         Column::new(
@@ -23,8 +21,8 @@ fn parquet_fixture() -> Vec<u8> {
             ColumnData::Int32(Values::Optional(vec![Some(12), None, Some(19)])),
         ),
         Column::new(
-            "geometry",
-            ColumnData::Binary(Values::Required(vec![encode_wkb_point(1., 2.); 3])),
+            "payload",
+            ColumnData::Binary(Values::Required(vec![vec![1, 2, 3]; 3])),
         ),
     ];
     write_parquet(&cols, &WriterOptions::default()).unwrap()
@@ -34,12 +32,12 @@ fn parquet_fixture() -> Vec<u8> {
 fn plan_nullable_columns_by_path_from_an_opened_file() {
     let bytes = parquet_fixture();
     let file = ParquetFile::from_slice(&bytes).unwrap();
-    let geometry = file.leaf_index(&["geometry"]).unwrap();
+    let payload = file.leaf_index(&["payload"]).unwrap();
     let elevation = file.leaf_index(&["elevation"]).unwrap();
 
     // Leaves are deduplicated and decoded in schema order.
-    let plan = file.plan(0, &[geometry, elevation, geometry]).unwrap();
-    assert_eq!(plan.leaves().collect::<Vec<_>>(), vec![elevation, geometry]);
+    let plan = file.plan(0, &[payload, elevation, payload]).unwrap();
+    assert_eq!(plan.leaves().collect::<Vec<_>>(), vec![elevation, payload]);
 
     let mut rg = plan
         .admit(&Unbounded)

@@ -29,7 +29,7 @@ lz4 = ["dep:blosc-decode"]
 geoparquet = ["dep:serde_json"]
 
 [dependencies]
-blosc-decode = { git = "https://github.com/moradology/blosc-decode", rev = "e7fcff1", default-features = false, optional = true }
+blosc-decode = { version = "0.1", git = "https://github.com/moradology/blosc-decode", rev = "86eef47a172ae6d7da7d82faed42d5bdc1a47566", default-features = false, optional = true }
 brotli = { version = "8", default-features = false, features = ["std"], optional = true }
 serde_json = { version = "1", optional = true }
 snap = { version = "1", optional = true }

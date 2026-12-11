@@ -29,7 +29,8 @@ use std::collections::BTreeMap;
 
 use super::thrift::{CompactType, CompactWriter};
 use parqour::{
-    Bbox2D, CompressionCodec, Encoding, LogicalType, ParquetError, PhysicalType, Repetition,
+    Bbox2D, CompressionCodec, Encoding, GeospatialStatistics, LogicalType, ParquetError,
+    PhysicalType, Repetition,
 };
 
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
@@ -38,7 +39,7 @@ const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct WriterOptions {
-    /// Page compression codec (defaults to [`CompressionCodec::Snappy`]). A codec whose Cargo
+    /// Page compression codec (Snappy when enabled, uncompressed otherwise). A codec whose Cargo
     /// feature is disabled fails with [`crate::Unsupported::FeatureDisabled`]. `Zstd` always
     /// uses the pure-Rust encoder's fastest level. Hadoop LZO and legacy LZ4 are read-only.
     pub compression: CompressionCodec,
@@ -51,7 +52,11 @@ pub struct WriterOptions {
 impl Default for WriterOptions {
     fn default() -> Self {
         Self {
-            compression: CompressionCodec::Snappy,
+            compression: if cfg!(feature = "snappy") {
+                CompressionCodec::Snappy
+            } else {
+                CompressionCodec::Uncompressed
+            },
             row_group_size: 65_536,
             key_value_metadata: BTreeMap::new(),
         }
@@ -625,7 +630,10 @@ pub fn write_geoparquet(
         }
         file.merge(&group);
         if native {
-            groups.push(group);
+            groups.push(GeospatialStatistics {
+                bbox: group.bounds,
+                geospatial_types: group.geospatial_types,
+            });
         }
     }
     if geo.bbox.is_none() {
@@ -709,7 +717,7 @@ fn native_annotation(geo: &GeoParquetSpec) -> LogicalType {
 struct NativeColumn {
     column: usize,
     annotation: LogicalType,
-    groups: Vec<parqour::wkb::WkbSummary>,
+    groups: Vec<GeospatialStatistics>,
 }
 
 struct LeafSpec {
@@ -729,9 +737,9 @@ impl LeafSpec {
     }
 }
 
-fn write_geospatial_statistics(w: &mut CompactWriter, summary: &parqour::wkb::WkbSummary) {
+fn write_geospatial_statistics(w: &mut CompactWriter, summary: &GeospatialStatistics) {
     let mut last = 0;
-    if let Some(b) = summary.bounds {
+    if let Some(b) = summary.bbox {
         w.write_field_hdr(&mut last, 1, CompactType::Struct);
         let mut bb = 0;
         let axes = [
