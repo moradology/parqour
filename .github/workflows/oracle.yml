@@ -3,6 +3,7 @@ name: Differential oracle
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -22,21 +23,39 @@ jobs:
       - run: |
           echo "PARQOUR_DUMP=$PWD/target/release/examples/parquet_oracle_dump" >> "$GITHUB_ENV"
           echo "PARQOUR_GEO_PROBE=$PWD/target/release/examples/geo_oracle_probe" >> "$GITHUB_ENV"
-      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
+      - run: uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py
       - name: Check out pinned Apache corpus
         run: |
           pin=$(python3 -c 'import json; print(json.load(open("tests/oracle/apache_corpus_manifest.json"))["commit"])')
           git init "$RUNNER_TEMP/parquet-testing"
           git -C "$RUNNER_TEMP/parquet-testing" fetch --depth=1 https://github.com/apache/parquet-testing.git "$pin"
           git -C "$RUNNER_TEMP/parquet-testing" checkout --detach "$pin"
-      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/apache_corpus_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
-      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/hadoop_provenance_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
-      - run: uv run --no-project --with shapely --with duckdb python tests/oracle/wkb_oracle.py
-      - run: uv run --no-project --with datafusion --with 'numpy>=2' --with pyarrow python tests/oracle/datafusion_oracle.py
+      - run: uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 python tests/oracle/apache_corpus_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
+      - run: uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 python tests/oracle/hadoop_provenance_oracle.py --corpus-dir "$RUNNER_TEMP/parquet-testing"
+      - run: uv run --no-project --python 3.12 --with shapely==2.2.0 --with duckdb==2.0.1 python tests/oracle/wkb_oracle.py
+      - run: uv run --no-project --python 3.12 --with datafusion==55.0.0 --with numpy==2.5.5 --with pyarrow==26.0.1 python tests/oracle/datafusion_oracle.py
       # GDAL's ogr2ogr (with the Parquet driver) is optional; geo_oracle.py exercises it when found.
       - run: |
           sudo apt-get update && sudo apt-get install -y gdal-bin || true
-          uv run --no-project --with geopandas --with 'numpy>=2' --with pyarrow --with shapely python tests/oracle/geo_oracle.py
-      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 --with polars tests/oracle/polars_oracle.py
-      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 --with duckdb tests/oracle/duckdb_oracle.py
-      - run: uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 --with fastparquet --with 'pandas>=2,<3' tests/oracle/fastparquet_oracle.py
+          uv run --no-project --python 3.12 --with geopandas==1.2.1 --with numpy==2.5.5 --with pyarrow==26.0.1 --with shapely==2.2.0 python tests/oracle/geo_oracle.py
+      - run: uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 --with polars==2.2.0 tests/oracle/polars_oracle.py
+      - run: uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 --with duckdb==2.0.1 tests/oracle/duckdb_oracle.py
+      - run: uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 --with fastparquet==2026.11.0 --with pandas==2.3.3 tests/oracle/fastparquet_oracle.py
+  release-check:
+    name: Verify release candidate
+    needs: pyarrow
+    if: always() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Require a successful differential oracle on this revision
+        env:
+          RESULT: ${{ needs.pyarrow.result }}
+        run: test "$RESULT" = success
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify the registry package without publishing
+        run: cargo publish --dry-run
