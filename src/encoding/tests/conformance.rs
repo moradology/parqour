@@ -671,7 +671,23 @@ fn delta_trailing_bytes_int32_bounds_and_encoding_stage() {
         assert_eq!(err.stage(), Some(Stage::Encoding));
     }
 
-    for bad_min_delta in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1] {
+    // Exact i32-difference min_delta bounds (e.g. i32::MAX -> i32::MIN = -4294967295 as emitted by DuckDB)
+    // are accepted, while values outside [-u32::MAX, u32::MAX] are rejected.
+    let mut wrap_i32 = vec![0x80, 1, 4, 2];
+    encode_zigzag_i64(i64::from(i32::MAX), &mut wrap_i32);
+    encode_zigzag_i64(-i64::from(u32::MAX), &mut wrap_i32);
+    wrap_i32.extend_from_slice(&[0, 0, 0, 0]);
+    let col = decode_page(
+        spec(2, PhysicalType::Int32, Encoding::DeltaBinaryPacked),
+        &wrap_i32,
+    )
+    .unwrap();
+    assert_eq!(
+        col.into_flat_i32().unwrap(),
+        [Some(i32::MAX), Some(i32::MIN)]
+    );
+
+    for bad_min_delta in [i64::from(u32::MAX) + 1, -i64::from(u32::MAX) - 1] {
         let mut raw = vec![0x80, 1, 4, 2, 0];
         encode_zigzag_i64(bad_min_delta, &mut raw);
         raw.extend_from_slice(&[0, 0, 0, 0]);
@@ -679,18 +695,18 @@ fn delta_trailing_bytes_int32_bounds_and_encoding_stage() {
             spec(2, PhysicalType::Int32, Encoding::DeltaBinaryPacked),
             &raw,
         )
-        .expect_err("overflowing INT32 min_delta must fail");
+        .expect_err("out-of-range INT32 min_delta must fail");
         assert_eq!(err.stage(), Some(Stage::Encoding));
     }
 
-    for bad_bw in [33u8, 64] {
+    for bad_bw in [34u8, 64] {
         let mut raw = vec![0x80, 1, 4, 2, 0, 0, bad_bw, 0, 0, 0];
         raw.resize(raw.len() + (32usize * bad_bw as usize).div_ceil(8), 0);
         let err = decode_page(
             spec(2, PhysicalType::Int32, Encoding::DeltaBinaryPacked),
             &raw,
         )
-        .expect_err("INT32 bit width > 32 must fail");
+        .expect_err("INT32 bit width > 33 must fail");
         assert_eq!(err.stage(), Some(Stage::Encoding));
     }
 

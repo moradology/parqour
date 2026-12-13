@@ -2060,8 +2060,10 @@ fn decode_page_values(
                 let TypedValues::Int32(dst) = out else {
                     unreachable!();
                 };
+                // Unwrapped i64 delta encoders (e.g. DuckDB) can emit differences in [-u32::MAX, u32::MAX],
+                // whose range span 2 * u32::MAX = 2^33 - 2 requires up to 33 bits.
                 let consumed =
-                    decode_delta_binary_packed_into(src, non_null, 32, dst, |v| v as i32)?;
+                    decode_delta_binary_packed_into(src, non_null, 33, dst, |v| v as i32)?;
                 if consumed != src.len() {
                     return Err(ParquetError::encoding(format!(
                         "DELTA_BINARY_PACKED trailing bytes: consumed {consumed} of {} bytes",
@@ -2623,7 +2625,8 @@ fn decode_delta_binary_packed_into_inner<T>(
     let miniblocks_per_block = r.read_varint_u32()? as usize;
     let total_count = r.read_varint_u32()? as usize;
     let first_value = r.read_i64()?;
-    if max_bit_width <= 32 && i32::try_from(first_value).is_err() {
+    let is_int32 = max_bit_width <= 33;
+    if is_int32 && i32::try_from(first_value).is_err() {
         return Err(ParquetError::encoding(format!(
             "DELTA_BINARY_PACKED INT32 first_value {first_value} overflows i32"
         )));
@@ -2655,9 +2658,11 @@ fn decode_delta_binary_packed_into_inner<T>(
 
     while emitted < total_count {
         let min_delta = r.read_i64()?;
-        if max_bit_width <= 32 && i32::try_from(min_delta).is_err() {
+        // For INT32, real writers (e.g. DuckDB) may emit the exact unwrapped i64 difference
+        // between two i32 values: [i32::MIN - i32::MAX, i32::MAX - i32::MIN] = [-u32::MAX, u32::MAX].
+        if is_int32 && !(-i64::from(u32::MAX)..=i64::from(u32::MAX)).contains(&min_delta) {
             return Err(ParquetError::encoding(format!(
-                "DELTA_BINARY_PACKED INT32 min_delta {min_delta} overflows i32"
+                "DELTA_BINARY_PACKED INT32 min_delta {min_delta} out of i32 difference range"
             )));
         }
         let bws = r.read_bytes(miniblocks_per_block)?;
@@ -2693,7 +2698,7 @@ fn decode_delta_binary_packed_into_inner<T>(
                     delta = ((acc >> bit_off) as u64) & mask;
                 }
                 bit_pos += bw as usize;
-                prev = if max_bit_width <= 32 {
+                prev = if is_int32 {
                     i64::from(
                         (prev as i32)
                             .wrapping_add(min_delta as i32)
