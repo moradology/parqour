@@ -1313,9 +1313,9 @@ pub(crate) fn parse_footer_from_tail(
     let meta_len = u32::from_le_bytes(len_bytes) as usize;
     check_footer_len(meta_len)?;
     let needed_tail = meta_len + 8;
-    if (needed_tail as u64) > file_len {
+    if (needed_tail as u64).saturating_add(4) > file_len {
         return Err(ParquetError::footer(format!(
-            "Parquet footer length {needed_tail} exceeds file size {file_len}"
+            "Parquet footer length {meta_len} exceeds file size {file_len} after 4-byte PAR1 header"
         )));
     }
     if tail.len() < needed_tail {
