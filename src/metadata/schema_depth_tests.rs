@@ -116,3 +116,40 @@ fn rejects_schema_with_excess_or_negative_num_children() {
     let err = parse_file_metadata(&fmd_neg.buf).unwrap_err();
     assert!(matches!(err, ParquetError::Corrupt { .. }));
 }
+
+#[test]
+fn rejects_footer_overlapping_leading_par1_magic() {
+    // 20-byte file: 4-byte leading PAR1 (0..4) + at most 8 bytes metadata (4..12) + 8-byte trailer (12..20).
+    let make_tail = |meta_len: u32| -> [u8; 8] {
+        let mut tail = [0u8; 8];
+        tail[..4].copy_from_slice(&meta_len.to_le_bytes());
+        tail[4..8].copy_from_slice(PARQUET_MAGIC);
+        tail
+    };
+
+    // Exact maximum metadata length (8 bytes -> range 4..12) requests ByteRange(4..12).
+    match parse_footer_from_tail(&make_tail(8), 20).unwrap() {
+        FooterParse::NeedBytes(range) => {
+            assert_eq!(range.start(), 4);
+            assert_eq!(range.end(), 12);
+        }
+        FooterParse::Complete(_) => panic!("expected NeedBytes for 8-byte tail"),
+    }
+
+    // Any metadata length > file_len - 12 (e.g. 9..=12 on a 20-byte file) overlaps leading PAR1.
+    for meta_len in [9u32, 12u32, 13u32] {
+        let err = parse_footer_from_tail(&make_tail(meta_len), 20).unwrap_err();
+        assert!(
+            matches!(err, ParquetError::Corrupt { .. }),
+            "expected Corrupt for meta_len={meta_len} on 20-byte file, got {err:?}"
+        );
+    }
+
+    // Same rejection when the full 20-byte buffer is passed directly.
+    let mut full = Vec::with_capacity(20);
+    full.extend_from_slice(PARQUET_MAGIC);
+    full.extend_from_slice(&[0u8; 8]);
+    full.extend_from_slice(&make_tail(12));
+    let err = parse_footer_from_tail(&full, full.len() as u64).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
+}
