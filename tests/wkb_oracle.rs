@@ -237,7 +237,6 @@ fn convenience_encoders_to_georust() {
 /// incompatible `Multi*` children (e.g. `MultiPointZ (1004)` containing XY `Point (1)`,
 /// or XY `MultiPoint (4)` containing `PointZ (1001)`).
 #[test]
-#[ignore = "tracks #102: strict WKB accepts dimensionally incompatible Multi* children"]
 fn strict_wkb_rejects_dimensionally_incompatible_multi_children_102() {
     // Little-endian MultiPointZ (1004), 1 child: XY Point (1) at (1.0, 2.0)
     let mut mpz_with_xy = Vec::new();

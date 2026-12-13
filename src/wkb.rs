@@ -400,23 +400,25 @@ pub(crate) fn walk_wkb_inner(
 /// Validation strictness for [`walk_wkb`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum WkbValidation {
-    /// Enforce matching child geometry type tags inside `MultiPoint` / `MultiLineString` /
-    /// `MultiPolygon` AND reject trailing bytes after the geometry (matches [`wkb_summary`]).
+    /// Enforce matching child geometry type tags and coordinate dimensions inside
+    /// `MultiPoint` / `MultiLineString` / `MultiPolygon` AND reject trailing bytes after the
+    /// geometry (matches [`wkb_summary`]).
     #[default]
     Strict,
-    /// Enforce matching child geometry type tags, but allow trailing bytes after the geometry
-    /// (returning the exact number of bytes consumed).
+    /// Enforce matching child geometry type tags and coordinate dimensions, but allow trailing
+    /// bytes after the geometry (returning the exact number of bytes consumed).
     AllowTrailingBytes,
-    /// Relax child geometry type tags in `Multi*` collections and allow trailing bytes
-    /// (returning the exact number of bytes consumed).
+    /// Relax child geometry type tags and coordinate dimensions in `Multi*` collections and allow
+    /// trailing bytes (returning the exact number of bytes consumed).
     Lenient,
 }
 
 /// Walk one ISO WKB / EWKB geometry from `wkb`, invoking `visitor` for each element.
 ///
 /// Under [`WkbValidation::Strict`], children of `MultiPoint`, `MultiLineString`, and
-/// `MultiPolygon` must carry the matching WKB type tag and trailing bytes after the geometry
-/// are rejected with [`WkbDecodeError::Malformed`]. Returns the number of bytes consumed.
+/// `MultiPolygon` must carry the matching WKB type tag and coordinate dimensions, and trailing
+/// bytes after the geometry are rejected with [`WkbDecodeError::Malformed`]. Returns the number of
+/// bytes consumed.
 #[inline]
 pub fn walk_wkb(
     wkb: &[u8],
@@ -517,7 +519,7 @@ impl<'a> WkbCursor<'a> {
     fn walk_geometry(
         &mut self,
         visitor: &mut impl WkbVisitor,
-        expected_kind: Option<u32>,
+        expected_child: Option<(u32, WkbDims)>,
         depth: u8,
     ) -> Result<(), WkbDecodeError> {
         if depth > MAX_WKB_DEPTH {
@@ -557,12 +559,17 @@ impl<'a> WkbCursor<'a> {
             (false, true) => WkbDims::Xym,
             (true, true) => WkbDims::Xyzm,
         };
-        if let Some(expected) = expected_kind
-            && kind_code != expected
-        {
-            return Err(WkbDecodeError::Malformed(format!(
-                "unexpected child WKB geometry type {kind_code}, expected {expected}"
-            )));
+        if let Some((expected_kind, expected_dims)) = expected_child {
+            if kind_code != expected_kind {
+                return Err(WkbDecodeError::Malformed(format!(
+                    "unexpected child WKB geometry type {kind_code}, expected {expected_kind}"
+                )));
+            }
+            if dims != expected_dims {
+                return Err(WkbDecodeError::Malformed(format!(
+                    "unexpected child WKB coordinate dimensions {dims:?}, expected {expected_dims:?}"
+                )));
+            }
         }
         if has_srid {
             let srid = self.u32(little)?;
@@ -649,7 +656,7 @@ impl<'a> WkbCursor<'a> {
                 }
                 let child_expected = self
                     .enforce_child_kind
-                    .then(|| kind.expected_child_code())
+                    .then(|| kind.expected_child_code().map(|code| (code, dims)))
                     .flatten();
                 visitor.begin_collection(kind, n)?;
                 for _ in 0..n {
