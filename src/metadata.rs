@@ -543,7 +543,8 @@ pub struct LeafColumn {
     pub(crate) type_length: Option<i32>,
     pub(crate) max_def_level: u16,
     pub(crate) max_rep_level: u16,
-    pub(crate) repeated_def_level: Option<u16>,
+    /// Definition-level threshold for each repeated ancestor, indexed by `rep_level - 1`.
+    pub(crate) repeated_def_levels: Vec<u16>,
     pub(crate) converted_type: Option<i32>,
     pub(crate) decimal_params: Option<DecimalParams>,
     pub(crate) logical_type: Option<LogicalType>,
@@ -589,7 +590,7 @@ impl LeafColumn {
     /// Definition level at which the innermost repeated entry exists.
     #[inline]
     pub fn repeated_def_level(&self) -> Option<u16> {
-        self.repeated_def_level
+        self.repeated_def_levels.last().copied()
     }
 
     /// Returns `true` when this leaf has a repeated ancestor or is itself repeated.
@@ -2101,7 +2102,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
         remaining_children: usize,
         def_depth: u16,
         rep_depth: u16,
-        repeated_def_level: Option<u16>,
+        pushed_rep_def: bool,
         pushed_name: bool,
     }
 
@@ -2110,11 +2111,12 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
         remaining_children: root_children,
         def_depth: 0,
         rep_depth: 0,
-        repeated_def_level: None,
+        pushed_rep_def: false,
         pushed_name: false,
     });
     let mut idx = 1usize;
     let mut path: Vec<String> = Vec::new();
+    let mut repeated_def_levels: Vec<u16> = Vec::new();
     // Bytes of the current ancestor path (names + one `String` header per component).
     let mut path_bytes = 0usize;
     // Aggregate bytes charged across every materialized leaf path.
@@ -2124,7 +2126,11 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
     while let Some(top) = stack.last_mut() {
         if top.remaining_children == 0 {
             let pushed_name = top.pushed_name;
+            let pushed_rep_def = top.pushed_rep_def;
             stack.pop();
+            if pushed_rep_def {
+                repeated_def_levels.pop();
+            }
             if pushed_name && let Some(name) = path.pop() {
                 path_bytes -= name.len() + size_of::<String>();
             }
@@ -2133,7 +2139,6 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
         top.remaining_children -= 1;
         let parent_def = top.def_depth;
         let parent_rep = top.rep_depth;
-        let parent_entry = top.repeated_def_level;
 
         let depth = stack.len();
 
@@ -2160,11 +2165,7 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
             ),
         };
 
-        let repeated_def_level = if r > parent_rep {
-            Some(d)
-        } else {
-            parent_entry
-        };
+        let is_repeated_step = r > parent_rep;
         if let Some(n_kids) = elem.num_children
             && n_kids > 0
         {
@@ -2175,11 +2176,14 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
             }
             path_bytes += elem.name.len() + size_of::<String>();
             path.push(elem.name.clone());
+            if is_repeated_step {
+                repeated_def_levels.push(d);
+            }
             stack.push(SchemaFrame {
                 remaining_children: n_kids as usize,
                 def_depth: d,
                 rep_depth: r,
-                repeated_def_level,
+                pushed_rep_def: is_repeated_step,
                 pushed_name: true,
             });
         } else if let Some(ptype) = elem.physical_type {
@@ -2193,6 +2197,9 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                     ))
                 })?;
             path.push(elem.name.clone());
+            if is_repeated_step {
+                repeated_def_levels.push(d);
+            }
             let leaf_index = leaves.len();
             leaves.push(LeafColumn {
                 leaf_index,
@@ -2201,11 +2208,14 @@ fn build_leaves(schema: &[SchemaElement]) -> Result<Vec<LeafColumn>, ParquetErro
                 type_length: elem.type_length,
                 max_def_level: d,
                 max_rep_level: r,
-                repeated_def_level,
+                repeated_def_levels: repeated_def_levels.clone(),
                 converted_type: elem.converted_type,
                 decimal_params: elem.decimal_params(),
                 logical_type: elem.logical_type.clone(),
             });
+            if is_repeated_step {
+                repeated_def_levels.pop();
+            }
             path.pop();
         }
     }

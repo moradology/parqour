@@ -1,4 +1,6 @@
 use super::*;
+use crate::test_support::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
+use crate::test_support::pages::{encode_v1_def_levels, wrap_data_page_v1, wrap_dict_page};
 
 fn spec(rows: i32, physical_type: PhysicalType, encoding: Encoding) -> SinglePageSpec {
     SinglePageSpec {
@@ -730,4 +732,313 @@ fn delta_trailing_bytes_int32_bounds_and_encoding_stage() {
         .expect_err("truncated DELTA must fail");
         assert_eq!(err.stage(), Some(Stage::Encoding));
     }
+}
+
+#[test]
+fn all_null_page_validation_and_rle_repeat_bit_width() {
+    let all_null_def = encode_v1_def_levels(&[false, false]);
+    let opt_spec = |pt, encoding| SinglePageSpec {
+        repetition: Repetition::Optional,
+        ..spec(2, pt, encoding)
+    };
+
+    // Unsupported (encoding, physical_type) pairings fail even when all-null with empty payload.
+    for (pt, enc) in [
+        (PhysicalType::Int32, Encoding::Rle),
+        (PhysicalType::Int32, Encoding::DeltaByteArray),
+        (PhysicalType::Float, Encoding::DeltaByteArray),
+        (PhysicalType::Float, Encoding::DeltaBinaryPacked),
+        (PhysicalType::Int32, Encoding::DeltaLengthByteArray),
+    ] {
+        let err = decode_page(opt_spec(pt, enc), &all_null_def)
+            .expect_err("all-null page with unsupported encoding/type must fail");
+        assert_eq!(err.kind(), crate::ErrorKind::Unsupported, "{pt:?}/{enc:?}");
+    }
+
+    // Dictionary encodings without a dictionary page fail even when all-null with empty payload.
+    for enc in [Encoding::RleDictionary, Encoding::PlainDictionary] {
+        decode_page(opt_spec(PhysicalType::Int32, enc), &all_null_def)
+            .expect_err("all-null dictionary page without dictionary must fail");
+    }
+
+    // Non-empty corrupt payloads on all-null pages fail for RLE, DELTA_LENGTH_BYTE_ARRAY,
+    // DELTA_BYTE_ARRAY, and RLE_DICTIONARY (even with a dictionary page present).
+    for (pt, enc, junk) in [
+        (PhysicalType::Boolean, Encoding::Rle, &[0xFFu8, 0xFF][..]),
+        (
+            PhysicalType::Boolean,
+            Encoding::Rle,
+            &[0x01, 0x00, 0x00, 0x00, 0xFF][..],
+        ),
+        (
+            PhysicalType::ByteArray,
+            Encoding::DeltaLengthByteArray,
+            &[0xFF, 0xFF][..],
+        ),
+        (
+            PhysicalType::ByteArray,
+            Encoding::DeltaByteArray,
+            &[0xFF, 0xFF][..],
+        ),
+    ] {
+        let mut payload = all_null_def.clone();
+        payload.extend_from_slice(junk);
+        decode_page(opt_spec(pt, enc), &payload)
+            .expect_err("all-null page with corrupt payload must fail");
+    }
+
+    // Valid all-null pages with empty payloads succeed.
+    for (pt, enc) in [
+        (PhysicalType::Boolean, Encoding::Rle),
+        (PhysicalType::Int32, Encoding::DeltaBinaryPacked),
+        (PhysicalType::ByteArray, Encoding::DeltaLengthByteArray),
+        (PhysicalType::ByteArray, Encoding::DeltaByteArray),
+    ] {
+        let col = decode_page(opt_spec(pt, enc), &all_null_def).unwrap();
+        assert_eq!(col.values().len(), 0);
+    }
+
+    // RLE_DICTIONARY with a dictionary page: empty or 1-byte bit_width succeeds,
+    // while invalid bit_width (> 32) or trailing bytes fail.
+    let dict_bytes = 7i32.to_le_bytes();
+    let dict_page = wrap_dict_page(dict_bytes.len(), &dict_bytes, 1, Encoding::Plain);
+    let make_dict_file = |val_tail: &[u8]| {
+        let mut payload = all_null_def.clone();
+        payload.extend_from_slice(val_tail);
+        let (data_page, data_uncomp, _) =
+            wrap_data_page_v1(payload.len(), &payload, 2, Encoding::RleDictionary);
+        let mut combined = dict_page.clone();
+        combined.extend_from_slice(&data_page);
+        let mut b = ParquetFixtureBuilder::new();
+        b.set_schema(vec![
+            FixtureSchema::group("schema", Repetition::Required, 1),
+            FixtureSchema::leaf("x", PhysicalType::Int32, Repetition::Optional),
+        ]);
+        let start = b.len();
+        let offset = b.write_page_bytes(&combined);
+        b.push_row_group(
+            start,
+            2,
+            combined.len() as i64,
+            vec![FixtureChunk {
+                pt: PhysicalType::Int32,
+                path: vec!["x".into()],
+                codec: CompressionCodec::Uncompressed,
+                encoding: Encoding::RleDictionary,
+                offset,
+                uncomp: dict_bytes.len() + data_uncomp,
+                comp: combined.len(),
+                num_values: 2,
+                min_value: None,
+                max_value: None,
+                null_count: Some(2),
+            }],
+        );
+        b.finish().0
+    };
+    assert_eq!(
+        decode_leaves(&make_dict_file(&[]), 0, &[0])
+            .unwrap()
+            .take(0)
+            .unwrap()
+            .values()
+            .len(),
+        0
+    );
+    assert_eq!(
+        decode_leaves(&make_dict_file(&[1]), 0, &[0])
+            .unwrap()
+            .take(0)
+            .unwrap()
+            .values()
+            .len(),
+        0
+    );
+    decode_leaves(&make_dict_file(&[33]), 0, &[0])
+        .expect_err("all-null RLE_DICTIONARY with bit_width > 32 must fail");
+    decode_leaves(&make_dict_file(&[1, 0xFF]), 0, &[0])
+        .expect_err("all-null RLE_DICTIONARY with trailing bytes must fail");
+
+    // RLE repeat values exceeding bit_width are rejected at every width < 32.
+    for (bw, val) in [(1u8, 2u32), (3, 8), (7, 128), (9, 512)] {
+        let mut stream = Vec::new();
+        encode_uleb128(2, &mut stream); // repeat run count = 1
+        stream.extend_from_slice(&val.to_le_bytes()[..usize::from(bw).div_ceil(8)]);
+        let runs = RleRuns::new(&stream, bw, 1).unwrap();
+        let err = runs
+            .for_each(|_| Ok(()))
+            .expect_err("RLE repeat value >= 1 << bw must fail");
+        assert!(err.to_string().contains("exceeds bit_width"), "{err}");
+    }
+}
+
+#[test]
+fn repeated_level_structural_validation_and_v1_v2_page_boundaries() {
+    fn encode_v1_levels(levels: &[u16], max: u16) -> Vec<u8> {
+        let bw = usize::from(bits_required(max));
+        let mut rle = Vec::new();
+        for &lvl in levels {
+            encode_uleb128(2, &mut rle); // repeat run count = 1
+            rle.extend_from_slice(&u32::from(lvl).to_le_bytes()[..bw.div_ceil(8)]);
+        }
+        let mut out = (rle.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(&rle);
+        out
+    }
+
+    fn v1_page(rep: &[u16], max_rep: u16, def: &[u16], max_def: u16, vals: &[i32]) -> Vec<u8> {
+        let mut payload = encode_v1_levels(rep, max_rep);
+        payload.extend_from_slice(&encode_v1_levels(def, max_def));
+        for &v in vals {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        wrap_data_page_v1(payload.len(), &payload, rep.len(), Encoding::Plain).0
+    }
+
+    fn build_nested_file(
+        schema: Vec<FixtureSchema>,
+        path: Vec<String>,
+        pages: &[u8],
+        num_values: usize,
+        num_rows: i64,
+    ) -> Vec<u8> {
+        let mut b = ParquetFixtureBuilder::new();
+        b.set_schema(schema);
+        let start = b.len();
+        let offset = b.write_page_bytes(pages);
+        b.push_row_group(
+            start,
+            num_rows,
+            pages.len() as i64,
+            vec![FixtureChunk {
+                pt: PhysicalType::Int32,
+                path,
+                codec: CompressionCodec::Uncompressed,
+                encoding: Encoding::Plain,
+                offset,
+                uncomp: pages.len(),
+                comp: pages.len(),
+                num_values,
+                min_value: None,
+                max_value: None,
+                null_count: None,
+            }],
+        );
+        b.finish().0
+    }
+
+    let simple_rep_schema = || {
+        vec![
+            FixtureSchema::group("schema", Repetition::Required, 1),
+            FixtureSchema::leaf("x", PhysicalType::Int32, Repetition::Repeated),
+        ]
+    };
+
+    // 1. Legitimate DataPageV1 row continuation across page boundaries succeeds.
+    let mut v1_cont = v1_page(&[0, 1], 1, &[1, 1], 1, &[10, 20]);
+    v1_cont.extend_from_slice(&v1_page(&[1, 0], 1, &[1, 1], 1, &[30, 40]));
+    let file = build_nested_file(simple_rep_schema(), vec!["x".into()], &v1_cont, 4, 2);
+    let col = decode_leaves(&file, 0, &[0]).unwrap().take(0).unwrap();
+    assert!(matches!(
+        col.values(),
+        TypedValues::Int32(v) if v.as_slice() == [10, 20, 30, 40]
+    ));
+
+    // 2. Invalid DataPageV1 continuation from an absent repeated ancestor across pages fails.
+    let mut v1_bad_cont = v1_page(&[0], 1, &[0], 1, &[]);
+    v1_bad_cont.extend_from_slice(&v1_page(&[1], 1, &[1], 1, &[10]));
+    let file = build_nested_file(simple_rep_schema(), vec!["x".into()], &v1_bad_cont, 2, 1);
+    decode_leaves(&file, 0, &[0])
+        .expect_err("V1 page continuing absent repeated ancestor across page boundary must fail");
+
+    // 3. Invalid (rep, def) within a single page: (0,0) then (1,1), or (0,1) then (1,0).
+    for (rep, def, vals) in [
+        (&[0u16, 1][..], &[0u16, 1][..], &[10i32][..]),
+        (&[0, 1], &[1, 0], &[10]),
+    ] {
+        let p = v1_page(rep, 1, def, 1, vals);
+        let file = build_nested_file(simple_rep_schema(), vec!["x".into()], &p, 2, 1);
+        decode_leaves(&file, 0, &[0])
+            .expect_err("invalid (rep, def) on repeated leaf must fail during decode");
+    }
+
+    // 4. 3-level optional LIST (max_rep=1, max_def=3, repeated_def_levels=[2]):
+    //    empty list (def=1) followed by rep=1, def=3 must fail.
+    let list_schema = vec![
+        FixtureSchema::group("schema", Repetition::Required, 1),
+        FixtureSchema::group("a", Repetition::Optional, 1),
+        FixtureSchema::group("list", Repetition::Repeated, 1),
+        FixtureSchema::leaf("element", PhysicalType::Int32, Repetition::Optional),
+    ];
+    let bad_list = v1_page(&[0, 1], 1, &[1, 3], 3, &[42]);
+    let file = build_nested_file(
+        list_schema,
+        vec!["a".into(), "list".into(), "element".into()],
+        &bad_list,
+        2,
+        1,
+    );
+    decode_leaves(&file, 0, &[0])
+        .expect_err("continuing empty optional LIST (def=1 < threshold 2) must fail");
+
+    // 5. 2-level nested repeated (max_rep=2, max_def=2, repeated_def_levels=[1, 2]):
+    //    valid [[], [1, 2]] succeeds; invalid rep=2 after empty inner list (def=1) fails.
+    let nested_schema = || {
+        vec![
+            FixtureSchema::group("schema", Repetition::Required, 1),
+            FixtureSchema::group("outer", Repetition::Repeated, 1),
+            FixtureSchema::leaf("inner", PhysicalType::Int32, Repetition::Repeated),
+        ]
+    };
+    let ok_nested = v1_page(&[0, 1, 2], 2, &[1, 2, 2], 2, &[1, 2]);
+    let file = build_nested_file(
+        nested_schema(),
+        vec!["outer".into(), "inner".into()],
+        &ok_nested,
+        3,
+        1,
+    );
+    let col = decode_leaves(&file, 0, &[0]).unwrap().take(0).unwrap();
+    assert!(matches!(col.values(), TypedValues::Int32(v) if v.as_slice() == [1, 2]));
+
+    let bad_nested = v1_page(&[0, 2], 2, &[1, 2], 2, &[1]);
+    let file = build_nested_file(
+        nested_schema(),
+        vec!["outer".into(), "inner".into()],
+        &bad_nested,
+        2,
+        1,
+    );
+    decode_leaves(&file, 0, &[0])
+        .expect_err("rep=2 continuing empty inner repeated field (def=1 < 2) must fail");
+
+    // 6. into_row_grouped_strings_at validates entry_level in 1..=max_def and (rep, def).
+    let valid_manual = || {
+        DecodedColumn::new(
+            TypedValues::ByteArray(ByteArrayBuffer::from_slices(["a"]).unwrap()),
+            Levels::Repeated {
+                max_def: 2,
+                max_rep: 1,
+                rep: vec![0, 1],
+                def: vec![1, 2],
+            },
+        )
+        .unwrap()
+    };
+    for bad_entry in [0u16, 3] {
+        let err = valid_manual()
+            .into_row_grouped_strings_at(1, bad_entry)
+            .unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    }
+    // With entry_level=2, slot 0 has def=1 (< 2) so slot 1 (rep=1) continues an absent entry.
+    let err = valid_manual()
+        .into_row_grouped_strings_at(1, 2)
+        .unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    // With entry_level=1, slot 0 (def=1) is a null entry and slot 1 (def=2) is "a".
+    assert_eq!(
+        valid_manual().into_row_grouped_strings_at(1, 1).unwrap(),
+        vec![vec![None, Some("a".to_string())]]
+    );
 }

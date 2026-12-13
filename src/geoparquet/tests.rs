@@ -171,7 +171,7 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
         physical_type: PhysicalType::Double,
         type_length: None,
         max_def_level: 1,
-        repeated_def_level: None,
+        repeated_def_levels: Vec::new(),
         max_rep_level: 0,
         converted_type: None,
         decimal_params: None,
