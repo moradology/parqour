@@ -232,3 +232,39 @@ fn convenience_encoders_to_georust() {
         );
     }
 }
+
+/// Regression oracle for #102: strict WKB validation must reject dimensionally
+/// incompatible `Multi*` children (e.g. `MultiPointZ (1004)` containing XY `Point (1)`,
+/// or XY `MultiPoint (4)` containing `PointZ (1001)`).
+#[test]
+#[ignore = "tracks #102: strict WKB accepts dimensionally incompatible Multi* children"]
+fn strict_wkb_rejects_dimensionally_incompatible_multi_children_102() {
+    // Little-endian MultiPointZ (1004), 1 child: XY Point (1) at (1.0, 2.0)
+    let mut mpz_with_xy = Vec::new();
+    mpz_with_xy.push(1u8);
+    mpz_with_xy.extend_from_slice(&1004u32.to_le_bytes());
+    mpz_with_xy.extend_from_slice(&1u32.to_le_bytes());
+    mpz_with_xy.push(1u8);
+    mpz_with_xy.extend_from_slice(&1u32.to_le_bytes());
+    mpz_with_xy.extend_from_slice(&1.0f64.to_le_bytes());
+    mpz_with_xy.extend_from_slice(&2.0f64.to_le_bytes());
+    assert!(
+        parqour::wkb::wkb_summary(&mpz_with_xy).is_err(),
+        "strict WKB must reject MultiPointZ containing XY Point"
+    );
+
+    // Little-endian XY MultiPoint (4), 1 child: PointZ (1001) at (1.0, 2.0, 3.0)
+    let mut mpxy_with_z = Vec::new();
+    mpxy_with_z.push(1u8);
+    mpxy_with_z.extend_from_slice(&4u32.to_le_bytes());
+    mpxy_with_z.extend_from_slice(&1u32.to_le_bytes());
+    mpxy_with_z.push(1u8);
+    mpxy_with_z.extend_from_slice(&1001u32.to_le_bytes());
+    mpxy_with_z.extend_from_slice(&1.0f64.to_le_bytes());
+    mpxy_with_z.extend_from_slice(&2.0f64.to_le_bytes());
+    mpxy_with_z.extend_from_slice(&3.0f64.to_le_bytes());
+    assert!(
+        parqour::wkb::wkb_summary(&mpxy_with_z).is_err(),
+        "strict WKB must reject XY MultiPoint containing PointZ"
+    );
+}
