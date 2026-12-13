@@ -195,6 +195,67 @@ impl SpatialBoundEvidence {
     }
 }
 
+/// Y-axis-only spatial pruning evidence used for [`CrsSemantics::Unresolved`] where
+/// horizontal (X/longitude) wrap semantics cannot be assumed but vertical (Y/latitude)
+/// intervals remain valid outer bounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum YBoundEvidence {
+    Empty,
+    Known([f64; 2]),
+    Unknown,
+}
+
+impl YBoundEvidence {
+    #[inline]
+    fn from_spatial(ev: SpatialBoundEvidence) -> Self {
+        match ev {
+            SpatialBoundEvidence::Empty => Self::Empty,
+            SpatialBoundEvidence::KnownOuterBound([_, ymin, _, ymax])
+                if ymin.is_finite() && ymax.is_finite() && ymin <= ymax =>
+            {
+                Self::Known([ymin, ymax])
+            }
+            SpatialBoundEvidence::KnownOuterBound(_) | SpatialBoundEvidence::Unknown => {
+                Self::Unknown
+            }
+        }
+    }
+
+    #[inline]
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Empty, x) | (x, Self::Empty) => x,
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Known([y0, y1]), Self::Known([y2, y3]))
+                if y0.is_finite()
+                    && y1.is_finite()
+                    && y2.is_finite()
+                    && y3.is_finite()
+                    && y0 <= y1
+                    && y2 <= y3 =>
+            {
+                Self::Known([y0.min(y2), y1.max(y3)])
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    fn can_prune(self, query: Bbox2D) -> bool {
+        let query = query.to_xy_array();
+        let Self::Known([ymin, ymax]) = self else {
+            return self == Self::Empty;
+        };
+        let valid_query =
+            query.iter().all(|v| v.is_finite()) && query[0] <= query[2] && query[1] <= query[3];
+        ymin.is_finite()
+            && ymax.is_finite()
+            && ymin <= ymax
+            && valid_query
+            && (ymax < query[1] || query[3] < ymin)
+    }
+}
+
 fn valid_geographic([w, s, e, n]: [f64; 4]) -> bool {
     (-180.0..=180.).contains(&w) && (-180.0..=180.).contains(&e) && s >= -90. && n <= 90. && s <= n
 }
@@ -1215,7 +1276,7 @@ pub fn extract_rg_bbox_evidence(
     bbox_cols: Option<BboxCols>,
     meta: &FileMetaData,
 ) -> SpatialBoundEvidence {
-    covering_evidence(rg, bbox_cols, meta, CrsSemantics::Unresolved, None, false)
+    covering_evidence(rg, bbox_cols, meta, CrsSemantics::Unresolved, None, false).0
 }
 
 fn covering_evidence(
@@ -1225,12 +1286,12 @@ fn covering_evidence(
     crs: CrsSemantics,
     file_longitudes: Option<[f64; 4]>,
     connected: bool,
-) -> SpatialBoundEvidence {
+) -> (SpatialBoundEvidence, YBoundEvidence) {
     if rg.num_rows == 0 {
-        return SpatialBoundEvidence::Empty;
+        return (SpatialBoundEvidence::Empty, YBoundEvidence::Empty);
     }
     let Some(bb) = bbox_cols else {
-        return SpatialBoundEvidence::Unknown;
+        return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
     };
     let stat_for = |li: usize| -> Option<(f64, f64)> {
         let cm = rg.column(li)?;
@@ -1264,11 +1325,12 @@ fn covering_evidence(
         stat_for(bb.xmax),
         stat_for(bb.ymax),
     ) else {
-        return SpatialBoundEvidence::Unknown;
+        return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
     };
     if ymin > ymax {
-        return SpatialBoundEvidence::Unknown;
+        return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
     }
+    let y_evidence = YBoundEvidence::Known([ymin, ymax]);
     if max_west > min_east {
         match crs {
             CrsSemantics::Planar if xmin <= xmax => {}
@@ -1276,12 +1338,15 @@ fn covering_evidence(
                 if !valid_geographic([xmin, ymin, max_west, ymax])
                     || !valid_geographic([min_east, ymin, xmax, ymax])
                 {
-                    return SpatialBoundEvidence::Unknown;
+                    return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
                 }
                 // Every west endpoint exceeds every east endpoint. The union
                 // stays within the two dateline intervals cut at xmin and xmax.
                 if xmin > xmax {
-                    return SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax]);
+                    return (
+                        SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax]),
+                        y_evidence,
+                    );
                 }
                 let [west, _, east, _] = file_longitudes.unwrap_or([-180., ymin, 180., ymax]);
                 // A connected feature cannot cross the dateline inside a file
@@ -1292,13 +1357,25 @@ fn covering_evidence(
                     && west <= xmin.min(min_east)
                     && max_west.max(xmax) <= east)
                 {
-                    return SpatialBoundEvidence::KnownOuterBound([west, ymin, east, ymax]);
+                    return (
+                        SpatialBoundEvidence::KnownOuterBound([west, ymin, east, ymax]),
+                        y_evidence,
+                    );
                 }
             }
-            _ => return SpatialBoundEvidence::Unknown,
+            CrsSemantics::Unresolved => {
+                // X intervals may wrap across an antimeridian under an unresolved CRS,
+                // so keep the 2D outer bound Unknown while retaining the proven Y interval
+                // for conservative Y-only pruning.
+                return (SpatialBoundEvidence::Unknown, y_evidence);
+            }
+            _ => return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown),
         }
     }
-    SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax])
+    (
+        SpatialBoundEvidence::KnownOuterBound([xmin, ymin, xmax, ymax]),
+        y_evidence,
+    )
 }
 
 /// Aggregate file-wide or partition-wide planar [`SpatialBoundEvidence`] across child units.
@@ -1321,7 +1398,9 @@ pub struct GeoParquetSpatialIndex {
     geo_meta: Option<GeoParquetMeta>,
     bbox_cols: Option<BboxCols>,
     rg_bounds: Vec<SpatialBoundEvidence>,
+    rg_y_bounds: Vec<YBoundEvidence>,
     file_bounds: SpatialBoundEvidence,
+    file_y_bounds: YBoundEvidence,
 }
 
 impl GeoParquetSpatialIndex {
@@ -1388,25 +1467,25 @@ impl GeoParquetSpatialIndex {
                 })
         });
         let planar_edges = column.is_none_or(|c| c.edges() == Edges::Planar);
-        let rg_bounds: Vec<SpatialBoundEvidence> = meta
+        let (rg_bounds, rg_y_bounds): (Vec<SpatialBoundEvidence>, Vec<YBoundEvidence>) = meta
             .row_groups
             .iter()
             .map(|rg| {
                 if let Some(leaf) = geometry_leaf {
                     if rg.num_rows > 0 {
                         if leaf.is_repeated() {
-                            return SpatialBoundEvidence::Unknown;
+                            return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
                         }
                         let Some(cm) = rg.column(leaf.leaf_index) else {
-                            return SpatialBoundEvidence::Unknown;
+                            return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
                         };
                         if !leaf.has_valid_cardinality(cm.num_values(), rg.num_rows) {
-                            return SpatialBoundEvidence::Unknown;
+                            return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
                         }
                         if cm.geospatial_statistics().is_some() {
                             let evidence = extract_rg_geospatial_evidence(rg, leaf.leaf_index);
                             if evidence != SpatialBoundEvidence::Unknown {
-                                return evidence;
+                                return (evidence, YBoundEvidence::from_spatial(evidence));
                             }
                         }
                     } else if rg
@@ -1416,13 +1495,13 @@ impl GeoParquetSpatialIndex {
                     {
                         let evidence = extract_rg_geospatial_evidence(rg, leaf.leaf_index);
                         if evidence != SpatialBoundEvidence::Unknown {
-                            return evidence;
+                            return (evidence, YBoundEvidence::from_spatial(evidence));
                         }
                     }
                 }
                 if !planar_edges && rg.num_rows > 0 {
                     // Coordinate extrema need not contain a geodesic edge.
-                    return SpatialBoundEvidence::Unknown;
+                    return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
                 }
                 covering_evidence(
                     rg,
@@ -1433,7 +1512,7 @@ impl GeoParquetSpatialIndex {
                     connected,
                 )
             })
-            .collect();
+            .unzip();
         let file_bounds = match file_bbox {
             Some(b) => SpatialBoundEvidence::KnownOuterBound(b),
             None if crs_semantics == CrsSemantics::GeographicDegrees => {
@@ -1444,13 +1523,22 @@ impl GeoParquetSpatialIndex {
             }
             None => aggregate_spatial_bounds(&rg_bounds),
         };
+        let file_y_bounds = match file_bbox {
+            Some(b) => YBoundEvidence::from_spatial(SpatialBoundEvidence::KnownOuterBound(b)),
+            None => rg_y_bounds
+                .iter()
+                .copied()
+                .fold(YBoundEvidence::Empty, YBoundEvidence::merge),
+        };
         Ok(Self {
             column_name,
             crs_semantics,
             geo_meta,
             bbox_cols,
             rg_bounds,
+            rg_y_bounds,
             file_bounds,
+            file_y_bounds,
         })
     }
 
@@ -1506,6 +1594,12 @@ impl GeoParquetSpatialIndex {
     #[inline]
     pub fn can_prune_row_group(&self, rg_idx: usize, query: impl Into<Bbox2D>) -> bool {
         let query = query.into();
+        if self.crs_semantics == CrsSemantics::Unresolved {
+            return self
+                .rg_y_bounds
+                .get(rg_idx)
+                .is_some_and(|&y| y.can_prune(query));
+        }
         self.rg_bounds
             .get(rg_idx)
             .is_some_and(|&b| self.can_prune(b, query))
@@ -1514,7 +1608,11 @@ impl GeoParquetSpatialIndex {
     /// Test the whole file in the indexed geometry's CRS.
     #[inline]
     pub fn can_prune_file(&self, query: impl Into<Bbox2D>) -> bool {
-        self.can_prune(self.file_bounds, query.into())
+        let query = query.into();
+        if self.crs_semantics == CrsSemantics::Unresolved {
+            return self.file_y_bounds.can_prune(query);
+        }
+        self.can_prune(self.file_bounds, query)
     }
 
     #[inline]
