@@ -503,6 +503,133 @@ fn native_evidence_handles_wrap_invalid_bounds_and_covering_fallback() {
 }
 
 #[test]
+fn spatial_pruning_rejects_mismatched_column_cardinality() {
+    use crate::test_support::writer::*;
+    let bytes = write_geoparquet(
+        &[Column::new(
+            "geometry",
+            ColumnData::Binary(Values::Optional(vec![
+                Some(encode_wkb_point(4., 5.)),
+                Some(encode_wkb_point(4., 7.)),
+            ])),
+        )],
+        &GeoParquetSpec::new().with_mode(GeoParquetWriteMode::Dual1_1And2_0),
+        &WriterOptions::default().with_compression(CompressionCodec::Uncompressed),
+    )
+    .unwrap();
+    let base_meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .metadata()
+        .clone();
+    let bbox_cols = find_bbox_cols(
+        &base_meta,
+        parse_geo_metadata(&base_meta)
+            .unwrap()
+            .as_ref()
+            .and_then(|g| g.primary())
+            .and_then(GeoColumnMeta::covering_bbox),
+    );
+    assert!(bbox_cols.is_some());
+    // Baseline: unmodified Dual1_1And2_0 fixture produces KnownOuterBound via both native
+    // geospatial stats and covering bbox stats.
+    assert_eq!(
+        extract_rg_geospatial_evidence(&base_meta.row_groups[0], 0),
+        SpatialBoundEvidence::KnownOuterBound([4., 5., 4., 7.])
+    );
+    assert_eq!(
+        extract_rg_bbox_evidence(&base_meta.row_groups[0], bbox_cols, &base_meta),
+        SpatialBoundEvidence::KnownOuterBound([4., 5., 4., 7.])
+    );
+
+    // 1. Nonempty row group with zero-value geometry chunk (`num_values == 0`, `null_count == 0`):
+    //    must NOT return `Empty`, and `GeoParquetSpatialIndex` must not prune via covering either.
+    let mut zero_geom = base_meta.clone();
+    {
+        let cm = zero_geom.row_groups[0].columns[0]
+            .meta_data
+            .as_mut()
+            .unwrap();
+        cm.num_values = 0;
+        cm.geospatial_statistics = None;
+        cm.statistics = Some(ColumnStats {
+            null_count: Some(0),
+            ..Default::default()
+        });
+    }
+    assert_eq!(
+        extract_rg_geospatial_evidence(&zero_geom.row_groups[0], 0),
+        SpatialBoundEvidence::Unknown
+    );
+    let idx = GeoParquetSpatialIndex::from_meta(&zero_geom).unwrap();
+    assert_eq!(idx.row_group_bounds(), [SpatialBoundEvidence::Unknown]);
+
+    // 2. Nonempty row group with partial geometry chunk (`num_values == 1` vs `num_rows == 2`)
+    //    and valid native geospatial bbox: must return `Unknown` in both paths.
+    let mut partial_geom = base_meta.clone();
+    partial_geom.row_groups[0].columns[0]
+        .meta_data
+        .as_mut()
+        .unwrap()
+        .num_values = 1;
+    assert_eq!(
+        extract_rg_geospatial_evidence(&partial_geom.row_groups[0], 0),
+        SpatialBoundEvidence::Unknown
+    );
+    let idx = GeoParquetSpatialIndex::from_meta(&partial_geom).unwrap();
+    assert_eq!(idx.row_group_bounds(), [SpatialBoundEvidence::Unknown]);
+
+    // 3. Nonempty row group with missing geometry `ColumnMetaData` and intact covering stats:
+    //    must return `Unknown` (never fall through to covering).
+    let mut missing_geom_meta = base_meta.clone();
+    missing_geom_meta.row_groups[0].columns[0].meta_data = None;
+    assert_eq!(
+        extract_rg_geospatial_evidence(&missing_geom_meta.row_groups[0], 0),
+        SpatialBoundEvidence::Unknown
+    );
+    let idx = GeoParquetSpatialIndex::from_meta(&missing_geom_meta).unwrap();
+    assert_eq!(idx.row_group_bounds(), [SpatialBoundEvidence::Unknown]);
+
+    // 4. Repeated geometry leaf (`max_rep_level > 0`) with intact covering stats:
+    //    must return `Unknown` conservatively.
+    let mut repeated_geom = base_meta.clone();
+    repeated_geom.leaves[0].max_rep_level = 1;
+    let idx = GeoParquetSpatialIndex::from_meta(&repeated_geom).unwrap();
+    assert_eq!(idx.row_group_bounds(), [SpatialBoundEvidence::Unknown]);
+
+    // 5. Partially populated covering bbox column (`num_values == 1` vs `num_rows == 2`):
+    //    must yield `Unknown` instead of trusting incomplete extrema.
+    let mut partial_bbox = base_meta.clone();
+    partial_bbox.row_groups[0].columns[0]
+        .meta_data
+        .as_mut()
+        .unwrap()
+        .geospatial_statistics = None;
+    let xmin_leaf = bbox_cols.unwrap().xmin;
+    partial_bbox.row_groups[0].columns[xmin_leaf]
+        .meta_data
+        .as_mut()
+        .unwrap()
+        .num_values = 1;
+    assert_eq!(
+        extract_rg_bbox_evidence(&partial_bbox.row_groups[0], bbox_cols, &partial_bbox),
+        SpatialBoundEvidence::Unknown
+    );
+    let idx = GeoParquetSpatialIndex::from_meta(&partial_bbox).unwrap();
+    assert_eq!(idx.row_group_bounds(), [SpatialBoundEvidence::Unknown]);
+
+    // 6. Oversized bbox column (`num_values == 3` vs `num_rows == 2`): also `Unknown`.
+    partial_bbox.row_groups[0].columns[xmin_leaf]
+        .meta_data
+        .as_mut()
+        .unwrap()
+        .num_values = 3;
+    assert_eq!(
+        extract_rg_bbox_evidence(&partial_bbox.row_groups[0], bbox_cols, &partial_bbox),
+        SpatialBoundEvidence::Unknown
+    );
+}
+
+#[test]
 fn only_selected_geometry_owns_its_covering() {
     use crate::test_support::writer::*;
     let points = |name, x| {

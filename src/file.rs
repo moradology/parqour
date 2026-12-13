@@ -238,21 +238,22 @@ impl ParquetFile {
         let cm = chunk.meta_data.as_ref().ok_or_else(|| {
             ParquetError::plan(format!("missing ColumnMetaData for '{}'", label()))
         })?;
-        if !leaf.is_repeated() && cm.num_values != rg.num_rows {
-            return Err(ParquetError::plan(format!(
-                "Parquet scalar column '{}' num_values {} does not match row group num_rows {}",
-                label(),
-                cm.num_values,
-                rg.num_rows
-            )));
-        }
-        if leaf.is_repeated() && cm.num_values < rg.num_rows {
-            return Err(ParquetError::plan(format!(
-                "Parquet repeated column '{}' num_values {} is less than row group num_rows {}",
-                label(),
-                cm.num_values,
-                rg.num_rows
-            )));
+        if !leaf.has_valid_cardinality(cm.num_values, rg.num_rows) {
+            return Err(if leaf.is_repeated() {
+                ParquetError::plan(format!(
+                    "Parquet repeated column '{}' num_values {} is less than row group num_rows {}",
+                    label(),
+                    cm.num_values,
+                    rg.num_rows
+                ))
+            } else {
+                ParquetError::plan(format!(
+                    "Parquet scalar column '{}' num_values {} does not match row group num_rows {}",
+                    label(),
+                    cm.num_values,
+                    rg.num_rows
+                ))
+            });
         }
         Ok(PlannedChunk {
             leaf: li,

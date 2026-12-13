@@ -598,6 +598,18 @@ impl LeafColumn {
         self.max_rep_level > 0
     }
 
+    /// Whether a column chunk's declared `num_values` is consistent with its row group's
+    /// `num_rows`. Scalar leaves require `num_values == num_rows`; repeated leaves require
+    /// `num_values >= num_rows`.
+    #[inline]
+    pub(crate) fn has_valid_cardinality(&self, num_values: u64, num_rows: u64) -> bool {
+        if self.is_repeated() {
+            num_values >= num_rows
+        } else {
+            num_values == num_rows
+        }
+    }
+
     /// Raw legacy `ConvertedType` value, if any.
     #[inline]
     pub fn converted_type(&self) -> Option<i32> {
