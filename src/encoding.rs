@@ -1543,6 +1543,7 @@ pub(crate) fn decode_column_chunk(
         grown: 0,
     };
     let mut dict: Option<TypedValues> = None;
+    let mut seen_data_page = false;
     let mut def_levels = Vec::new();
     let mut rep_levels = Vec::new();
     let mut slots = 0usize;
@@ -1578,10 +1579,7 @@ pub(crate) fn decode_column_chunk(
         delta_len_scratch: &mut delta_len_scratch,
     };
 
-    while pos < chunk_bytes.len()
-        && (*out.slots < total_target
-            || (total_target == 0 && col_meta.dictionary_page_offset.is_some() && dict.is_none()))
-    {
+    while pos < chunk_bytes.len() {
         check_cancel(opts.cancel)?;
         let (hdr, hdr_len) = read_page_header(&chunk_bytes[pos..])?;
         pos += hdr_len;
@@ -1624,6 +1622,11 @@ pub(crate) fn decode_column_chunk(
                 if dict.is_some() {
                     return Err(ParquetError::encoding(
                         "multiple dictionary pages in one column chunk".into(),
+                    ));
+                }
+                if seen_data_page {
+                    return Err(ParquetError::encoding(
+                        "dictionary page must appear before any data page in a column chunk".into(),
                     ));
                 }
                 if num_values > MAX_PAGE_VALUES {
@@ -1690,6 +1693,7 @@ pub(crate) fn decode_column_chunk(
                 num_values,
                 encoding,
             } => {
+                seen_data_page = true;
                 validate_data_page_num_values("data page", num_values, total_target, *out.slots)?;
                 let final_page = *out.slots + num_values == total_target;
                 let mut cur = pages.decompress(
@@ -1722,6 +1726,7 @@ pub(crate) fn decode_column_chunk(
                 rep_levels_byte_len,
                 is_compressed,
             } => {
+                seen_data_page = true;
                 validate_data_page_num_values("DataPageV2", num_values, total_target, *out.slots)?;
                 let final_page = *out.slots + num_values == total_target;
                 let lvl_end = rep_levels_byte_len
