@@ -2108,6 +2108,8 @@ pub(crate) enum PageHeaderKind {
     /// `DataPageHeaderV2`.
     DataV2 {
         num_values: usize,
+        num_nulls: usize,
+        num_rows: usize,
         encoding: Encoding,
         def_levels_byte_len: usize,
         rep_levels_byte_len: usize,
@@ -2288,6 +2290,8 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
     })?;
     Ok(PageHeaderKind::DataV2 {
         num_values: num_values as usize,
+        num_nulls: num_nulls as usize,
+        num_rows: num_rows as usize,
         encoding,
         def_levels_byte_len,
         rep_levels_byte_len,

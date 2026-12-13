@@ -1712,11 +1712,14 @@ pub(crate) fn decode_column_chunk(
                     },
                     dict.as_mut(),
                     final_page,
+                    None,
                     &mut out,
                 )?;
             }
             PageHeaderKind::DataV2 {
                 num_values,
+                num_nulls,
+                num_rows,
                 encoding,
                 def_levels_byte_len,
                 rep_levels_byte_len,
@@ -1768,6 +1771,10 @@ pub(crate) fn decode_column_chunk(
                     },
                     dict.as_mut(),
                     final_page,
+                    Some(DataPageV2Counts {
+                        num_nulls,
+                        num_rows,
+                    }),
                     &mut out,
                 )?;
             }
@@ -2269,6 +2276,13 @@ fn validate_data_page_num_values(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct DataPageV2Counts {
+    num_nulls: usize,
+    num_rows: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn decode_and_append_data_page(
     leaf: &LeafColumn,
     encoding: Encoding,
@@ -2276,6 +2290,7 @@ fn decode_and_append_data_page(
     slices: DataPageSlices<'_>,
     dict: Option<&mut TypedValues>,
     final_page: bool,
+    v2_counts: Option<DataPageV2Counts>,
     out: &mut PageOut<'_, '_>,
 ) -> Result<(), ParquetError> {
     let max_non_null = max_encodable_values(
@@ -2290,6 +2305,15 @@ fn decode_and_append_data_page(
         }
         None => num_values,
     };
+    if let Some(v2) = v2_counts {
+        let actual_nulls = num_values - non_null;
+        if actual_nulls != v2.num_nulls {
+            return Err(ParquetError::encoding(format!(
+                "DataPageV2 declares {} nulls, but decoded {} from definition levels",
+                v2.num_nulls, actual_nulls
+            )));
+        }
+    }
     if let Some(cap) = max_non_null
         && non_null > cap
     {
@@ -2297,8 +2321,22 @@ fn decode_and_append_data_page(
             "Parquet page declares {non_null} non-null values, exceeding payload capacity {cap}"
         )));
     }
+    let rep_start = out.rep_levels.len();
     if let Some(levels) = slices.rep_bytes {
         levels.decode_into(leaf.max_rep_level, num_values, None, out.rep_levels)?;
+    }
+    if let Some(v2) = v2_counts {
+        let actual_rows = if leaf.max_rep_level > 0 {
+            repeated_row_count(&out.rep_levels[rep_start..])?
+        } else {
+            num_values
+        };
+        if actual_rows != v2.num_rows {
+            return Err(ParquetError::encoding(format!(
+                "DataPageV2 declares {} rows, but decoded {} rows",
+                v2.num_rows, actual_rows
+            )));
+        }
     }
     decode_page_values(
         leaf,

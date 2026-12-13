@@ -188,6 +188,168 @@ fn v2_empty_streams_and_header_counts() {
 }
 
 #[test]
+fn v2_validates_num_nulls_num_rows_and_repeated_row_boundaries() {
+    let build_v2_page = |num_values: usize,
+                         num_nulls: usize,
+                         num_rows: usize,
+                         rep_levels: &[u8],
+                         def_levels: &[u8],
+                         values: &[u8]| {
+        let mut h = CompactWriter::new();
+        let mut l = 0;
+        let total = (rep_levels.len() + def_levels.len() + values.len()) as i32;
+        h.write_i32_field(&mut l, 1, 3); // DATA_PAGE_V2
+        h.write_i32_field(&mut l, 2, total);
+        h.write_i32_field(&mut l, 3, total);
+        h.write_field_hdr(&mut l, 8, CompactType::Struct);
+        let mut d = 0;
+        for (id, value) in [
+            (1, num_values as i32),
+            (2, num_nulls as i32),
+            (3, num_rows as i32),
+            (4, i32::from(Encoding::Plain)),
+            (5, def_levels.len() as i32),
+            (6, rep_levels.len() as i32),
+        ] {
+            h.write_i32_field(&mut d, id, value);
+        }
+        h.write_field_hdr(&mut d, 7, CompactType::BoolFalse);
+        h.write_stop();
+        h.write_stop();
+        let mut page = h.buf;
+        page.extend_from_slice(rep_levels);
+        page.extend_from_slice(def_levels);
+        page.extend_from_slice(values);
+        page
+    };
+
+    let make_leaf_cm = |repetition: Repetition, num_values: i32| {
+        let mut spec = spec(num_values, PhysicalType::Int32, Encoding::Plain);
+        spec.repetition = repetition;
+        let meta = parse(&build_single_page_parquet(spec, &[]));
+        let cm = meta.row_groups[0].columns[0].meta_data.clone().unwrap();
+        (meta.leaves[0].clone(), cm)
+    };
+
+    let two_vals: Vec<u8> = [10i32, 20].into_iter().flat_map(i32::to_le_bytes).collect();
+
+    // 1. Required scalar column: num_nulls must be 0, num_rows must equal num_values.
+    let (req_leaf, req_cm) = make_leaf_cm(Repetition::Required, 2);
+    let ok_req = build_v2_page(2, 0, 2, &[], &[], &two_vals);
+    assert_eq!(
+        decode_with_cap(&req_leaf, &req_cm, &ok_req, usize::MAX)
+            .unwrap()
+            .into_flat_i64()
+            .unwrap(),
+        [Some(10), Some(20)]
+    );
+    for (nulls, rows) in [(1, 2), (2, 2), (0, 1), (0, 0)] {
+        let bad = build_v2_page(2, nulls, rows, &[], &[], &two_vals);
+        assert!(
+            matches!(
+                decode_with_cap(&req_leaf, &req_cm, &bad, usize::MAX),
+                Err(ParquetError::Corrupt { .. })
+            ),
+            "required scalar page with nulls={nulls}, rows={rows} must fail"
+        );
+    }
+
+    // 2. Optional scalar column: declared num_nulls must match decoded def levels, num_rows == num_values.
+    let (opt_leaf, opt_cm) = make_leaf_cm(Repetition::Optional, 2);
+    // RLE repeat run of two 1s (both defined): header = (2 << 1) = 4, value = 1.
+    let def_two_ones = [4u8, 1u8];
+    let ok_opt = build_v2_page(2, 0, 2, &[], &def_two_ones, &two_vals);
+    assert_eq!(
+        decode_with_cap(&opt_leaf, &opt_cm, &ok_opt, usize::MAX)
+            .unwrap()
+            .into_flat_i64()
+            .unwrap(),
+        [Some(10), Some(20)]
+    );
+    for (nulls, rows) in [(1, 2), (2, 2), (0, 1)] {
+        let bad = build_v2_page(2, nulls, rows, &[], &def_two_ones, &two_vals);
+        assert!(
+            matches!(
+                decode_with_cap(&opt_leaf, &opt_cm, &bad, usize::MAX),
+                Err(ParquetError::Corrupt { .. })
+            ),
+            "optional scalar page with nulls={nulls}, rows={rows} must fail"
+        );
+    }
+
+    // 3. Repeated column: num_rows matches rep==0 count, num_nulls matches def<max_def,
+    //    and every V2 page must start at a row boundary (first rep == 0).
+    let (rep_leaf, rep_cm) = make_leaf_cm(Repetition::Repeated, 3);
+    // Bit-packed run of 1 group (header = (1 << 1) | 1 = 3): bits [0, 1] -> byte 0b0000_0010 = 2.
+    let rep_0_1 = [3u8, 0b0000_0010u8];
+    // RLE repeat run of one 0 (header = 2, value = 0) and one 1 (header = 2, value = 1).
+    let lvl_one_0 = [2u8, 0u8];
+    let lvl_one_1 = [2u8, 1u8];
+
+    // Valid two-page repeated column: page 1 has 1 row of 2 defined values, page 2 has 1 null/empty row.
+    let mut valid_pages = build_v2_page(2, 0, 1, &rep_0_1, &def_two_ones, &two_vals);
+    valid_pages.extend(build_v2_page(1, 1, 1, &lvl_one_0, &lvl_one_0, &[]));
+    let col = decode_with_cap(&rep_leaf, &rep_cm, &valid_pages, usize::MAX).unwrap();
+    assert_eq!(col.num_slots(), 3);
+
+    // Wrong num_rows on repeated page 1 (claims 2 rows, rep=[0, 1] has 1).
+    let mut bad_rows = build_v2_page(2, 0, 2, &rep_0_1, &def_two_ones, &two_vals);
+    bad_rows.extend(build_v2_page(1, 1, 1, &lvl_one_0, &lvl_one_0, &[]));
+    assert!(matches!(
+        decode_with_cap(&rep_leaf, &rep_cm, &bad_rows, usize::MAX),
+        Err(ParquetError::Corrupt { .. })
+    ));
+
+    // Wrong num_nulls on repeated page 2 (claims 0 nulls, def=[0] has 1).
+    let mut bad_nulls = build_v2_page(2, 0, 1, &rep_0_1, &def_two_ones, &two_vals);
+    bad_nulls.extend(build_v2_page(1, 0, 1, &lvl_one_0, &lvl_one_0, &[]));
+    assert!(matches!(
+        decode_with_cap(&rep_leaf, &rep_cm, &bad_nulls, usize::MAX),
+        Err(ParquetError::Corrupt { .. })
+    ));
+
+    // Mid-row V2 page split: page 2 begins with rep=1 instead of rep=0.
+    let mut split_row = build_v2_page(2, 0, 1, &rep_0_1, &def_two_ones, &two_vals);
+    split_row.extend(build_v2_page(1, 1, 0, &lvl_one_1, &lvl_one_0, &[]));
+    assert!(matches!(
+        decode_with_cap(&rep_leaf, &rep_cm, &split_row, usize::MAX),
+        Err(ParquetError::Corrupt { .. })
+    ));
+
+    // 4. Zero-value V2 page preceding a populated page: num_values=0, num_nulls=0, num_rows=0.
+    let mut zero_then_two = build_v2_page(0, 0, 0, &[], &[], &[]);
+    zero_then_two.extend(ok_req);
+    assert_eq!(
+        decode_with_cap(&req_leaf, &req_cm, &zero_then_two, usize::MAX)
+            .unwrap()
+            .into_flat_i64()
+            .unwrap(),
+        [Some(10), Some(20)]
+    );
+
+    // 5. Nested optional-list column (max_def=2, max_rep=1): both def=0 (null list) and
+    //    def=1 (null element) lack physical values and count toward num_nulls.
+    let mut nested_leaf = rep_leaf.clone();
+    nested_leaf.max_def_level = 2;
+    // 2-bit RLE bit-packed group of 8 values (header = 3); first 3 entries are def=[0, 1, 2]:
+    // bits: 00 | 01 | 10 | 00... -> byte 0 = 0b00_10_01_00 = 0x24, byte 1 = 0.
+    let def_0_1_2 = [3u8, 0x24u8, 0x00u8];
+    // rep = [0, 0, 1] -> 2 rows: row 0 = null list (def=0), row 1 = [null, 42] (def=1, def=2).
+    // 1-bit bit-packed group (header = 3): bits [0, 0, 1] -> byte 0 = 0b0000_0100 = 4.
+    let rep_0_0_1 = [3u8, 0b0000_0100u8];
+    let one_val = 42i32.to_le_bytes();
+    let ok_nested = build_v2_page(3, 2, 2, &rep_0_0_1, &def_0_1_2, &one_val);
+    let nested_col = decode_with_cap(&nested_leaf, &rep_cm, &ok_nested, usize::MAX).unwrap();
+    assert_eq!(nested_col.num_slots(), 3);
+    // Declaring only 1 null (ignoring def=0 or def=1) must be rejected.
+    let bad_nested = build_v2_page(3, 1, 2, &rep_0_0_1, &def_0_1_2, &one_val);
+    assert!(matches!(
+        decode_with_cap(&nested_leaf, &rep_cm, &bad_nested, usize::MAX),
+        Err(ParquetError::Corrupt { .. })
+    ));
+}
+
+#[test]
 #[cfg(feature = "zstd")]
 fn v2_empty_zstd_frame_and_truncated_streams() {
     let frame =
