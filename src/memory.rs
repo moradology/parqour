@@ -220,7 +220,9 @@ struct CounterReservation {
 
 impl MemoryReservation for CounterReservation {
     fn try_grow(&mut self, additional: u64) -> Result<(), MemoryError> {
-        let total = self.bytes.saturating_add(additional);
+        let Some(total) = self.bytes.checked_add(additional) else {
+            return Err(MemoryError::too_large(u64::MAX, self.counter.limit));
+        };
         self.counter.reserve(additional, total)?;
         self.bytes = total;
         Ok(())
@@ -395,5 +397,32 @@ mod tests {
         assert!(err.to_string().contains("32 bytes available"));
         drop((r1, r2, r3));
         assert_eq!(pool.live_bytes(), 0);
+    }
+
+    #[test]
+    fn counter_reservation_try_grow_u64_overflow_is_too_large_not_busy() {
+        let pool = BoundedPool::new(u64::MAX);
+        let mut r = Reservation::reserve(&pool, 10).unwrap();
+        let err = r.try_grow(u64::MAX).unwrap_err();
+        assert_eq!(err, MemoryError::too_large(u64::MAX, u64::MAX));
+        assert!(!err.transient, "u64 overflow is permanent, not transient");
+        assert_eq!((r.bytes(), pool.live_bytes()), (10, 10));
+
+        // Exact growth up to u64::MAX still succeeds.
+        r.try_grow(u64::MAX - 10).unwrap();
+        assert_eq!((r.bytes(), pool.live_bytes()), (u64::MAX, u64::MAX));
+        assert_eq!(
+            r.try_grow(1).unwrap_err(),
+            MemoryError::too_large(u64::MAX, u64::MAX)
+        );
+        drop(r);
+        assert_eq!(pool.live_bytes(), 0);
+
+        // Overflow on a smaller pool limit also reports too_large.
+        let small = BoundedPool::new(100);
+        let mut sr = Reservation::reserve(&small, 10).unwrap();
+        let serr = sr.try_grow(u64::MAX).unwrap_err();
+        assert_eq!(serr, MemoryError::too_large(u64::MAX, 100));
+        assert!(!serr.transient);
     }
 }
