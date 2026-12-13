@@ -345,3 +345,161 @@ fn encrypted_magic_at_either_end_reports_unsupported() {
         }
     }
 }
+
+/// Parquet format spec oracle (locks down #95):
+/// Footer bytes sit strictly between the leading 4-byte `PAR1` magic and the trailing
+/// 8-byte `[footer_len: u32][PAR1]` trailer, so `footer_len <= file_len - 12`.
+/// Any `footer_len` in `(file_len - 12)..=(file_len - 8)` overlaps the leading `PAR1`
+/// magic and must fail consistently across `from_slice`, `open`, and `ranged_open`.
+#[test]
+fn footer_overlap_with_leading_par1_magic_oracle() {
+    let valid_bytes = cardinality_file(0, 0, 0, &[], false);
+    assert!(ParquetFile::from_slice(&valid_bytes).is_ok());
+    assert!(ranged_open(&valid_bytes).is_ok());
+
+    let file_len = valid_bytes.len();
+    let max_valid_footer_len = (file_len - 12) as u32;
+    for overlap in 1u32..=4 {
+        let mut mutated = valid_bytes.clone();
+        let bad_len = max_valid_footer_len + overlap;
+        mutated[file_len - 8..file_len - 4].copy_from_slice(&bad_len.to_le_bytes());
+
+        let err_slice = ParquetFile::from_slice(&mutated).unwrap_err();
+        assert_eq!(
+            err_slice.stage(),
+            Some(Stage::Footer),
+            "overlap={overlap}: expected Stage::Footer, got {err_slice:?}"
+        );
+        assert_eq!(err_slice.kind(), ErrorKind::Corrupt);
+
+        let err_open = ParquetFile::open(&mutated, mutated.len() as u64).unwrap_err();
+        assert_eq!(err_open.stage(), Some(Stage::Footer));
+        assert_eq!(err_open.kind(), ErrorKind::Corrupt);
+
+        let err_ranged = ranged_open(&mutated).unwrap_err();
+        assert_eq!(err_ranged.stage(), Some(Stage::Footer));
+        assert_eq!(err_ranged.kind(), ErrorKind::Corrupt);
+    }
+}
+
+/// Parquet format spec oracle (locks down #103):
+/// A `DICTIONARY_PAGE` is only valid as the first page of a column chunk. Whether a
+/// `DICTIONARY_PAGE` is the first dictionary appearing after a `PLAIN` data page, or a
+/// second dictionary appearing after a `DICTIONARY_PAGE -> DATA_PAGE` sequence, decoding
+/// the column chunk must fail with `Stage::Encoding` (`ErrorKind::Corrupt`).
+#[test]
+fn late_dictionary_page_after_data_page_oracle() {
+    use common::pages::wrap_dict_page;
+
+    let dict_payload = 42i32.to_le_bytes();
+    let dict_page = wrap_dict_page(dict_payload.len(), &dict_payload, 1, Encoding::Plain);
+    let dict_uncomp = dict_page.len();
+    let dict_comp = dict_page.len();
+
+    // One-row RLE_DICTIONARY data page: bit_width=0 (all indices 0).
+    let dict_data_payload = [0u8];
+    let (dict_data_page, dict_data_uncomp, dict_data_comp) = wrap_data_page_v1(
+        dict_data_payload.len(),
+        &dict_data_payload,
+        1,
+        Encoding::RleDictionary,
+    );
+
+    // One-row PLAIN data page: [42i32] (no preceding dictionary page).
+    let plain_payload = 42i32.to_le_bytes();
+    let (plain_data_page, plain_uncomp, plain_comp) =
+        wrap_data_page_v1(plain_payload.len(), &plain_payload, 1, Encoding::Plain);
+
+    let build_chunk = |pages: &[(&[u8], usize, usize)], encoding: Encoding| -> Vec<u8> {
+        let mut b = ParquetFixtureBuilder::new();
+        b.set_schema(vec![
+            FixtureSchema::group("schema", Repetition::Required, 1),
+            FixtureSchema::leaf("x", PhysicalType::Int32, Repetition::Required),
+        ]);
+        let start = b.len();
+        let mut first_off = 0i64;
+        let mut total_uncomp = 0usize;
+        let mut total_comp = 0usize;
+        for (i, &(page, uncomp, comp)) in pages.iter().enumerate() {
+            let off = b.write_page_bytes(page);
+            if i == 0 {
+                first_off = off;
+            }
+            total_uncomp += uncomp;
+            total_comp += comp;
+        }
+        b.push_row_group(
+            start,
+            1,
+            total_comp as i64,
+            vec![FixtureChunk {
+                pt: PhysicalType::Int32,
+                path: vec!["x".to_string()],
+                codec: CompressionCodec::Uncompressed,
+                encoding,
+                offset: first_off,
+                uncomp: total_uncomp,
+                comp: total_comp,
+                num_values: 1,
+                min_value: None,
+                max_value: None,
+                null_count: None,
+            }],
+        );
+        b.finish().0
+    };
+
+    // Baseline 1: dictionary page followed by RLE_DICTIONARY data page decodes cleanly to [42].
+    let valid_dict = build_chunk(
+        &[
+            (&dict_page, dict_uncomp, dict_comp),
+            (&dict_data_page, dict_data_uncomp, dict_data_comp),
+        ],
+        Encoding::RleDictionary,
+    );
+    let col = common::decode_path(&valid_dict, 0, &["x"]).unwrap();
+    assert_eq!(col.values(), &TypedValues::Int32(vec![42]));
+
+    // Baseline 2: PLAIN data page alone decodes cleanly to [42].
+    let valid_plain = build_chunk(
+        &[(&plain_data_page, plain_uncomp, plain_comp)],
+        Encoding::Plain,
+    );
+    let col = common::decode_path(&valid_plain, 0, &["x"]).unwrap();
+    assert_eq!(col.values(), &TypedValues::Int32(vec![42]));
+
+    // Hostile 1 (isolates ordering without duplicates): PLAIN data page followed by FIRST dictionary page.
+    let late_first_dict = build_chunk(
+        &[
+            (&plain_data_page, plain_uncomp, plain_comp),
+            (&dict_page, dict_uncomp, dict_comp),
+        ],
+        Encoding::Plain,
+    );
+    let err = common::decode_path(&late_first_dict, 0, &["x"])
+        .expect_err("first dictionary page after PLAIN data page must be rejected");
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert_eq!(err.stage(), Some(Stage::Encoding));
+    assert!(
+        err.to_string().contains("dictionary"),
+        "expected dictionary rejection message, got: {err}"
+    );
+
+    // Hostile 2: trailing second dictionary page after dict + data page must also be rejected.
+    let late_second_dict = build_chunk(
+        &[
+            (&dict_page, dict_uncomp, dict_comp),
+            (&dict_data_page, dict_data_uncomp, dict_data_comp),
+            (&dict_page, dict_uncomp, dict_comp),
+        ],
+        Encoding::RleDictionary,
+    );
+    let err = common::decode_path(&late_second_dict, 0, &["x"])
+        .expect_err("trailing dictionary page after data page must be rejected");
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert_eq!(err.stage(), Some(Stage::Encoding));
+    assert!(
+        err.to_string().contains("dictionary"),
+        "expected dictionary rejection message, got: {err}"
+    );
+}
