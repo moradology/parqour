@@ -1228,6 +1228,167 @@ fn native_projjson_key_reference_and_empty_crs_resolution() {
 }
 
 #[test]
+fn unresolved_crs_multi_row_prunes_disjoint_y_conservatively() {
+    use crate::test_support::writer::*;
+
+    // Two row groups, each containing two disjoint-X points so `max_west > min_east`:
+    // RG 0: Y=[0, 0], X in {0, 1}
+    // RG 1: Y=[5, 5], X in {0, 1}
+    let cols = [
+        Column::binary(
+            "geometry",
+            vec![
+                encode_wkb_point(0.0, 0.0),
+                encode_wkb_point(1.0, 0.0),
+                encode_wkb_point(0.0, 5.0),
+                encode_wkb_point(1.0, 5.0),
+            ],
+        ),
+        Column::bbox(
+            "bbox",
+            [
+                [0.0, 0.0, 0.0, 0.0],
+                [1.0, 0.0, 1.0, 0.0],
+                [0.0, 5.0, 0.0, 5.0],
+                [1.0, 5.0, 1.0, 5.0],
+            ],
+        ),
+    ];
+    let make_geo = |crs: Value, edges: Option<&str>| {
+        let mut geom_col = serde_json::json!({
+            "encoding": "WKB",
+            "geometry_types": ["Point"],
+            "crs": crs,
+            "covering": {
+                "bbox": {
+                    "xmin": ["bbox", "xmin"],
+                    "ymin": ["bbox", "ymin"],
+                    "xmax": ["bbox", "xmax"],
+                    "ymax": ["bbox", "ymax"]
+                }
+            }
+        });
+        if let Some(e) = edges {
+            geom_col["edges"] = Value::String(e.to_owned());
+        }
+        serde_json::json!({
+            "version": "1.1.0",
+            "primary_column": "geometry",
+            "columns": { "geometry": geom_col }
+        })
+        .to_string()
+    };
+
+    let bytes = write_parquet(
+        &cols,
+        &WriterOptions::default()
+            .with_row_group_size(2)
+            .with_key_value("geo", make_geo(Value::Null, None)),
+    )
+    .unwrap();
+    let base_meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+
+    for crs in [Value::Null, serde_json::json!("EPSG:99999")] {
+        let mut meta = base_meta.clone();
+        set_geo_kv(&mut meta, make_geo(crs.clone(), None));
+        let idx = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+
+        // 2D outer bounds remain Unknown because X could wrap under an unresolved CRS.
+        assert_eq!(
+            idx.row_group_bounds(),
+            &[SpatialBoundEvidence::Unknown, SpatialBoundEvidence::Unknown]
+        );
+        assert_eq!(idx.file_bounds(), SpatialBoundEvidence::Unknown);
+
+        // Demonstrably disjoint Y queries are pruned at row-group and file level.
+        assert!(idx.can_prune_row_group(0, [0.0, 10.0, 1.0, 20.0]));
+        assert!(idx.can_prune_row_group(1, [0.0, 10.0, 1.0, 20.0]));
+        assert!(idx.can_prune_file([0.0, 10.0, 1.0, 20.0]));
+        assert!(idx.can_prune_row_group(0, [0.0, 2.0, 1.0, 3.0]));
+        assert!(idx.can_prune_row_group(1, [0.0, 2.0, 1.0, 3.0]));
+        // File Y spans [0, 5], so [2, 3] is NOT pruned at file level.
+        assert!(!idx.can_prune_file([0.0, 2.0, 1.0, 3.0]));
+
+        // Overlapping Y with disjoint X is NEVER pruned conservatively.
+        assert!(!idx.can_prune_row_group(0, [100.0, 0.0, 110.0, 0.0]));
+        assert!(!idx.can_prune_row_group(1, [100.0, 5.0, 110.0, 5.0]));
+        assert!(!idx.can_prune_file([100.0, 0.0, 110.0, 5.0]));
+
+        // Boundary-touching Y, inverted query X, and non-finite queries are NOT pruned.
+        assert!(!idx.can_prune_row_group(0, [0.0, 0.0, 1.0, 10.0]));
+        assert!(!idx.can_prune_row_group(0, [10.0, 10.0, 0.0, 20.0]));
+        assert!(!idx.can_prune_row_group(0, [0.0, f64::NAN, 1.0, 20.0]));
+    }
+
+    // Spherical edges must not prune even on disjoint Y.
+    let mut spherical_meta = base_meta.clone();
+    set_geo_kv(
+        &mut spherical_meta,
+        make_geo(Value::Null, Some("spherical")),
+    );
+    let spherical_idx = GeoParquetSpatialIndex::from_meta(&spherical_meta).unwrap();
+    assert!(!spherical_idx.can_prune_row_group(0, [0.0, 10.0, 1.0, 20.0]));
+    assert!(!spherical_idx.can_prune_file([0.0, 10.0, 1.0, 20.0]));
+
+    // Preserved validity guards on RG 0 (null, NaN, cardinality, undefined column order):
+    // corrupting RG 0 must prevent pruning RG 0 AND prevent file-level pruning, while RG 1
+    // remains prunable on disjoint Y.
+    let bbox_cols = GeoParquetSpatialIndex::from_meta(&base_meta)
+        .unwrap()
+        .bbox_cols()
+        .unwrap();
+
+    // 1. Non-zero null_count on xmin
+    let mut null_meta = base_meta.clone();
+    null_meta.row_groups[0].columns[bbox_cols.xmin]
+        .meta_data
+        .as_mut()
+        .unwrap()
+        .statistics
+        .as_mut()
+        .unwrap()
+        .null_count = Some(1);
+    let null_idx = GeoParquetSpatialIndex::from_meta(&null_meta).unwrap();
+    assert!(!null_idx.can_prune_row_group(0, [0.0, 10.0, 1.0, 20.0]));
+    assert!(null_idx.can_prune_row_group(1, [0.0, 10.0, 1.0, 20.0]));
+    assert!(!null_idx.can_prune_file([0.0, 10.0, 1.0, 20.0]));
+
+    // 2. Absent nan_count on ymin
+    let mut nan_meta = base_meta.clone();
+    nan_meta.row_groups[0].columns[bbox_cols.ymin]
+        .meta_data
+        .as_mut()
+        .unwrap()
+        .statistics
+        .as_mut()
+        .unwrap()
+        .nan_count = None;
+    let nan_idx = GeoParquetSpatialIndex::from_meta(&nan_meta).unwrap();
+    assert!(!nan_idx.can_prune_row_group(0, [0.0, 10.0, 1.0, 20.0]));
+    assert!(!nan_idx.can_prune_file([0.0, 10.0, 1.0, 20.0]));
+
+    // 3. Mismatched cardinality on ymax
+    let mut card_meta = base_meta.clone();
+    card_meta.row_groups[0].columns[bbox_cols.ymax]
+        .meta_data
+        .as_mut()
+        .unwrap()
+        .num_values = 1;
+    let card_idx = GeoParquetSpatialIndex::from_meta(&card_meta).unwrap();
+    assert!(!card_idx.can_prune_row_group(0, [0.0, 10.0, 1.0, 20.0]));
+    assert!(!card_idx.can_prune_file([0.0, 10.0, 1.0, 20.0]));
+
+    // 4. ColumnOrder::Undefined on ymin
+    let mut order_meta = base_meta;
+    order_meta.column_orders[bbox_cols.ymin] = ColumnOrder::Undefined;
+    let order_idx = GeoParquetSpatialIndex::from_meta(&order_meta).unwrap();
+    assert!(!order_idx.can_prune_row_group(0, [0.0, 10.0, 1.0, 20.0]));
+    assert!(!order_idx.can_prune_file([0.0, 10.0, 1.0, 20.0]));
+}
+
+#[test]
 fn geo_bbox_float_roundtrip_preserves_exact_f64_bits() {
     let exact = 12.345678901234587_f64;
     let raw = format!(
