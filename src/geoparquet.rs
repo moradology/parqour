@@ -1137,6 +1137,9 @@ fn heuristic_bbox(meta: &FileMetaData, geo: Option<&GeoParquetMeta>) -> Option<B
 }
 
 /// Spatial evidence from the selected geometry chunk's native statistics.
+///
+/// Requires `cm.num_values() == rg.num_rows()` on non-empty row groups before trusting either
+/// native `geospatial_statistics` bounds or an all-null (`Empty`) claim.
 pub fn extract_rg_geospatial_evidence(
     rg: &RowGroupMetaData,
     geom_leaf_idx: usize,
@@ -1147,6 +1150,9 @@ pub fn extract_rg_geospatial_evidence(
     let Some(cm) = rg.column(geom_leaf_idx) else {
         return SpatialBoundEvidence::Unknown;
     };
+    if cm.num_values() != rg.num_rows() {
+        return SpatialBoundEvidence::Unknown;
+    }
     if let Some(b) = cm.geospatial_statistics().and_then(|s| s.bbox) {
         let coords = b.to_xy_array();
         if coords.iter().all(|x| x.is_finite()) && b.ymin <= b.ymax {
@@ -1160,10 +1166,11 @@ pub fn extract_rg_geospatial_evidence(
 
 /// Per-row-group [`SpatialBoundEvidence`] from `bbox` column-chunk statistics.
 ///
-/// Promotes to [`SpatialBoundEvidence::KnownOuterBound`] only when every bbox column has exact
-/// (non-legacy) bounds under `ColumnOrder::TypeDefinedOrder`, proven zero nulls (or a required
-/// column), proven zero NaNs, and non-inverted extrema. Empty row groups are
-/// [`SpatialBoundEvidence::Empty`]; anything else is [`SpatialBoundEvidence::Unknown`].
+/// Promotes to [`SpatialBoundEvidence::KnownOuterBound`] only when every bbox column is
+/// non-repeated, has `num_values == rg.num_rows()`, has exact (non-legacy) bounds under
+/// `ColumnOrder::TypeDefinedOrder`, proven zero nulls (or a required column), proven zero NaNs,
+/// and non-inverted extrema. Empty row groups are [`SpatialBoundEvidence::Empty`]; anything else
+/// is [`SpatialBoundEvidence::Unknown`].
 pub fn extract_rg_bbox_evidence(
     rg: &RowGroupMetaData,
     bbox_cols: Option<BboxCols>,
@@ -1187,8 +1194,12 @@ fn covering_evidence(
         return SpatialBoundEvidence::Unknown;
     };
     let stat_for = |li: usize| -> Option<(f64, f64)> {
-        let st = rg.column(li)?.statistics()?;
+        let cm = rg.column(li)?;
         let leaf = meta.leaves.get(li)?;
+        if leaf.is_repeated() || !leaf.has_valid_cardinality(cm.num_values(), rg.num_rows()) {
+            return None;
+        }
+        let st = cm.statistics()?;
         // If any row in this non-empty row group may have a null bbox value, that row
         // could still carry a valid geometry requiring WKB inspection, so we cannot prune
         // the row group from non-null bbox statistics alone.
@@ -1319,9 +1330,7 @@ impl GeoParquetSpatialIndex {
                     None
                 }
             });
-        let geometry_leaf = column
-            .and_then(|_| meta.leaf_by_path(&[&column_name]))
-            .filter(|leaf| leaf.max_rep_level == 0);
+        let geometry_leaf = column.and_then(|_| meta.leaf_by_path(&[&column_name]));
         let crs_semantics = column
             .map(|c| c.crs_state.pruning_semantics())
             .unwrap_or(CrsSemantics::Unresolved);
@@ -1344,15 +1353,32 @@ impl GeoParquetSpatialIndex {
             .row_groups
             .iter()
             .map(|rg| {
-                if let Some(leaf) = geometry_leaf
-                    && rg
+                if let Some(leaf) = geometry_leaf {
+                    if rg.num_rows > 0 {
+                        if leaf.is_repeated() {
+                            return SpatialBoundEvidence::Unknown;
+                        }
+                        let Some(cm) = rg.column(leaf.leaf_index) else {
+                            return SpatialBoundEvidence::Unknown;
+                        };
+                        if !leaf.has_valid_cardinality(cm.num_values(), rg.num_rows) {
+                            return SpatialBoundEvidence::Unknown;
+                        }
+                        if cm.geospatial_statistics().is_some() {
+                            let evidence = extract_rg_geospatial_evidence(rg, leaf.leaf_index);
+                            if evidence != SpatialBoundEvidence::Unknown {
+                                return evidence;
+                            }
+                        }
+                    } else if rg
                         .column(leaf.leaf_index)
                         .and_then(|cm| cm.geospatial_statistics())
                         .is_some()
-                {
-                    let evidence = extract_rg_geospatial_evidence(rg, leaf.leaf_index);
-                    if evidence != SpatialBoundEvidence::Unknown {
-                        return evidence;
+                    {
+                        let evidence = extract_rg_geospatial_evidence(rg, leaf.leaf_index);
+                        if evidence != SpatialBoundEvidence::Unknown {
+                            return evidence;
+                        }
                     }
                 }
                 if !planar_edges && rg.num_rows > 0 {
