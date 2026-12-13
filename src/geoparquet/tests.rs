@@ -1156,3 +1156,73 @@ fn wrapping_coverings_share_a_dateline_interval() {
         assert!(!index.can_prune_row_group(0, [x, 4., x, 4.]));
     }
 }
+
+#[test]
+fn native_projjson_key_reference_and_empty_crs_resolution() {
+    use crate::test_support::writer::*;
+    let bytes = write_geoparquet(
+        &[Column::binary(
+            "geometry",
+            vec![encode_wkb_point(-122.4, 37.7)],
+        )],
+        &GeoParquetSpec::new()
+            .with_mode(GeoParquetWriteMode::Native2_0)
+            .without_bbox_column(),
+        &WriterOptions::default(),
+    )
+    .unwrap();
+    let base_meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+
+    // 1. Empty native CRS string defaults to OGC:CRS84 (same as unset).
+    let mut empty_crs = base_meta.clone();
+    empty_crs.leaves[0].logical_type = Some(LogicalType::Geometry {
+        crs: Some(String::new()),
+    });
+    let idx = GeoParquetSpatialIndex::from_meta(&empty_crs).unwrap();
+    assert_eq!(idx.crs_state(), Some(&GeoCrsState::DefaultCrs84));
+    assert!(idx.can_prune_row_group(0, [10., 37., 20., 38.]));
+
+    // 2. Whitespace-only native CRS string is still rejected.
+    let mut ws_crs = base_meta.clone();
+    ws_crs.leaves[0].logical_type = Some(LogicalType::Geometry {
+        crs: Some("   ".to_owned()),
+    });
+    assert!(matches!(
+        parse_geo_metadata(&ws_crs),
+        Err(ParquetError::Corrupt { .. })
+    ));
+
+    // 3. `projjson:<key_name>` resolves PROJJSON from raw file key-value metadata.
+    let mut ref_meta = base_meta.clone();
+    ref_meta.leaves[0].logical_type = Some(LogicalType::Geometry {
+        crs: Some("projjson:my_crs".to_owned()),
+    });
+    ref_meta.key_value_metadata_raw.push((
+        b"my_crs".to_vec(),
+        Some(
+            br#"{"type":"ProjectedCRS","name":"WGS 84 / Pseudo-Mercator","id":{"authority":"EPSG","code":3857}}"#
+                .to_vec(),
+        ),
+    ));
+    let idx = GeoParquetSpatialIndex::from_meta(&ref_meta).unwrap();
+    let crs = idx.crs_state().unwrap().declared().unwrap();
+    assert_eq!(crs.authority(), Some("EPSG"));
+    assert_eq!(crs.code(), Some(3857));
+    assert_eq!(crs.crs_type(), Some("ProjectedCRS"));
+    assert!(idx.can_prune_row_group(0, [10., 37., 20., 38.]));
+
+    // 4. Non-UTF-8 bytes in the referenced PROJJSON key are rejected as Corrupt.
+    let mut bad_utf8 = base_meta;
+    bad_utf8.leaves[0].logical_type = Some(LogicalType::Geometry {
+        crs: Some("projjson:bad_utf8".to_owned()),
+    });
+    bad_utf8
+        .key_value_metadata_raw
+        .push((b"bad_utf8".to_vec(), Some(vec![0xFF, 0xFE])));
+    assert!(matches!(
+        parse_geo_metadata(&bad_utf8),
+        Err(ParquetError::Corrupt { .. })
+    ));
+}
