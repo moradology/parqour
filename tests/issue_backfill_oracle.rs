@@ -55,7 +55,6 @@ fn single_col_file(
 }
 
 #[test]
-#[ignore = "tracks #87: reject missing required Thrift fields in PageHeader, ColumnMetaData, and LogicalType (and enforce union semantics)"]
 fn issue_87_missing_required_data_page_encoding_field_rejected() {
     // Hand-build a DataPage v1 header omitting required field 2 (`encoding`).
     let payload = 42i32.to_le_bytes();
@@ -90,7 +89,6 @@ fn issue_87_missing_required_data_page_encoding_field_rejected() {
 }
 
 #[test]
-#[ignore = "tracks #89: require exact DELTA payload consumption at data-page boundaries"]
 fn issue_89_delta_binary_packed_rejects_trailing_garbage_bytes() {
     // Valid DELTA_BINARY_PACKED encoding of 1 value [42], followed by 2 trailing garbage bytes.
     let mut payload = Vec::new();
@@ -272,7 +270,6 @@ fn issue_99_all_null_page_validation_and_rle_value_bit_width() {
 }
 
 #[test]
-#[ignore = "tracks #100: DELTA_BINARY_PACKED accepts bit widths 33..=64 / i64 headers for INT32, and misclassifies CompactReader errors as Stage::Footer"]
 fn issue_100_delta_binary_packed_int32_overflow_and_error_stage() {
     // Part 1: INT32 DELTA_BINARY_PACKED with out-of-range i64 first_value (i32::MAX + 1).
     let mut payload = Vec::new();

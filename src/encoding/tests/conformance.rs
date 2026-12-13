@@ -609,3 +609,125 @@ fn packed_layout_across_encodings() {
         check(&decode_page(page, &payload).unwrap());
     }
 }
+
+#[test]
+fn delta_trailing_bytes_int32_bounds_and_encoding_stage() {
+    use crate::Stage;
+
+    // 1. DELTA_BINARY_PACKED trailing bytes rejected for both INT32 and INT64.
+    let mut single_val = vec![0x80, 1, 4, 1];
+    encode_zigzag_i64(42, &mut single_val);
+    let mut with_trailing = single_val.clone();
+    with_trailing.push(0x00);
+    for pt in [PhysicalType::Int32, PhysicalType::Int64] {
+        decode_page(spec(1, pt, Encoding::DeltaBinaryPacked), &single_val).unwrap();
+        let err = decode_page(spec(1, pt, Encoding::DeltaBinaryPacked), &with_trailing)
+            .expect_err("trailing bytes must be rejected");
+        assert_eq!(err.stage(), Some(Stage::Encoding));
+    }
+
+    // 2. DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY reject trailing payload bytes.
+    let mut delta_len = vec![0x80, 1, 4, 1];
+    encode_zigzag_i64(2, &mut delta_len);
+    delta_len.extend_from_slice(b"ab");
+    decode_page(
+        spec(1, PhysicalType::ByteArray, Encoding::DeltaLengthByteArray),
+        &delta_len,
+    )
+    .unwrap();
+    delta_len.push(b'X');
+    let err = decode_page(
+        spec(1, PhysicalType::ByteArray, Encoding::DeltaLengthByteArray),
+        &delta_len,
+    )
+    .expect_err("DELTA_LENGTH_BYTE_ARRAY trailing bytes must be rejected");
+    assert_eq!(err.stage(), Some(Stage::Encoding));
+
+    // DELTA_BYTE_ARRAY: prefixes [0], suffix lengths [2], data "ab" + trailing "X".
+    let mut delta_ba = vec![0x80, 1, 4, 1, 0, 0x80, 1, 4, 1, 4];
+    delta_ba.extend_from_slice(b"ab");
+    decode_page(
+        spec(1, PhysicalType::ByteArray, Encoding::DeltaByteArray),
+        &delta_ba,
+    )
+    .unwrap();
+    delta_ba.push(b'X');
+    let err = decode_page(
+        spec(1, PhysicalType::ByteArray, Encoding::DeltaByteArray),
+        &delta_ba,
+    )
+    .expect_err("DELTA_BYTE_ARRAY trailing bytes must be rejected");
+    assert_eq!(err.stage(), Some(Stage::Encoding));
+
+    // 3. INT32 DELTA_BINARY_PACKED rejects overflowing first_value, overflowing min_delta, and bit width > 32.
+    for bad_first in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1] {
+        let mut raw = vec![0x80, 1, 4, 1];
+        encode_zigzag_i64(bad_first, &mut raw);
+        let err = decode_page(
+            spec(1, PhysicalType::Int32, Encoding::DeltaBinaryPacked),
+            &raw,
+        )
+        .expect_err("overflowing INT32 first_value must fail");
+        assert_eq!(err.stage(), Some(Stage::Encoding));
+    }
+
+    // Exact i32-difference min_delta bounds (e.g. i32::MAX -> i32::MIN = -4294967295 as emitted by DuckDB)
+    // are accepted, while values outside [-u32::MAX, u32::MAX] are rejected.
+    let mut wrap_i32 = vec![0x80, 1, 4, 2];
+    encode_zigzag_i64(i64::from(i32::MAX), &mut wrap_i32);
+    encode_zigzag_i64(-i64::from(u32::MAX), &mut wrap_i32);
+    wrap_i32.extend_from_slice(&[0, 0, 0, 0]);
+    let col = decode_page(
+        spec(2, PhysicalType::Int32, Encoding::DeltaBinaryPacked),
+        &wrap_i32,
+    )
+    .unwrap();
+    assert_eq!(
+        col.into_flat_i32().unwrap(),
+        [Some(i32::MAX), Some(i32::MIN)]
+    );
+
+    for bad_min_delta in [i64::from(u32::MAX) + 1, -i64::from(u32::MAX) - 1] {
+        let mut raw = vec![0x80, 1, 4, 2, 0];
+        encode_zigzag_i64(bad_min_delta, &mut raw);
+        raw.extend_from_slice(&[0, 0, 0, 0]);
+        let err = decode_page(
+            spec(2, PhysicalType::Int32, Encoding::DeltaBinaryPacked),
+            &raw,
+        )
+        .expect_err("out-of-range INT32 min_delta must fail");
+        assert_eq!(err.stage(), Some(Stage::Encoding));
+    }
+
+    for bad_bw in [34u8, 64] {
+        let mut raw = vec![0x80, 1, 4, 2, 0, 0, bad_bw, 0, 0, 0];
+        raw.resize(raw.len() + (32usize * bad_bw as usize).div_ceil(8), 0);
+        let err = decode_page(
+            spec(2, PhysicalType::Int32, Encoding::DeltaBinaryPacked),
+            &raw,
+        )
+        .expect_err("INT32 bit width > 33 must fail");
+        assert_eq!(err.stage(), Some(Stage::Encoding));
+    }
+
+    // Valid INT32 bit width = 32 succeeds.
+    let mut bw32 = vec![0x80, 1, 4, 2, 0, 0, 32, 0, 0, 0];
+    bw32.extend_from_slice(&7u32.to_le_bytes());
+    bw32.resize(bw32.len() + 31 * 4, 0);
+    let col = decode_page(
+        spec(2, PhysicalType::Int32, Encoding::DeltaBinaryPacked),
+        &bw32,
+    )
+    .unwrap();
+    assert_eq!(col.into_flat_i32().unwrap(), [Some(0), Some(7)]);
+
+    // 4. Truncated DELTA header and miniblock report Stage::Encoding (not Stage::Footer).
+    for trunc in [&[0x80u8][..], &[0x80, 1, 4, 2, 0, 0, 8, 0, 0, 0][..]] {
+        let err = decode_page(
+            spec(2, PhysicalType::Int32, Encoding::DeltaBinaryPacked),
+            trunc,
+        )
+        .expect_err("truncated DELTA must fail");
+        assert_eq!(err.stage(), Some(Stage::Encoding));
+    }
+}

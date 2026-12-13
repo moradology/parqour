@@ -9,7 +9,7 @@ use crate::metadata::{
     ColumnMetaData, CompressionCodec, Encoding, LeafColumn, PageHeaderKind, PhysicalType,
     read_page_header,
 };
-use crate::{ParquetError, Unsupported};
+use crate::{ParquetError, Stage, Unsupported};
 
 mod rle;
 use rle::{RleRuns, Run};
@@ -2060,7 +2060,16 @@ fn decode_page_values(
                 let TypedValues::Int32(dst) = out else {
                     unreachable!();
                 };
-                decode_delta_binary_packed_into(src, non_null, dst, |v| v as i32)?;
+                // Unwrapped i64 delta encoders (e.g. DuckDB) can emit differences in [-u32::MAX, u32::MAX],
+                // whose range span 2 * u32::MAX = 2^33 - 2 requires up to 33 bits.
+                let consumed =
+                    decode_delta_binary_packed_into(src, non_null, 33, dst, |v| v as i32)?;
+                if consumed != src.len() {
+                    return Err(ParquetError::encoding(format!(
+                        "DELTA_BINARY_PACKED trailing bytes: consumed {consumed} of {} bytes",
+                        src.len()
+                    )));
+                }
                 Ok(())
             }
             PhysicalType::Int64 => {
@@ -2068,7 +2077,13 @@ fn decode_page_values(
                 let TypedValues::Int64(dst) = out else {
                     unreachable!();
                 };
-                decode_delta_binary_packed_into(src, non_null, dst, |v| v)?;
+                let consumed = decode_delta_binary_packed_into(src, non_null, 64, dst, |v| v)?;
+                if consumed != src.len() {
+                    return Err(ParquetError::encoding(format!(
+                        "DELTA_BINARY_PACKED trailing bytes: consumed {consumed} of {} bytes",
+                        src.len()
+                    )));
+                }
                 Ok(())
             }
             other => Err(ParquetError::from(Unsupported::Encoding(format!(
@@ -2590,6 +2605,18 @@ fn decode_byte_stream_split(
 fn decode_delta_binary_packed_into<T>(
     src: &[u8],
     expected_count: usize,
+    max_bit_width: u8,
+    out: &mut Vec<T>,
+    convert: impl FnMut(i64) -> T,
+) -> Result<usize, ParquetError> {
+    decode_delta_binary_packed_into_inner(src, expected_count, max_bit_width, out, convert)
+        .map_err(|e| e.at_stage(Stage::Encoding))
+}
+
+fn decode_delta_binary_packed_into_inner<T>(
+    src: &[u8],
+    expected_count: usize,
+    max_bit_width: u8,
     out: &mut Vec<T>,
     mut convert: impl FnMut(i64) -> T,
 ) -> Result<usize, ParquetError> {
@@ -2598,6 +2625,12 @@ fn decode_delta_binary_packed_into<T>(
     let miniblocks_per_block = r.read_varint_u32()? as usize;
     let total_count = r.read_varint_u32()? as usize;
     let first_value = r.read_i64()?;
+    let is_int32 = max_bit_width <= 33;
+    if is_int32 && i32::try_from(first_value).is_err() {
+        return Err(ParquetError::encoding(format!(
+            "DELTA_BINARY_PACKED INT32 first_value {first_value} overflows i32"
+        )));
+    }
     if block_size == 0
         || miniblocks_per_block == 0
         || !block_size.is_multiple_of(128)
@@ -2625,14 +2658,21 @@ fn decode_delta_binary_packed_into<T>(
 
     while emitted < total_count {
         let min_delta = r.read_i64()?;
+        // For INT32, real writers (e.g. DuckDB) may emit the exact unwrapped i64 difference
+        // between two i32 values: [i32::MIN - i32::MAX, i32::MAX - i32::MIN] = [-u32::MAX, u32::MAX].
+        if is_int32 && !(-i64::from(u32::MAX)..=i64::from(u32::MAX)).contains(&min_delta) {
+            return Err(ParquetError::encoding(format!(
+                "DELTA_BINARY_PACKED INT32 min_delta {min_delta} out of i32 difference range"
+            )));
+        }
         let bws = r.read_bytes(miniblocks_per_block)?;
         for &bw in bws {
             if emitted >= total_count {
                 break;
             }
-            if bw > 64 {
+            if bw > max_bit_width {
                 return Err(ParquetError::encoding(format!(
-                    "invalid DELTA_BINARY_PACKED bit width {bw}"
+                    "invalid DELTA_BINARY_PACKED bit width {bw} (max {max_bit_width})"
                 )));
             }
             let total_bits = vals_per_mini.checked_mul(bw as usize).ok_or_else(|| {
@@ -2658,7 +2698,15 @@ fn decode_delta_binary_packed_into<T>(
                     delta = ((acc >> bit_off) as u64) & mask;
                 }
                 bit_pos += bw as usize;
-                prev = prev.wrapping_add(min_delta).wrapping_add(delta as i64);
+                prev = if is_int32 {
+                    i64::from(
+                        (prev as i32)
+                            .wrapping_add(min_delta as i32)
+                            .wrapping_add(delta as i32),
+                    )
+                } else {
+                    prev.wrapping_add(min_delta).wrapping_add(delta as i64)
+                };
                 out.push(convert(prev));
             }
             emitted += take;
@@ -2673,7 +2721,7 @@ fn decode_delta_binary_packed(
     expected_count: usize,
 ) -> Result<(Vec<i64>, usize), ParquetError> {
     let mut out = Vec::new();
-    let used = decode_delta_binary_packed_into(src, expected_count, &mut out, |v| v)?;
+    let used = decode_delta_binary_packed_into(src, expected_count, 64, &mut out, |v| v)?;
     Ok((out, used))
 }
 
@@ -2684,7 +2732,7 @@ fn delta_lengths_into<'a>(
     lengths: &mut Vec<i64>,
 ) -> Result<&'a [u8], ParquetError> {
     lengths.clear();
-    let used = decode_delta_binary_packed_into(src, count, lengths, |v| v)?;
+    let used = decode_delta_binary_packed_into(src, count, 64, lengths, |v| v)?;
     let data = &src[used..];
     let mut total = 0usize;
     for &len in lengths.iter() {
@@ -2696,6 +2744,12 @@ fn delta_lengths_into<'a>(
             .ok_or_else(|| {
                 ParquetError::encoding("truncated DELTA_LENGTH_BYTE_ARRAY payload".into())
             })?;
+    }
+    if total != data.len() {
+        return Err(ParquetError::encoding(format!(
+            "DELTA_LENGTH_BYTE_ARRAY trailing bytes: consumed {total} of {} payload bytes",
+            data.len()
+        )));
     }
     Ok(&data[..total])
 }
@@ -2713,7 +2767,7 @@ fn decode_delta_byte_array_with_scratch(
     lengths: &mut Vec<i64>,
 ) -> Result<usize, ParquetError> {
     prefixes.clear();
-    let used = decode_delta_binary_packed_into(src, count, prefixes, |v| v)?;
+    let used = decode_delta_binary_packed_into(src, count, 64, prefixes, |v| v)?;
     let mut suffixes = delta_lengths_into(&src[used..], count, lengths)?;
     let mut prev = if carry {
         out.iter().next_back().map_or(0, <[_]>::len)

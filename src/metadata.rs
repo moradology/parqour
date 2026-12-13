@@ -1571,45 +1571,61 @@ fn read_schema_element(r: &mut CompactReader<'_>) -> Result<SchemaElement, Parqu
 
 fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetError> {
     let mut last = 0i16;
-    let mut out = LogicalType::Other;
+    let mut out: Option<LogicalType> = None;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
-        match (fid, wire) {
+        if out.is_some() {
+            return Err(ParquetError::footer(
+                "LogicalType union has multiple members".into(),
+            ));
+        }
+        let member = match (fid, wire) {
             (1, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::String;
+                LogicalType::String
             }
             (2, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::Map;
+                LogicalType::Map
             }
             (3, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::List;
+                LogicalType::List
             }
             (4, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::Enum;
+                LogicalType::Enum
             }
             (5, CompactType::Struct) => {
                 let mut dl = 0i16;
-                let mut scale = 0i32;
-                let mut precision = 0i32;
+                let mut scale = None;
+                let mut precision = None;
                 while let Some((dfid, dwire)) = r.read_field_header(&mut dl)? {
                     match (dfid, dwire) {
-                        (1, CompactType::I32) => scale = r.read_i32()?,
-                        (2, CompactType::I32) => precision = r.read_i32()?,
+                        (1, CompactType::I32) => scale = Some(r.read_i32()?),
+                        (2, CompactType::I32) => precision = Some(r.read_i32()?),
                         (_, w) => r.skip_value(w)?,
                     }
                 }
-                out = LogicalType::Decimal { scale, precision };
+                let scale = scale.ok_or_else(|| {
+                    ParquetError::footer("DecimalType missing required scale field".into())
+                })?;
+                let precision = precision.ok_or_else(|| {
+                    ParquetError::footer("DecimalType missing required precision field".into())
+                })?;
+                if precision <= 0 || scale < 0 || scale > precision {
+                    return Err(ParquetError::footer(format!(
+                        "invalid DecimalType parameters: precision={precision}, scale={scale}"
+                    )));
+                }
+                LogicalType::Decimal { scale, precision }
             }
             (6, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::Date;
+                LogicalType::Date
             }
             (7 | 8, CompactType::Struct) => {
                 let (is_adjusted_to_utc, unit) = read_time_or_timestamp_type(r)?;
-                out = match unit {
+                match unit {
                     Some(unit) if fid == 7 => LogicalType::Time {
                         is_adjusted_to_utc,
                         unit,
@@ -1619,44 +1635,55 @@ fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetEr
                         unit,
                     },
                     None => LogicalType::Other,
-                };
+                }
             }
             (10, CompactType::Struct) => {
                 let mut il = 0i16;
-                let mut bit_width = 0i8;
-                let mut is_signed = true;
+                let mut bit_width = None;
+                let mut is_signed = None;
                 while let Some((ifid, iwire)) = r.read_field_header(&mut il)? {
                     match (ifid, iwire) {
-                        (1, CompactType::Byte) => bit_width = r.read_u8()? as i8,
-                        (2, CompactType::BoolTrue) => is_signed = true,
-                        (2, CompactType::BoolFalse) => is_signed = false,
+                        (1, CompactType::Byte) => bit_width = Some(r.read_u8()? as i8),
+                        (2, CompactType::BoolTrue) => is_signed = Some(true),
+                        (2, CompactType::BoolFalse) => is_signed = Some(false),
                         (_, w) => r.skip_value(w)?,
                     }
                 }
-                out = LogicalType::Integer {
+                let bit_width = bit_width.ok_or_else(|| {
+                    ParquetError::footer("IntType missing required bitWidth field".into())
+                })?;
+                let is_signed = is_signed.ok_or_else(|| {
+                    ParquetError::footer("IntType missing required isSigned field".into())
+                })?;
+                if !matches!(bit_width, 8 | 16 | 32 | 64) {
+                    return Err(ParquetError::footer(format!(
+                        "invalid IntType bitWidth: {bit_width}"
+                    )));
+                }
+                LogicalType::Integer {
                     bit_width,
                     is_signed,
-                };
+                }
             }
             (11, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::Unknown;
+                LogicalType::Unknown
             }
             (12, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::Json;
+                LogicalType::Json
             }
             (13, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::Bson;
+                LogicalType::Bson
             }
             (14, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::Uuid;
+                LogicalType::Uuid
             }
             (15, CompactType::Struct) => {
                 r.skip_value(wire)?;
-                out = LogicalType::Float16;
+                LogicalType::Float16
             }
             (17 | 18, CompactType::Struct) => {
                 let mut nested = 0;
@@ -1671,43 +1698,69 @@ fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetEr
                         (_, w) => r.skip_value(w)?,
                     }
                 }
-                out = if fid == 17 {
+                if fid == 17 {
                     LogicalType::Geometry { crs }
                 } else {
                     LogicalType::Geography { crs, algorithm }
-                };
+                }
             }
-            (_, w) => r.skip_value(w)?,
-        }
+            (_, w) => {
+                r.skip_value(w)?;
+                LogicalType::Other
+            }
+        };
+        out = Some(member);
     }
-    Ok(out)
+    out.ok_or_else(|| ParquetError::footer("LogicalType union has no member".into()))
 }
 
 fn read_time_or_timestamp_type(
     r: &mut CompactReader<'_>,
 ) -> Result<(bool, Option<TimeUnit>), ParquetError> {
     let mut last = 0i16;
-    let mut is_adjusted_to_utc = false;
-    let mut unit = None;
+    let mut is_adjusted_to_utc = None;
+    let mut unit: Option<Option<TimeUnit>> = None;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
-            (1, CompactType::BoolTrue) => is_adjusted_to_utc = true,
-            (1, CompactType::BoolFalse) => is_adjusted_to_utc = false,
+            (1, CompactType::BoolTrue) => is_adjusted_to_utc = Some(true),
+            (1, CompactType::BoolFalse) => is_adjusted_to_utc = Some(false),
             (2, CompactType::Struct) => {
                 let mut ul = 0i16;
+                let mut seen_unit_member = false;
+                let mut parsed_unit = None;
                 while let Some((ufid, uwire)) = r.read_field_header(&mut ul)? {
+                    if seen_unit_member {
+                        return Err(ParquetError::footer(
+                            "TimeUnit union has multiple members".into(),
+                        ));
+                    }
+                    seen_unit_member = true;
                     r.skip_value(uwire)?;
-                    unit = match (ufid, uwire) {
+                    parsed_unit = match (ufid, uwire) {
                         (1, CompactType::Struct) => Some(TimeUnit::Millis),
                         (2, CompactType::Struct) => Some(TimeUnit::Micros),
                         (3, CompactType::Struct) => Some(TimeUnit::Nanos),
+                        (1..=3, _) => {
+                            return Err(ParquetError::footer(
+                                "invalid TimeUnit member wire type".into(),
+                            ));
+                        }
                         _ => None,
                     };
                 }
+                if !seen_unit_member {
+                    return Err(ParquetError::footer("TimeUnit union has no member".into()));
+                }
+                unit = Some(parsed_unit);
             }
             (_, w) => r.skip_value(w)?,
         }
     }
+    let is_adjusted_to_utc = is_adjusted_to_utc.ok_or_else(|| {
+        ParquetError::footer("Time/Timestamp missing required isAdjustedToUTC field".into())
+    })?;
+    let unit = unit
+        .ok_or_else(|| ParquetError::footer("Time/Timestamp missing required unit field".into()))?;
     Ok((is_adjusted_to_utc, unit))
 }
 
@@ -1790,23 +1843,23 @@ fn read_column_chunk(r: &mut CompactReader<'_>) -> Result<ColumnChunkMetaData, P
 
 fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, ParquetError> {
     let mut last = 0i16;
-    let mut physical_type = PhysicalType::ByteArray;
+    let mut physical_type = None;
     let mut encodings = Vec::new();
     let mut seen_encodings = false;
     let mut path_in_schema = Vec::new();
     let mut seen_path = false;
-    let mut codec = CompressionCodec::Uncompressed;
-    let mut num_values = 0i64;
-    let mut total_uncompressed_size = 0i64;
-    let mut total_compressed_size = 0i64;
-    let mut data_page_offset = 0i64;
+    let mut codec = None;
+    let mut num_values = None;
+    let mut total_uncompressed_size = None;
+    let mut total_compressed_size = None;
+    let mut data_page_offset = None;
     let mut dictionary_page_offset = None;
     let mut statistics = None;
     let mut geospatial_statistics = None;
 
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
-            (1, CompactType::I32) => physical_type = PhysicalType::from(r.read_i32()?),
+            (1, CompactType::I32) => physical_type = Some(PhysicalType::from(r.read_i32()?)),
             (2, CompactType::List) => {
                 if seen_encodings {
                     return Err(ParquetError::footer(
@@ -1837,11 +1890,11 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
                     path_in_schema.push(r.read_string()?);
                 }
             }
-            (4, CompactType::I32) => codec = CompressionCodec::from(r.read_i32()?),
-            (5, CompactType::I64) => num_values = r.read_i64()?,
-            (6, CompactType::I64) => total_uncompressed_size = r.read_i64()?,
-            (7, CompactType::I64) => total_compressed_size = r.read_i64()?,
-            (9, CompactType::I64) => data_page_offset = r.read_i64()?,
+            (4, CompactType::I32) => codec = Some(CompressionCodec::from(r.read_i32()?)),
+            (5, CompactType::I64) => num_values = Some(r.read_i64()?),
+            (6, CompactType::I64) => total_uncompressed_size = Some(r.read_i64()?),
+            (7, CompactType::I64) => total_compressed_size = Some(r.read_i64()?),
+            (9, CompactType::I64) => data_page_offset = Some(r.read_i64()?),
             (11, CompactType::I64) => dictionary_page_offset = Some(r.read_i64()?),
             (12, CompactType::Struct) => statistics = Some(read_statistics(r)?),
             (17, CompactType::Struct) => {
@@ -1850,6 +1903,34 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
             (_, w) => r.skip_value(w)?,
         }
     }
+
+    let physical_type = physical_type
+        .ok_or_else(|| ParquetError::footer("ColumnMetaData missing required type field".into()))?;
+    if !seen_encodings {
+        return Err(ParquetError::footer(
+            "ColumnMetaData missing required encodings field".into(),
+        ));
+    }
+    if !seen_path {
+        return Err(ParquetError::footer(
+            "ColumnMetaData missing required path_in_schema field".into(),
+        ));
+    }
+    let codec = codec.ok_or_else(|| {
+        ParquetError::footer("ColumnMetaData missing required codec field".into())
+    })?;
+    let num_values = num_values.ok_or_else(|| {
+        ParquetError::footer("ColumnMetaData missing required num_values field".into())
+    })?;
+    let total_uncompressed_size = total_uncompressed_size.ok_or_else(|| {
+        ParquetError::footer("ColumnMetaData missing required total_uncompressed_size field".into())
+    })?;
+    let total_compressed_size = total_compressed_size.ok_or_else(|| {
+        ParquetError::footer("ColumnMetaData missing required total_compressed_size field".into())
+    })?;
+    let data_page_offset = data_page_offset.ok_or_else(|| {
+        ParquetError::footer("ColumnMetaData missing required data_page_offset field".into())
+    })?;
 
     Ok(ColumnMetaData {
         physical_type,
@@ -2194,8 +2275,8 @@ fn read_page_header_inner(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetEr
     let mut r = CompactReader::new(bytes);
     let mut crc = None;
     let mut page_type = None;
-    let mut uncompressed_page_size = 0i32;
-    let mut compressed_page_size = 0i32;
+    let mut uncompressed_page_size = None;
+    let mut compressed_page_size = None;
     let mut body = None;
 
     let mut last = 0i16;
@@ -2212,8 +2293,8 @@ fn read_page_header_inner(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetEr
                     }
                 });
             }
-            (2, CompactType::I32) => uncompressed_page_size = r.read_i32()?,
-            (3, CompactType::I32) => compressed_page_size = r.read_i32()?,
+            (2, CompactType::I32) => uncompressed_page_size = Some(r.read_i32()?),
+            (3, CompactType::I32) => compressed_page_size = Some(r.read_i32()?),
             (4, CompactType::I32) => crc = Some(r.read_i32()? as u32),
             (5..=8, CompactType::Struct) => {
                 if body.is_some() {
@@ -2234,6 +2315,12 @@ fn read_page_header_inner(bytes: &[u8]) -> Result<(PageHeader, usize), ParquetEr
         }
     }
 
+    let uncompressed_page_size = uncompressed_page_size.ok_or_else(|| {
+        ParquetError::page_header("PageHeader missing required uncompressed_page_size field".into())
+    })?;
+    let compressed_page_size = compressed_page_size.ok_or_else(|| {
+        ParquetError::page_header("PageHeader missing required compressed_page_size field".into())
+    })?;
     let (Ok(uncompressed_page_size), Ok(compressed_page_size)) = (
         usize::try_from(uncompressed_page_size),
         usize::try_from(compressed_page_size),
@@ -2277,19 +2364,29 @@ fn read_v1_or_dict_page_header(
     dictionary: bool,
 ) -> Result<PageHeaderKind, ParquetError> {
     let mut last = 0i16;
-    let mut num_values = 0i32;
-    let mut encoding = Encoding::Plain;
-    let mut def_encoding = Encoding::Rle;
-    let mut rep_encoding = Encoding::Rle;
+    let mut num_values = None;
+    let mut encoding = None;
+    let mut def_encoding = None;
+    let mut rep_encoding = None;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
-            (1, CompactType::I32) => num_values = r.read_i32()?,
-            (2, CompactType::I32) => encoding = Encoding::read_page_encoding(r)?,
-            (3, CompactType::I32) if !dictionary => def_encoding = Encoding::read_page_encoding(r)?,
-            (4, CompactType::I32) if !dictionary => rep_encoding = Encoding::read_page_encoding(r)?,
+            (1, CompactType::I32) => num_values = Some(r.read_i32()?),
+            (2, CompactType::I32) => encoding = Some(Encoding::read_page_encoding(r)?),
+            (3, CompactType::I32) if !dictionary => {
+                def_encoding = Some(Encoding::read_page_encoding(r)?)
+            }
+            (4, CompactType::I32) if !dictionary => {
+                rep_encoding = Some(Encoding::read_page_encoding(r)?)
+            }
             (_, w) => r.skip_value(w)?,
         }
     }
+    let num_values = num_values.ok_or_else(|| {
+        ParquetError::page_header("page header missing required num_values field".into())
+    })?;
+    let encoding = encoding.ok_or_else(|| {
+        ParquetError::page_header("page header missing required encoding field".into())
+    })?;
     let num_values = usize::try_from(num_values).map_err(|_| {
         ParquetError::page_header(format!("negative Parquet page num_values: {num_values}"))
     })?;
@@ -2299,6 +2396,16 @@ fn read_v1_or_dict_page_header(
             encoding,
         }
     } else {
+        let def_encoding = def_encoding.ok_or_else(|| {
+            ParquetError::page_header(
+                "DataPageHeader missing required definition_level_encoding field".into(),
+            )
+        })?;
+        let rep_encoding = rep_encoding.ok_or_else(|| {
+            ParquetError::page_header(
+                "DataPageHeader missing required repetition_level_encoding field".into(),
+            )
+        })?;
         PageHeaderKind::Data {
             num_values,
             encoding,
@@ -2310,26 +2417,48 @@ fn read_v1_or_dict_page_header(
 
 fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind, ParquetError> {
     let mut last = 0i16;
-    let mut num_values = 0i32;
-    let mut num_nulls = 0;
-    let mut num_rows = 0;
-    let mut encoding = Encoding::Plain;
-    let mut def_len = 0i32;
-    let mut rep_len = 0i32;
+    let mut num_values = None;
+    let mut num_nulls = None;
+    let mut num_rows = None;
+    let mut encoding = None;
+    let mut def_len = None;
+    let mut rep_len = None;
     let mut is_compressed = true;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
-            (1, CompactType::I32) => num_values = r.read_i32()?,
-            (2, CompactType::I32) => num_nulls = r.read_i32()?,
-            (3, CompactType::I32) => num_rows = r.read_i32()?,
-            (4, CompactType::I32) => encoding = Encoding::read_page_encoding(r)?,
-            (5, CompactType::I32) => def_len = r.read_i32()?,
-            (6, CompactType::I32) => rep_len = r.read_i32()?,
+            (1, CompactType::I32) => num_values = Some(r.read_i32()?),
+            (2, CompactType::I32) => num_nulls = Some(r.read_i32()?),
+            (3, CompactType::I32) => num_rows = Some(r.read_i32()?),
+            (4, CompactType::I32) => encoding = Some(Encoding::read_page_encoding(r)?),
+            (5, CompactType::I32) => def_len = Some(r.read_i32()?),
+            (6, CompactType::I32) => rep_len = Some(r.read_i32()?),
             (7, CompactType::BoolTrue) => is_compressed = true,
             (7, CompactType::BoolFalse) => is_compressed = false,
             (_, w) => r.skip_value(w)?,
         }
     }
+    let num_values = num_values.ok_or_else(|| {
+        ParquetError::page_header("DataPageHeaderV2 missing required num_values field".into())
+    })?;
+    let num_nulls = num_nulls.ok_or_else(|| {
+        ParquetError::page_header("DataPageHeaderV2 missing required num_nulls field".into())
+    })?;
+    let num_rows = num_rows.ok_or_else(|| {
+        ParquetError::page_header("DataPageHeaderV2 missing required num_rows field".into())
+    })?;
+    let encoding = encoding.ok_or_else(|| {
+        ParquetError::page_header("DataPageHeaderV2 missing required encoding field".into())
+    })?;
+    let def_len = def_len.ok_or_else(|| {
+        ParquetError::page_header(
+            "DataPageHeaderV2 missing required definition_levels_byte_length field".into(),
+        )
+    })?;
+    let rep_len = rep_len.ok_or_else(|| {
+        ParquetError::page_header(
+            "DataPageHeaderV2 missing required repetition_levels_byte_length field".into(),
+        )
+    })?;
     if !(0..=num_values).contains(&num_nulls) || !(0..=num_values).contains(&num_rows) {
         return Err(ParquetError::page_header(format!(
             "inconsistent DataPageV2 counts: num_values={num_values}, num_nulls={num_nulls}, num_rows={num_rows}"
@@ -2366,3 +2495,6 @@ mod schema_path_tests;
 
 #[cfg(test)]
 mod statistics_tests;
+
+#[cfg(test)]
+mod thrift_validation_tests;
