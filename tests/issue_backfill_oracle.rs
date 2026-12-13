@@ -55,7 +55,6 @@ fn single_col_file(
 }
 
 #[test]
-#[ignore = "tracks #87: reject missing required Thrift fields in PageHeader, ColumnMetaData, and LogicalType (and enforce union semantics)"]
 fn issue_87_missing_required_data_page_encoding_field_rejected() {
     // Hand-build a DataPage v1 header omitting required field 2 (`encoding`).
     let payload = 42i32.to_le_bytes();
