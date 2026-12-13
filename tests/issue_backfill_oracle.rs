@@ -116,7 +116,6 @@ fn issue_89_delta_binary_packed_rejects_trailing_garbage_bytes() {
 
 #[cfg(feature = "geoparquet")]
 #[test]
-#[ignore = "tracks #97: covering_evidence returns Unknown for multi-row Unresolved CRS row groups, and serde_json lacks float_roundtrip"]
 fn issue_97_unresolved_crs_multi_row_y_pruning_and_float_roundtrip() {
     use common::writer::{Column, WriterOptions, encode_wkb_point, write_parquet};
     use parqour::ParquetFile;
