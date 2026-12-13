@@ -1361,10 +1361,20 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
     let mut column_orders = Vec::new();
 
     let mut last = 0i16;
+    let mut seen_schema = false;
+    let mut seen_row_groups = false;
+    let mut seen_kv = false;
+    let mut seen_column_orders = false;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::I32) => version = r.read_i32()?,
             (2, CompactType::List) => {
+                if seen_schema {
+                    return Err(ParquetError::footer(
+                        "duplicate schema field in FileMetaData".into(),
+                    ));
+                }
+                seen_schema = true;
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct {
                     return Err(ParquetError::footer(
@@ -1384,17 +1394,30 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
                         "row_groups must contain structs".into(),
                     ));
                 }
-                if count > MAX_ROW_GROUPS {
+                if count > MAX_ROW_GROUPS.saturating_sub(row_groups.len()) {
                     return Err(ParquetError::LimitExceeded(format!(
-                        "row group count {count} exceeds limit {MAX_ROW_GROUPS}"
+                        "row group count {} exceeds limit {MAX_ROW_GROUPS}",
+                        row_groups.len().saturating_add(count)
                     )));
                 }
+                if seen_row_groups {
+                    return Err(ParquetError::footer(
+                        "duplicate row_groups field in FileMetaData".into(),
+                    ));
+                }
+                seen_row_groups = true;
                 row_groups.reserve(count.min(4096));
                 for _ in 0..count {
                     row_groups.push(read_row_group(&mut r)?);
                 }
             }
             (5, CompactType::List) => {
+                if seen_kv {
+                    return Err(ParquetError::footer(
+                        "duplicate key_value_metadata field in FileMetaData".into(),
+                    ));
+                }
+                seen_kv = true;
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct && !(count == 0 && elem == CompactType::Stop) {
                     return Err(ParquetError::footer(
@@ -1413,6 +1436,12 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
             }
             (6, CompactType::Binary) => created_by = Some(r.read_string()?),
             (7, CompactType::List) => {
+                if seen_column_orders {
+                    return Err(ParquetError::footer(
+                        "duplicate column_orders field in FileMetaData".into(),
+                    ));
+                }
+                seen_column_orders = true;
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct && !(count == 0 && elem == CompactType::Stop) {
                     return Err(ParquetError::footer(
@@ -1701,12 +1730,19 @@ fn read_key_value(r: &mut CompactReader<'_>) -> Result<RawKeyValue, ParquetError
 fn read_row_group(r: &mut CompactReader<'_>) -> Result<RowGroupMetaData, ParquetError> {
     let mut last = 0i16;
     let mut columns = Vec::new();
+    let mut seen_columns = false;
     let mut total_byte_size = 0i64;
     let mut num_rows = 0i64;
 
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::List) => {
+                if seen_columns {
+                    return Err(ParquetError::footer(
+                        "duplicate columns field in RowGroup".into(),
+                    ));
+                }
+                seen_columns = true;
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Struct {
                     return Err(ParquetError::footer("columns must contain structs".into()));
@@ -1756,7 +1792,9 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
     let mut last = 0i16;
     let mut physical_type = PhysicalType::ByteArray;
     let mut encodings = Vec::new();
+    let mut seen_encodings = false;
     let mut path_in_schema = Vec::new();
+    let mut seen_path = false;
     let mut codec = CompressionCodec::Uncompressed;
     let mut num_values = 0i64;
     let mut total_uncompressed_size = 0i64;
@@ -1770,6 +1808,12 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
         match (fid, wire) {
             (1, CompactType::I32) => physical_type = PhysicalType::from(r.read_i32()?),
             (2, CompactType::List) => {
+                if seen_encodings {
+                    return Err(ParquetError::footer(
+                        "duplicate encodings field in ColumnMetaData".into(),
+                    ));
+                }
+                seen_encodings = true;
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::I32 && !(count == 0 && elem == CompactType::Stop) {
                     return Err(ParquetError::footer("encodings list must be I32".into()));
@@ -1779,6 +1823,12 @@ fn read_column_metadata(r: &mut CompactReader<'_>) -> Result<ColumnMetaData, Par
                 }
             }
             (3, CompactType::List) => {
+                if seen_path {
+                    return Err(ParquetError::footer(
+                        "duplicate path_in_schema field in ColumnMetaData".into(),
+                    ));
+                }
+                seen_path = true;
                 let (elem, count) = r.read_list_header()?;
                 if elem != CompactType::Binary {
                     return Err(ParquetError::footer("path_in_schema must be Binary".into()));
@@ -1822,11 +1872,18 @@ fn read_geospatial_statistics(
     r: &mut CompactReader<'_>,
 ) -> Result<GeospatialStatistics, ParquetError> {
     let mut stats = GeospatialStatistics::default();
+    let mut seen_types = false;
     let mut last = 0;
     while let Some(field) = r.read_field_header(&mut last)? {
         match field {
             (1, CompactType::Struct) => stats.bbox = Some(read_geo_bbox(r)?),
             (2, CompactType::List) => {
+                if seen_types {
+                    return Err(ParquetError::footer(
+                        "duplicate geospatial_types field in GeospatialStatistics".into(),
+                    ));
+                }
+                seen_types = true;
                 let (elem, len) = r.read_list_header()?;
                 if elem != CompactType::I32 && !(len == 0 && elem == CompactType::Stop) {
                     return Err(ParquetError::footer("geospatial_types must be I32".into()));
