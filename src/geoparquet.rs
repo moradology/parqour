@@ -812,20 +812,37 @@ impl GeoParquetMeta {
 }
 
 /// Parse a 2D (`[xmin, ymin, xmax, ymax]`) or 3D (`[xmin, ymin, zmin, xmax, ymax, zmax]`) JSON
-/// bbox array into finite 2D `[xmin, ymin, xmax, ymax]` coordinates.
-fn parse_bbox_json(v: &Value) -> Option<[f64; 4]> {
+/// bbox array into finite 2D `[xmin, ymin, xmax, ymax]` coordinates and optional `[zmin, zmax]`.
+/// Rejects non-finite coordinates, inverted `ymin > ymax`, and inverted `zmin > zmax`
+/// (`xmin > xmax` is permitted for antimeridian-crossing geographic bboxes).
+fn parse_bbox_json(v: &Value) -> Option<([f64; 4], Option<[f64; 2]>)> {
     let coords = v.as_array()?;
-    let (xmin, ymin, xmax, ymax) = match coords.as_slice() {
-        [xmin, ymin, xmax, ymax] | [xmin, ymin, _, xmax, ymax, _] => (xmin, ymin, xmax, ymax),
-        _ => return None,
-    };
-    let bbox = [
-        xmin.as_f64()?,
-        ymin.as_f64()?,
-        xmax.as_f64()?,
-        ymax.as_f64()?,
-    ];
-    bbox.iter().all(|c| c.is_finite()).then_some(bbox)
+    match coords.as_slice() {
+        [xmin, ymin, xmax, ymax] => {
+            let bbox = [
+                xmin.as_f64()?,
+                ymin.as_f64()?,
+                xmax.as_f64()?,
+                ymax.as_f64()?,
+            ];
+            (bbox.iter().all(|c| c.is_finite()) && bbox[1] <= bbox[3]).then_some((bbox, None))
+        }
+        [xmin, ymin, zmin, xmax, ymax, zmax] => {
+            let bbox = [
+                xmin.as_f64()?,
+                ymin.as_f64()?,
+                xmax.as_f64()?,
+                ymax.as_f64()?,
+            ];
+            let z = [zmin.as_f64()?, zmax.as_f64()?];
+            (bbox.iter().all(|c| c.is_finite())
+                && z.iter().all(|c| c.is_finite())
+                && bbox[1] <= bbox[3]
+                && z[0] <= z[1])
+                .then_some((bbox, Some(z)))
+        }
+        _ => None,
+    }
 }
 
 /// Resolve native annotations and legacy GeoParquet metadata. Legacy metadata
@@ -959,7 +976,23 @@ fn parse_legacy_geo(geo_raw: &str) -> Result<GeoParquetMeta, ParquetError> {
                     GeoCrsState::Declared(parsed)
                 }
             };
-            let bbox = col.get("bbox").and_then(parse_bbox_json);
+            let (bbox, z_range) = match col.get("bbox").and_then(parse_bbox_json) {
+                Some((xy, z)) => (Some(xy), z),
+                None => (None, None),
+            };
+            let edges = match col.get("edges") {
+                None => Edges::Planar,
+                Some(Value::String(s)) if s == "planar" => Edges::Planar,
+                Some(Value::String(s)) if s == "spherical" => Edges::Spherical,
+                Some(other) => {
+                    return Err(ParquetError::corrupt(
+                        Stage::GeoMetadata,
+                        format!(
+                            "invalid GeoParquet 'edges' metadata for column {col_name:?}: expected \"planar\" or \"spherical\", got {other}"
+                        ),
+                    ));
+                }
+            };
             let covering_bbox = col
                 .get("covering")
                 .and_then(|c| c.get("bbox"))
@@ -991,22 +1024,10 @@ fn parse_legacy_geo(geo_raw: &str) -> Result<GeoParquetMeta, ParquetError> {
                         .and_then(Value::as_str)
                         .map(str::to_owned),
                     epoch: col.get("epoch").and_then(Value::as_f64),
-                    z_range: col
-                        .get("bbox")
-                        .and_then(Value::as_array)
-                        .and_then(|coords| {
-                            let [_, _, lo, _, _, hi] = coords.as_slice() else {
-                                return None;
-                            };
-                            Some([lo.as_f64()?, hi.as_f64()?])
-                        }),
+                    z_range,
                     encoding,
                     geometry_types,
-                    edges: if col.get("edges").and_then(Value::as_str) == Some("spherical") {
-                        Edges::Spherical
-                    } else {
-                        Edges::Planar
-                    },
+                    edges,
                     crs_state,
                     bbox,
                     covering_bbox,
