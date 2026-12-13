@@ -103,9 +103,24 @@ fn rejects_invalid_blocks_and_frames() {
         oversized[i..i + 4].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(lzo_hadoop_decompress(&oversized, 6, 6).is_err());
     }
-    let mut trailing = good;
-    trailing.push(0);
-    assert!(lzo_hadoop_decompress(&trailing, 6, 6).is_err());
+    let mut terminated = good.clone();
+    terminated.extend_from_slice(&[0; 4]);
+    assert_eq!(lzo_hadoop_decompress(&terminated, 6, 6).unwrap(), b"onetwo");
+    assert_eq!(
+        lzo_hadoop_decompress(&[0; 4], 0, 0).unwrap(),
+        Vec::<u8>::new()
+    );
+    for trailer in [
+        &[0u8][..],
+        &[0, 0, 0],
+        &[0, 0, 0, 1],
+        &[0, 0, 0, 0, 0],
+        &[0, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(trailer);
+        assert!(lzo_hadoop_decompress(&trailing, 6, 6).is_err());
+    }
 }
 
 #[test]

@@ -194,7 +194,6 @@ fn issue_97_unresolved_crs_multi_row_y_pruning_and_float_roundtrip() {
 
 #[cfg(feature = "lz4")]
 #[test]
-#[ignore = "tracks #98: Hadoop LZ4/LZO framing rejects valid streams with a terminal 4-byte zero-length frame"]
 fn issue_98_hadoop_lz4_accepts_terminal_zero_length_frame() {
     let raw: Vec<u8> = [1i32, 2, 3, 4]
         .iter()

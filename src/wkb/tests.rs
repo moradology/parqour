@@ -600,3 +600,68 @@ fn xy_polygon_summaries_match_walker_on_wire_boundaries() {
     invalid_child[10] = 2;
     check(&invalid_child);
 }
+
+#[test]
+fn strict_multi_children_require_matching_dimensions() {
+    for multi_kind in [4u32, 5, 6] {
+        let child_kind = multi_kind - 3;
+        for parent_band in 0u32..4 {
+            for child_band in 0u32..4 {
+                let mut wkb = vec![1u8];
+                word(&mut wkb, 1000 * parent_band + multi_kind, true);
+                word(&mut wkb, 1, true);
+                wkb.extend(fixture(child_kind, child_band, true));
+
+                if parent_band == child_band {
+                    assert!(wkb_summary(&wkb).is_ok());
+                    assert_eq!(
+                        walk_wkb(&wkb, WkbValidation::Strict, &mut Counter::default()),
+                        Ok(wkb.len())
+                    );
+                } else {
+                    assert!(matches!(
+                        wkb_summary(&wkb),
+                        Err(WkbDecodeError::Malformed(_))
+                    ));
+                    assert!(matches!(
+                        walk_wkb(&wkb, WkbValidation::Strict, &mut Counter::default()),
+                        Err(WkbDecodeError::Malformed(_))
+                    ));
+                    assert!(matches!(
+                        walk_wkb(
+                            &wkb,
+                            WkbValidation::AllowTrailingBytes,
+                            &mut Counter::default()
+                        ),
+                        Err(WkbDecodeError::Malformed(_))
+                    ));
+                    assert_eq!(
+                        walk_wkb(&wkb, WkbValidation::Lenient, &mut Counter::default()),
+                        Ok(wkb.len())
+                    );
+                }
+            }
+        }
+    }
+
+    // Matching dimensions expressed via EWKB Z flag on child inside ISO MultiPointZ is accepted.
+    let mut ewkb_child = vec![1u8];
+    word(&mut ewkb_child, 1004, true);
+    word(&mut ewkb_child, 1, true);
+    let mut pt_z = fixture(1, 1, true);
+    pt_z[1..5].copy_from_slice(&(1u32 | 0x8000_0000).to_le_bytes());
+    ewkb_child.extend(pt_z);
+    assert!(wkb_summary(&ewkb_child).is_ok());
+
+    // GeometryCollection remains free to hold heterogeneous child dimensions under Strict.
+    let mut gc = vec![1u8];
+    word(&mut gc, 1007, true); // GeometryCollectionZ
+    word(&mut gc, 2, true);
+    gc.extend(fixture(1, 0, true)); // XY Point
+    gc.extend(fixture(2, 2, true)); // XYM LineString
+    assert_eq!(
+        walk_wkb(&gc, WkbValidation::Strict, &mut Counter::default()),
+        Ok(gc.len())
+    );
+    assert!(wkb_summary(&gc).is_ok());
+}
