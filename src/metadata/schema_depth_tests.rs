@@ -153,3 +153,181 @@ fn rejects_footer_overlapping_leading_par1_magic() {
     let err = parse_footer_from_tail(&full, full.len() as u64).unwrap_err();
     assert!(matches!(err, ParquetError::Corrupt { .. }));
 }
+
+#[test]
+fn rejects_duplicate_list_fields_and_cumulative_row_group_limit_bypass() {
+    // Helper: write a minimal 1-leaf schema into FileMetaData.
+    let write_min_schema = |w: &mut CompactWriter, last: &mut i16| {
+        w.write_field_hdr(last, 2, CompactType::List);
+        w.write_list_header(CompactType::Struct, 2);
+        let mut sl = 0i16;
+        w.write_str_field(&mut sl, 4, "schema");
+        w.write_i32_field(&mut sl, 5, 1);
+        w.write_stop();
+        let mut sl = 0i16;
+        w.write_i32_field(&mut sl, 1, i32::from(PhysicalType::Int64));
+        w.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
+        w.write_str_field(&mut sl, 4, "x");
+        w.write_stop();
+    };
+
+    // 1. Repeated field 4 (row_groups) whose cumulative count exceeds MAX_ROW_GROUPS
+    //    (1 valid empty RowGroup followed by a second field 4 declaring MAX_ROW_GROUPS)
+    //    must fail immediately with LimitExceeded without allocating.
+    let mut fmd = CompactWriter::new();
+    let mut fl = 0i16;
+    fmd.write_i32_field(&mut fl, 1, 2);
+    write_min_schema(&mut fmd, &mut fl);
+    fmd.write_i64_field(&mut fl, 3, 0);
+    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, 1);
+    fmd.write_stop(); // 1 empty RowGroup
+    fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+    fmd.write_list_header(CompactType::Struct, MAX_ROW_GROUPS);
+    // Provide MAX_ROW_GROUPS 1-byte empty RowGroups (1 MiB) so read_list_header() passes
+    // its remaining-bytes check and exercises the cumulative MAX_ROW_GROUPS guard.
+    fmd.buf.resize(fmd.buf.len() + MAX_ROW_GROUPS, 0);
+    fmd.write_stop();
+    let err = parse_file_metadata(&fmd.buf).unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
+    assert!(err.to_string().contains("row group count"), "{err}");
+
+    // 2. Repeated field 4 (row_groups) within MAX_ROW_GROUPS is rejected as corrupt.
+    let mut fmd_dup_rg = CompactWriter::new();
+    let mut fl = 0i16;
+    fmd_dup_rg.write_i32_field(&mut fl, 1, 2);
+    write_min_schema(&mut fmd_dup_rg, &mut fl);
+    fmd_dup_rg.write_i64_field(&mut fl, 3, 0);
+    for _ in 0..2 {
+        fmd_dup_rg.write_field_hdr(&mut fl, 4, CompactType::List);
+        fmd_dup_rg.write_list_header(CompactType::Struct, 0);
+    }
+    fmd_dup_rg.write_stop();
+    let err = parse_file_metadata(&fmd_dup_rg.buf).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
+    assert!(err.to_string().contains("duplicate row_groups"), "{err}");
+
+    // 3. Repeated field 2 (schema), field 5 (key_value_metadata), and field 7 (column_orders).
+    let mut fmd_dup_schema = CompactWriter::new();
+    let mut fl = 0i16;
+    fmd_dup_schema.write_i32_field(&mut fl, 1, 2);
+    write_min_schema(&mut fmd_dup_schema, &mut fl);
+    write_min_schema(&mut fmd_dup_schema, &mut fl);
+    fmd_dup_schema.write_stop();
+    let err = parse_file_metadata(&fmd_dup_schema.buf).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
+    assert!(err.to_string().contains("duplicate schema"), "{err}");
+
+    let mut fmd_dup_kv = CompactWriter::new();
+    let mut fl = 0i16;
+    fmd_dup_kv.write_i32_field(&mut fl, 1, 2);
+    write_min_schema(&mut fmd_dup_kv, &mut fl);
+    for _ in 0..2 {
+        fmd_dup_kv.write_field_hdr(&mut fl, 5, CompactType::List);
+        fmd_dup_kv.write_list_header(CompactType::Struct, 0);
+    }
+    fmd_dup_kv.write_stop();
+    let err = parse_file_metadata(&fmd_dup_kv.buf).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("duplicate key_value_metadata"),
+        "{err}"
+    );
+
+    let mut fmd_dup_co = CompactWriter::new();
+    let mut fl = 0i16;
+    fmd_dup_co.write_i32_field(&mut fl, 1, 2);
+    write_min_schema(&mut fmd_dup_co, &mut fl);
+    for _ in 0..2 {
+        fmd_dup_co.write_field_hdr(&mut fl, 7, CompactType::List);
+        fmd_dup_co.write_list_header(CompactType::Struct, 0);
+    }
+    fmd_dup_co.write_stop();
+    let err = parse_file_metadata(&fmd_dup_co.buf).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
+    assert!(err.to_string().contains("duplicate column_orders"), "{err}");
+
+    // 4. Repeated field 1 (columns) inside a RowGroup.
+    let mut fmd_dup_cols = CompactWriter::new();
+    let mut fl = 0i16;
+    fmd_dup_cols.write_i32_field(&mut fl, 1, 2);
+    write_min_schema(&mut fmd_dup_cols, &mut fl);
+    fmd_dup_cols.write_i64_field(&mut fl, 3, 0);
+    fmd_dup_cols.write_field_hdr(&mut fl, 4, CompactType::List);
+    fmd_dup_cols.write_list_header(CompactType::Struct, 1);
+    let mut rgl = 0i16;
+    for _ in 0..2 {
+        fmd_dup_cols.write_field_hdr(&mut rgl, 1, CompactType::List);
+        fmd_dup_cols.write_list_header(CompactType::Struct, 0);
+    }
+    fmd_dup_cols.write_stop(); // end RowGroup
+    fmd_dup_cols.write_stop(); // end FileMetaData
+    let err = parse_file_metadata(&fmd_dup_cols.buf).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
+    assert!(err.to_string().contains("duplicate columns"), "{err}");
+
+    // 5. Repeated encodings, path_in_schema, and geospatial_types inside ColumnMetaData.
+    let wrap_col_meta = |write_meta: &dyn Fn(&mut CompactWriter)| {
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0i16;
+        fmd.write_i32_field(&mut fl, 1, 2);
+        write_min_schema(&mut fmd, &mut fl);
+        fmd.write_i64_field(&mut fl, 3, 0);
+        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 1);
+        let mut rgl = 0i16;
+        fmd.write_field_hdr(&mut rgl, 1, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 1);
+        let mut ccl = 0i16;
+        fmd.write_field_hdr(&mut ccl, 3, CompactType::Struct);
+        write_meta(&mut fmd);
+        fmd.write_stop(); // end ColumnMetaData
+        fmd.write_stop(); // end ColumnChunk
+        fmd.write_stop(); // end RowGroup
+        fmd.write_stop(); // end FileMetaData
+        fmd.buf
+    };
+
+    let dup_enc = wrap_col_meta(&|w| {
+        let mut l = 0i16;
+        for _ in 0..2 {
+            w.write_field_hdr(&mut l, 2, CompactType::List);
+            w.write_list_header(CompactType::I32, 0);
+        }
+    });
+    let err = parse_file_metadata(&dup_enc).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
+    assert!(err.to_string().contains("duplicate encodings"), "{err}");
+
+    let dup_path = wrap_col_meta(&|w| {
+        let mut l = 0i16;
+        for _ in 0..2 {
+            w.write_field_hdr(&mut l, 3, CompactType::List);
+            w.write_list_header(CompactType::Binary, 1);
+            w.buf.extend_from_slice(&[1, b'x']);
+        }
+    });
+    let err = parse_file_metadata(&dup_path).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("duplicate path_in_schema"),
+        "{err}"
+    );
+
+    let dup_geo = wrap_col_meta(&|w| {
+        let mut l = 0i16;
+        w.write_field_hdr(&mut l, 17, CompactType::Struct);
+        let mut gl = 0i16;
+        for _ in 0..2 {
+            w.write_field_hdr(&mut gl, 2, CompactType::List);
+            w.write_list_header(CompactType::I32, 0);
+        }
+        w.write_stop(); // end GeospatialStatistics
+    });
+    let err = parse_file_metadata(&dup_geo).unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("duplicate geospatial_types"),
+        "{err}"
+    );
+}
