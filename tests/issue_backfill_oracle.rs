@@ -14,6 +14,7 @@ use common::pages::{
 use common::thrift::{CompactType, CompactWriter};
 use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition, Stage};
 
+#[allow(clippy::too_many_arguments)]
 fn single_col_file(
     pt: PhysicalType,
     rep: Repetition,
