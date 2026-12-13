@@ -679,6 +679,130 @@ fn rejects_second_dictionary_page() {
     );
 }
 
+fn plain_bytes_v1_page(values: &[&[u8]]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for v in values {
+        raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        raw.extend_from_slice(v);
+    }
+    let mut out = page_hdr(0, raw.len(), |h, l| {
+        h.write_field_hdr(l, 5, CompactType::Struct);
+        let mut d = 0i16;
+        h.write_i32_field(&mut d, 1, values.len() as i32);
+        h.write_i32_field(&mut d, 2, i32::from(Encoding::Plain));
+        h.write_i32_field(&mut d, 3, i32::from(Encoding::Rle));
+        h.write_i32_field(&mut d, 4, i32::from(Encoding::Rle));
+        h.write_stop();
+    });
+    out.extend_from_slice(&raw);
+    out
+}
+
+fn plain_bytes_v2_page(values: &[&[u8]]) -> Vec<u8> {
+    let mut raw = Vec::new();
+    for v in values {
+        raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        raw.extend_from_slice(v);
+    }
+    let mut out = page_hdr(3, raw.len(), |h, l| {
+        h.write_field_hdr(l, 8, CompactType::Struct);
+        let mut d = 0i16;
+        h.write_i32_field(&mut d, 1, values.len() as i32);
+        h.write_i32_field(&mut d, 2, 0);
+        h.write_i32_field(&mut d, 3, values.len() as i32);
+        h.write_i32_field(&mut d, 4, i32::from(Encoding::Plain));
+        h.write_i32_field(&mut d, 5, 0);
+        h.write_i32_field(&mut d, 6, 0);
+        h.write_field_hdr(&mut d, 7, CompactType::BoolFalse);
+        h.write_stop();
+    });
+    out.extend_from_slice(&raw);
+    out
+}
+
+fn data_first_pages_file(pages: &[Vec<u8>], rows: i64) -> Vec<u8> {
+    let mut file = Vec::from(*PARQUET_MAGIC);
+    let start = file.len() as i64;
+    for p in pages {
+        file.extend_from_slice(p);
+    }
+    finish_pages_file(
+        file,
+        start,
+        start,
+        None,
+        None,
+        SinglePageSpec {
+            rg_num_rows: rows,
+            col_num_values: rows,
+            page_num_values: 0,
+            repetition: Repetition::Required,
+            physical_type: PhysicalType::ByteArray,
+            type_length: None,
+            encoding: Encoding::RleDictionary,
+        },
+    )
+}
+
+#[test]
+fn rejects_dictionary_page_after_data_page() {
+    let d = dict_page(&[b"abc".to_vec()]);
+    let idx = dict_index_page(1);
+    let cases = [
+        (
+            "v1 non-empty + dict + dict-data",
+            vec![plain_bytes_v1_page(&[b"x"]), d.clone(), idx.clone()],
+            2,
+        ),
+        (
+            "v1 empty + dict + dict-data",
+            vec![plain_bytes_v1_page(&[]), d.clone(), idx.clone()],
+            1,
+        ),
+        (
+            "v2 non-empty + dict + dict-data",
+            vec![plain_bytes_v2_page(&[b"x"]), d.clone(), idx.clone()],
+            2,
+        ),
+        (
+            "v2 empty + dict + dict-data",
+            vec![plain_bytes_v2_page(&[]), d.clone(), idx],
+            1,
+        ),
+        (
+            "v1 trailing dict after final data page",
+            vec![plain_bytes_v1_page(&[b"x"]), d.clone()],
+            1,
+        ),
+        (
+            "v2 trailing dict after final data page",
+            vec![plain_bytes_v2_page(&[b"x"]), d.clone()],
+            1,
+        ),
+        (
+            "v1 zero-target empty data + dict",
+            vec![plain_bytes_v1_page(&[]), d.clone()],
+            0,
+        ),
+        (
+            "v2 zero-target empty data + dict",
+            vec![plain_bytes_v2_page(&[]), d],
+            0,
+        ),
+    ];
+
+    for (label, pages, rows) in cases {
+        let file = data_first_pages_file(&pages, rows);
+        let err = decode_leaves(&file, 0, &[0]).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::Corrupt, "{label}: {err}");
+        assert!(
+            err.to_string()
+                .contains("dictionary page must appear before any data page"),
+            "{label}: {err}"
+        );
+    }
+}
+
 #[test]
 fn dictionary_bytes_count_against_column_cap() {
     let d = dict_page(&[vec![7u8; 4096]]);
