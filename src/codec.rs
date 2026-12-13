@@ -294,7 +294,9 @@ fn hadoop_frames(
                 })?;
         }
     }
-    if !src.is_empty() {
+    // Hadoop's BlockCompressorStream may terminate a stream (empty or non-empty)
+    // with a single 4-byte zero-length frame header.
+    if !src.is_empty() && src != [0; 4] {
         return Err(ParquetError::codec(
             "trailing bytes after final Hadoop frame".into(),
         ));
@@ -336,10 +338,6 @@ pub(crate) fn lzo_hadoop_decompress(
     max_uncompressed_bytes: usize,
 ) -> Result<Vec<u8>, ParquetError> {
     check_block_cap("lzo", expected_len, max_uncompressed_bytes)?;
-    // Hadoop can finish an empty stream with a single zero length.
-    if expected_len == 0 && src == [0; 4] {
-        return Ok(Vec::new());
-    }
     hadoop_frames(src, expected_len, lzo1x_block)
 }
 

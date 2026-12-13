@@ -1133,6 +1133,17 @@ mod lz4_compat {
             decompress_page(CompressionCodec::Lz4, &multi_frame, raw.len()).unwrap(),
             raw
         );
+        // Terminal 4-byte zero-length frame (empty and non-empty streams).
+        let mut terminated = single.clone();
+        terminated.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            decompress_page(CompressionCodec::Lz4, &terminated, raw.len()).unwrap(),
+            raw
+        );
+        assert_eq!(
+            decompress_page(CompressionCodec::Lz4, &[0; 4], 0).unwrap(),
+            Vec::<u8>::new()
+        );
         // Wrong declared page length.
         assert!(decompress_page(CompressionCodec::Lz4, &single, raw.len() - 1).is_err());
         assert!(decompress_page(CompressionCodec::Lz4, &single, raw.len() + 1).is_err());
@@ -1163,10 +1174,22 @@ mod lz4_compat {
                 "cut {cut}"
             );
         }
-        // Trailing garbage.
-        let mut trailing = good.clone();
-        trailing.extend_from_slice(&[0, 0, 0, 1]);
-        assert!(decompress_page(CompressionCodec::Lz4, &trailing, n).is_err());
+        // Trailing garbage (including partial zero trailers and extra bytes after termination).
+        for trailer in [
+            &[0u8][..],
+            &[0, 0, 0],
+            &[0, 0, 0, 1],
+            &[0, 0, 0, 0, 0],
+            &[0, 0, 0, 0, 1],
+            &[0, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            let mut trailing = good.clone();
+            trailing.extend_from_slice(trailer);
+            assert!(
+                decompress_page(CompressionCodec::Lz4, &trailing, n).is_err(),
+                "trailer {trailer:?} must be rejected"
+            );
+        }
         // Oversized frame length header (must not allocate or be trusted).
         let mut huge = good.clone();
         huge[..4].copy_from_slice(&u32::MAX.to_be_bytes());
