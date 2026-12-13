@@ -446,18 +446,24 @@ fn fixed_dictionary_covering_the_index_range_skips_literal_scans_but_checks_repe
     repeat_run(0xff, 3, 2, &mut src);
     let err = extend_dict_fixed(&mut Vec::new(), &dict, runs(&src, 2, 3), &mut 0, usize::MAX)
         .unwrap_err();
-    assert!(err.to_string().contains("index 255 out of bounds"), "{err}");
+    assert!(err.to_string().contains("exceeds bit_width"), "{err}");
 
-    // A zero-length repeat run selects nothing and, as on `main`, is not looked up.
     let mut src = Vec::new();
-    repeat_run(0xff, 0, 2, &mut src);
-    repeat_run(1, 2, 2, &mut src);
+    repeat_run(4, 3, 3, &mut src);
+    let err = extend_dict_fixed(&mut Vec::new(), &dict, runs(&src, 3, 3), &mut 0, usize::MAX)
+        .unwrap_err();
+    assert!(err.to_string().contains("index 4 out of bounds"), "{err}");
+
+    // A zero-length repeat run with an in-width value selects nothing and is not looked up.
+    let mut src = Vec::new();
+    repeat_run(4, 0, 3, &mut src);
+    repeat_run(1, 2, 3, &mut src);
     let mut out = Vec::new();
-    extend_dict_fixed(&mut out, &dict, runs(&src, 2, 2), &mut 0, usize::MAX).unwrap();
+    extend_dict_fixed(&mut out, &dict, runs(&src, 3, 2), &mut 0, usize::MAX).unwrap();
     assert_eq!(out, [2, 2]);
     let mut out = ByteArrayBuffer::new();
     let bytes = ByteArrayBuffer::from_slices([b"a", b"b"]).unwrap();
-    extend_bytes(&mut out, &bytes, runs(&src, 2, 2), &mut 0).unwrap();
+    extend_bytes(&mut out, &bytes, runs(&src, 3, 2), &mut 0).unwrap();
     assert_eq!(out.to_vecs(), [b"b", b"b"]);
 }
 
@@ -702,7 +708,11 @@ fn byte_dictionary_paths_match_a_per_value_reference() {
                     &mut 0,
                 )
                 .unwrap_err();
-                assert!(err.to_string().contains("out of bounds"), "{err}");
+                if n as u64 == 1 << width {
+                    assert!(err.to_string().contains("exceeds bit_width"), "{err}");
+                } else {
+                    assert!(err.to_string().contains("out of bounds"), "{err}");
+                }
             }
         }
     }
@@ -720,7 +730,7 @@ fn column_pre_reservation_stays_within_the_admitted_limit() {
         logical_type: None,
         max_def_level: max_def,
         max_rep_level: max_rep,
-        repeated_def_level: None,
+        repeated_def_levels: Vec::new(),
     };
     // Optional INT64 needs 10 bytes per slot; repeated BYTE_ARRAY 2 + 2 + 4.
     for (leaf, per_slot) in [

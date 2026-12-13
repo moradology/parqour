@@ -81,6 +81,50 @@ impl Admission<'_> {
     }
 }
 
+/// Validate that every nonzero repetition level `r` continues a repeated ancestor
+/// that was defined in both the preceding slot and the current slot.
+///
+/// `repeated_def_levels` maps `rep_level - 1` (for `1..=max_rep`) to the definition-level
+/// threshold at which that repeated ancestor exists.
+fn validate_repeated_level_pairs(
+    rep: &[u16],
+    def: &[u16],
+    repeated_def_levels: &[u16],
+    prev_def: Option<u16>,
+) -> Result<(), ParquetError> {
+    let mut prev = prev_def;
+    for (&r, &d) in rep.iter().zip(def) {
+        if r > 0 {
+            let threshold = repeated_def_levels
+                .get(usize::from(r - 1))
+                .copied()
+                .ok_or_else(|| {
+                    ParquetError::encoding(format!(
+                        "repetition level {r} exceeds repeated ancestor depth {}",
+                        repeated_def_levels.len()
+                    ))
+                })?;
+            let Some(prev_d) = prev else {
+                return Err(ParquetError::encoding(
+                    "repeated column does not start a row (first repetition level != 0)".into(),
+                ));
+            };
+            if prev_d < threshold {
+                return Err(ParquetError::encoding(format!(
+                    "repetition level {r} continues an absent repeated ancestor (previous definition level {prev_d} < threshold {threshold})"
+                )));
+            }
+            if d < threshold {
+                return Err(ParquetError::encoding(format!(
+                    "repetition level {r} has definition level {d} below repeated ancestor threshold {threshold}"
+                )));
+            }
+        }
+        prev = Some(d);
+    }
+    Ok(())
+}
+
 /// Count the top-level rows implied by a repeated column's repetition levels.
 ///
 /// Every row begins with a `rep_level == 0` entry, so a non-empty column whose first
@@ -1034,10 +1078,30 @@ impl DecodedColumn {
                         def.len()
                     )));
                 }
-                if counted.is_none() && rep.iter().any(|r| r > max_rep) {
-                    return Err(bad_input(format!(
-                        "repetition level exceeds max_rep {max_rep}"
-                    )));
+                if counted.is_none() {
+                    let mut prev_def: Option<u16> = None;
+                    for (&r, &d) in rep.iter().zip(def) {
+                        if r > *max_rep {
+                            return Err(bad_input(format!(
+                                "repetition level exceeds max_rep {max_rep}"
+                            )));
+                        }
+                        if r > 0 {
+                            if d < r {
+                                return Err(bad_input(format!(
+                                    "repetition level {r} has definition level {d} below minimum threshold {r}"
+                                )));
+                            }
+                            if let Some(prev_d) = prev_def
+                                && prev_d < r
+                            {
+                                return Err(bad_input(format!(
+                                    "repetition level {r} continues an absent repeated ancestor (previous definition level {prev_d} < minimum threshold {r})"
+                                )));
+                            }
+                        }
+                        prev_def = Some(d);
+                    }
                 }
                 counted.map_or_else(|| count_defined(def, *max_def), Ok)?
             }
@@ -1406,21 +1470,29 @@ impl DecodedColumn {
                 "row grouping needs max_rep_level == 1, got {max_rep}"
             )));
         }
+        if entry_level == 0 || entry_level > max_def {
+            return Err(bad_input(format!(
+                "repeated entry_level {entry_level} must be in 1..={max_def}"
+            )));
+        }
         let TypedValues::ByteArray(raw) = self.values else {
             return Err(bad_input(format!(
                 "expected BYTE_ARRAY column, got {}",
                 self.values.type_name()
             )));
         };
-        // Validate the caller's row count against the rows the levels actually encode
-        // before allocating, so an untrusted `num_rows` can neither over-allocate nor
-        // silently pad or truncate.
+        // Validate the caller's row count and (rep, def) structural invariants
+        // before allocating or mutating rows, so an untrusted `num_rows` or
+        // corrupt level sequence can neither over-allocate nor silently mutate
+        // absent repeated ancestors.
         let observed = repeated_row_count(&rep)?;
         if observed != num_rows {
             return Err(bad_input(format!(
                 "repeated column encodes {observed} rows, expected {num_rows}"
             )));
         }
+        validate_repeated_level_pairs(&rep, &def, &[entry_level], None)
+            .map_err(|e| bad_input(e.to_string()))?;
         let mut rows: Vec<Vec<Option<String>>> = Vec::with_capacity(observed);
         let mut vi = 0usize;
         for (&d, &r) in def.iter().zip(&rep) {
@@ -1802,7 +1874,7 @@ pub(crate) fn decode_column_chunk(
             ParquetError::InvalidInput(msg) => ParquetError::encoding(msg),
             other => other,
         })?;
-    column.repeated_def_level = leaf.repeated_def_level;
+    column.repeated_def_level = leaf.repeated_def_level();
     Ok(column)
 }
 
@@ -1971,18 +2043,14 @@ fn decode_page_values(
     if encoding == Encoding::ByteStreamSplit {
         return decode_byte_stream_split(leaf, src, non_null, out, decoded_bytes, max_column_bytes);
     }
-    if encoding == Encoding::DeltaLengthByteArray && leaf.physical_type != PhysicalType::ByteArray {
-        return Err(Unsupported::Encoding(format!(
-            "DELTA_LENGTH_BYTE_ARRAY for {:?}",
-            leaf.physical_type
-        ))
-        .into());
-    }
-    if non_null == 0 && (src.is_empty() || encoding != Encoding::DeltaBinaryPacked) {
-        return Ok(());
-    }
     match encoding {
         Encoding::Plain => {
+            if leaf.physical_type == PhysicalType::FixedLenByteArray {
+                fixed_width(leaf.type_length)?;
+            }
+            if non_null == 0 && src.is_empty() {
+                return Ok(());
+            }
             if let TypedValues::ByteArray(dst) = out {
                 let before = dst.data.len();
                 decode_plain_bytes(
@@ -2009,10 +2077,22 @@ fn decode_page_values(
             let dict_vals = dict.ok_or_else(|| {
                 ParquetError::encoding("dictionary-encoded page without dictionary page".into())
             })?;
-            let (&bit_width, indices) = src
+            if non_null == 0 && src.is_empty() {
+                return Ok(());
+            }
+            let (&bit_width, indices_bytes) = src
                 .split_first()
                 .ok_or_else(|| ParquetError::encoding("empty RLE dictionary page".into()))?;
-            let indices = RleRuns::new(indices, bit_width, non_null)?;
+            let indices = RleRuns::new(indices_bytes, bit_width, non_null)?;
+            if non_null == 0 {
+                if !indices_bytes.is_empty() {
+                    return Err(ParquetError::encoding(format!(
+                        "all-null dictionary page has {} trailing index bytes",
+                        indices_bytes.len()
+                    )));
+                }
+                return Ok(());
+            }
             // Nothing reads the dictionary after the column's last page, so it can be moved.
             if final_page
                 && let (TypedValues::ByteArray(dst), TypedValues::ByteArray(entries)) =
@@ -2038,8 +2118,20 @@ fn decode_page_values(
                     leaf.physical_type
                 ))));
             }
-            let (bits, _) = slice_v1_level_bytes(src)?;
-            let bits = RleRuns::new(bits, 1, non_null)?;
+            if non_null == 0 && src.is_empty() {
+                return Ok(());
+            }
+            let (bits_bytes, rest) = slice_v1_level_bytes(src)?;
+            if non_null == 0 {
+                if !bits_bytes.is_empty() || !rest.is_empty() {
+                    return Err(ParquetError::encoding(format!(
+                        "all-null RLE boolean page has {} unexpected payload bytes",
+                        bits_bytes.len() + rest.len()
+                    )));
+                }
+                return Ok(());
+            }
+            let bits = RleRuns::new(bits_bytes, 1, non_null)?;
             charge_decoded_bytes(decoded_bytes, non_null, max_column_bytes)?;
             let TypedValues::Boolean(dst) = out else {
                 unreachable!();
@@ -2056,6 +2148,9 @@ fn decode_page_values(
         }
         Encoding::DeltaBinaryPacked => match leaf.physical_type {
             PhysicalType::Int32 => {
+                if non_null == 0 && src.is_empty() {
+                    return Ok(());
+                }
                 charge_decoded_bytes(decoded_bytes, non_null.saturating_mul(4), max_column_bytes)?;
                 let TypedValues::Int32(dst) = out else {
                     unreachable!();
@@ -2073,6 +2168,9 @@ fn decode_page_values(
                 Ok(())
             }
             PhysicalType::Int64 => {
+                if non_null == 0 && src.is_empty() {
+                    return Ok(());
+                }
                 charge_decoded_bytes(decoded_bytes, non_null.saturating_mul(8), max_column_bytes)?;
                 let TypedValues::Int64(dst) = out else {
                     unreachable!();
@@ -2091,6 +2189,16 @@ fn decode_page_values(
             )))),
         },
         Encoding::DeltaLengthByteArray => {
+            if leaf.physical_type != PhysicalType::ByteArray {
+                return Err(Unsupported::Encoding(format!(
+                    "DELTA_LENGTH_BYTE_ARRAY for {:?}",
+                    leaf.physical_type
+                ))
+                .into());
+            }
+            if non_null == 0 && src.is_empty() {
+                return Ok(());
+            }
             let TypedValues::ByteArray(dst) = out else {
                 unreachable!()
             };
@@ -2116,6 +2224,9 @@ fn decode_page_values(
                     );
                 }
             };
+            if non_null == 0 && src.is_empty() {
+                return Ok(());
+            }
             let TypedValues::ByteArray(dst) = out else {
                 unreachable!()
             };
@@ -2319,6 +2430,7 @@ fn decode_and_append_data_page(
         encoding,
         slices.val_bytes.len(),
     )?;
+    let def_start = out.def_levels.len();
     let non_null = match slices.def_bytes {
         Some(levels) => {
             levels.decode_into(leaf.max_def_level, num_values, max_non_null, out.def_levels)?
@@ -2344,6 +2456,16 @@ fn decode_and_append_data_page(
     let rep_start = out.rep_levels.len();
     if let Some(levels) = slices.rep_bytes {
         levels.decode_into(leaf.max_rep_level, num_values, None, out.rep_levels)?;
+    }
+    if leaf.max_rep_level > 0 {
+        let page_rep = &out.rep_levels[rep_start..];
+        let page_def = &out.def_levels[def_start..];
+        let prev_def = if v2_counts.is_some() {
+            None
+        } else {
+            def_start.checked_sub(1).map(|i| out.def_levels[i])
+        };
+        validate_repeated_level_pairs(page_rep, page_def, &leaf.repeated_def_levels, prev_def)?;
     }
     if let Some(v2) = v2_counts {
         let actual_rows = if leaf.max_rep_level > 0 {

@@ -81,7 +81,7 @@ fn leaf(
         type_length: None,
         max_def_level: 0,
         max_rep_level: 0,
-        repeated_def_level: None,
+        repeated_def_levels: Vec::new(),
         converted_type,
         decimal_params: None,
         logical_type,

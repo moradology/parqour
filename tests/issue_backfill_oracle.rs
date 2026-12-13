@@ -230,7 +230,6 @@ fn issue_98_hadoop_lz4_accepts_terminal_zero_length_frame() {
 }
 
 #[test]
-#[ignore = "tracks #99: decode_page_values skips validation on all-null pages, and RLE repeated values can exceed declared bit_width"]
 fn issue_99_all_null_page_validation_and_rle_value_bit_width() {
     // Part 1: All-null INT32 page claiming unsupported Encoding::Rle with junk payload must fail.
     let mut payload = encode_v1_def_levels(&[false, false]);
@@ -317,7 +316,6 @@ fn issue_100_delta_binary_packed_int32_overflow_and_error_stage() {
 }
 
 #[test]
-#[ignore = "tracks #101: DataPageV2 permits rows spanning page boundaries, and invalid (rep, def) combinations silently mutate nested rows"]
 fn issue_101_data_page_v2_rejects_rows_spanning_page_boundary() {
     // Helper to build a DataPageV2 with both rep_levels and def_levels (uncompressed).
     let make_v2_page = |rep: &[bool], def: &[bool], vals: &[i32], num_rows: i32| -> Vec<u8> {

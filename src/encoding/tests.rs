@@ -529,7 +529,7 @@ fn cumulative_dict_byte_array_cap_and_uncompressed_len_check_1688() {
         logical_type: None,
         max_def_level: 0,
         max_rep_level: 0,
-        repeated_def_level: None,
+        repeated_def_levels: Vec::new(),
     };
     let short = DecodedColumn::new(TypedValues::Int32(vec![42]), Levels::Required).unwrap();
     let err = validate_row_cardinality(&leaf, &short, 2).unwrap_err();

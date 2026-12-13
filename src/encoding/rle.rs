@@ -99,6 +99,12 @@ impl<'a> RleRuns<'a> {
                     .iter()
                     .rev()
                     .fold(0u32, |v, &b| (v << 8) | u32::from(b));
+                if bw < 32 && value >= (1u32 << bw) {
+                    return Err(ParquetError::encoding(format!(
+                        "RLE repeated value {value} exceeds bit_width {bw}"
+                    ))
+                    .into());
+                }
                 let count = run_len.min(remaining);
                 remaining -= count;
                 on_run(Run::Repeat { value, count })?;
