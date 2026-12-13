@@ -518,10 +518,12 @@ impl SchemaElement {
             Some(LogicalType::Decimal { precision, scale }) => {
                 Some(DecimalParams { precision, scale })
             }
-            None if self.converted_type == Some(5) => Some(DecimalParams {
-                precision: self.precision?,
-                scale: self.scale.unwrap_or(0),
-            }),
+            None if self.converted_type == Some(5) => {
+                let precision = self.precision?;
+                let scale = self.scale.unwrap_or(0);
+                (precision > 0 && scale >= 0 && scale <= precision)
+                    .then_some(DecimalParams { precision, scale })
+            }
             _ => None,
         }
     }
