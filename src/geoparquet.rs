@@ -900,7 +900,46 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
             });
         col.edges = edges;
         if let Some(raw) = crs {
-            let value = if raw.trim_start().starts_with('{') {
+            if raw.is_empty() {
+                continue;
+            }
+            let value = if let Some(key) = raw.strip_prefix("projjson:") {
+                if key.is_empty() {
+                    return Err(ParquetError::corrupt(
+                        Stage::GeoMetadata,
+                        format!("empty native PROJJSON metadata key for {name}"),
+                    ));
+                }
+                let bytes = meta.key_value_bytes(key.as_bytes()).ok_or_else(|| {
+                    ParquetError::corrupt(
+                        Stage::GeoMetadata,
+                        format!("missing native PROJJSON metadata key {key:?} for {name}"),
+                    )
+                })?;
+                let json = std::str::from_utf8(bytes).map_err(|e| {
+                    ParquetError::corrupt(
+                        Stage::GeoMetadata,
+                        format!(
+                            "native PROJJSON metadata key {key:?} for {name} is not valid UTF-8: {e}"
+                        ),
+                    )
+                })?;
+                let val: Value = serde_json::from_str(json).map_err(|e| {
+                    ParquetError::corrupt(
+                        Stage::GeoMetadata,
+                        format!("invalid native PROJJSON metadata key {key:?} for {name}: {e}"),
+                    )
+                })?;
+                if !val.is_object() {
+                    return Err(ParquetError::corrupt(
+                        Stage::GeoMetadata,
+                        format!(
+                            "native PROJJSON metadata key {key:?} for {name} must be a JSON object"
+                        ),
+                    ));
+                }
+                val
+            } else if raw.trim_start().starts_with('{') {
                 serde_json::from_str(raw).map_err(|e| {
                     ParquetError::corrupt(
                         Stage::GeoMetadata,
