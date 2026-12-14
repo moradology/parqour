@@ -456,7 +456,40 @@ fn rejects_delta_byte_array_prefix_overflow_before_allocation() {
     )
     .unwrap_err();
     assert!(matches!(err, ParquetError::Corrupt { .. }));
-    assert!(err.to_string().contains("prefix overflow"));
+    // Out-of-u32 prefixes are rejected during decode instead of wrapping.
+    assert!(err.to_string().contains("exceeds u32::MAX"), "{err}");
+}
+
+#[test]
+fn rejects_negative_delta_byte_array_lengths() {
+    let mut buf = Vec::new();
+    // prefixes [0, 0]
+    encode_uleb128(128, &mut buf);
+    encode_uleb128(4, &mut buf);
+    encode_uleb128(2, &mut buf);
+    encode_zigzag_i64(0, &mut buf);
+    encode_zigzag_i64(0, &mut buf);
+    buf.extend_from_slice(&[0, 0, 0, 0]);
+    // lengths [-1, -1]
+    encode_uleb128(128, &mut buf);
+    encode_uleb128(4, &mut buf);
+    encode_uleb128(2, &mut buf);
+    encode_zigzag_i64(-1, &mut buf);
+    encode_zigzag_i64(0, &mut buf);
+    buf.extend_from_slice(&[0, 0, 0, 0]);
+
+    let err = decode_delta_byte_array(
+        &buf,
+        2,
+        None,
+        &mut ByteArrayBuffer::new(),
+        false,
+        usize::MAX,
+        &mut admission(&mut unbounded()),
+    )
+    .unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt { .. }));
+    assert!(err.to_string().contains("negative or exceeds"), "{err}");
 }
 
 #[test]

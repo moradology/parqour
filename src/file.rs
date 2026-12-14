@@ -213,6 +213,38 @@ impl ParquetFile {
         self.min_max(row_group, leaf)
     }
 
+    /// [`Self::plan`] with columns given by name instead of leaf index.
+    ///
+    /// Each name is a dotted schema path (`"bbox.xmin"`) or a top-level column name; a name
+    /// that does not resolve as a dotted path is also tried verbatim as a single path segment,
+    /// so columns whose names contain `.` still work. Unknown names return
+    /// [`ParquetError::UnknownColumn`]. Ordering and deduplication follow [`Self::plan`].
+    ///
+    /// ```no_run
+    /// use parqour::ParquetFile;
+    ///
+    /// let bytes = std::fs::read("example.parquet").unwrap();
+    /// let file = ParquetFile::from_slice(&bytes)?;
+    /// let plan = file.plan_by_name(0, &["id", "bbox.xmin"])?;
+    /// println!("{} ranges", plan.ranges().count());
+    /// # Ok::<(), parqour::ParquetError>(())
+    /// ```
+    pub fn plan_by_name(
+        &self,
+        row_group: usize,
+        columns: &[&str],
+    ) -> Result<RowGroupPlan<'_>, ParquetError> {
+        let leaves = columns
+            .iter()
+            .map(|name| {
+                let path: Vec<&str> = name.split('.').collect();
+                self.leaf_index(&path)
+                    .or_else(|e| self.leaf_index(&[name]).map_err(|_| e))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.plan(row_group, &leaves)
+    }
+
     /// Plan reading `leaves` of `row_group`: check each column chunk's value count against the
     /// row count and compute byte ranges within the file.
     ///
@@ -490,8 +522,17 @@ impl AdmittedRowGroup<'_> {
         }
         let chunks = self
             .ranges()
-            .map(|r| r.slice(file).unwrap_or_default())
-            .collect::<Vec<_>>();
+            .map(|r| {
+                r.slice(file).ok_or_else(|| {
+                    ParquetError::invalid(format!(
+                        "column chunk range {}..{} is out of bounds for a {}-byte file (truncated or corrupt footer)",
+                        r.start(),
+                        r.end(),
+                        file.len()
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         self.decode(&chunks, opts)
     }
 

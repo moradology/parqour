@@ -392,6 +392,32 @@ fn leaf_index_and_plan_ranges_are_checked_and_sorted() {
 }
 
 #[test]
+fn plan_by_name_resolves_names_and_matches_plan() {
+    use crate::test_support::writer::{Column, ColumnData, Values, WriterOptions, write_parquet};
+
+    let cols = [
+        Column::new("id", ColumnData::Int64(Values::Required(vec![1, 2]))),
+        Column::new("a.b", ColumnData::Int64(Values::Required(vec![3, 4]))),
+    ];
+    let opts = WriterOptions::default().with_compression(CompressionCodec::Uncompressed);
+    let bytes = write_parquet(&cols, &opts).unwrap();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let id = file.leaf_index(&["id"]).unwrap();
+    let dotted = file.leaf_index(&["a.b"]).unwrap();
+
+    let plan = file.plan_by_name(0, &["a.b", "id", "id"]).unwrap();
+    assert_eq!(plan.leaves().collect::<Vec<_>>(), [id, dotted]);
+    assert_eq!(
+        file.plan_by_name(0, &["nope"]).unwrap_err().kind(),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        file.plan_by_name(5, &["id"]).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
 fn parquet_error_kind_classifies_every_variant() {
     let cases: &[(ParquetError, ErrorKind)] = &[
         (
