@@ -36,6 +36,14 @@ jobs:
       - run: cargo test --doc --all-features
       - run: cargo test --no-default-features
       - run: cargo test --no-default-features --features geoparquet
+      - run: cargo test --doc --no-default-features
+      - name: Check each feature in isolation
+        run: |
+          for feat in snappy gzip zstd brotli lz4 lzo geoparquet; do
+            echo "::group::$feat"
+            cargo check --no-default-features --features "$feat"
+            echo "::endgroup::"
+          done
       - run: cargo doc --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
@@ -79,6 +87,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --lib
       - run: cargo check --lib --no-default-features
+      - run: cargo check --lib --all-features
 
   package:
     name: package contents
