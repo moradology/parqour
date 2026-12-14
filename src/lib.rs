@@ -102,7 +102,7 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
-/// Compiles the README example as a doctest.
-#[cfg(doctest)]
+/// Compiles the README examples as doctests.
+#[cfg(all(doctest, feature = "geoparquet"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
