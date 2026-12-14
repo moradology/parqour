@@ -114,7 +114,7 @@ fn open_with_handles_complete_tail_need_bytes_and_errors() {
     let mut called = false;
     let opened = block_on(ParquetFile::open_with(&bytes, file_len, |_range| {
         called = true;
-        core::future::ready(Ok::<Vec<u8>, String>(Vec::new()))
+        core::future::ready(Ok::<Vec<Vec<u8>>, String>(vec![Vec::new()]))
     }))
     .unwrap();
     assert!(!called);
@@ -123,17 +123,21 @@ fn open_with_handles_complete_tail_need_bytes_and_errors() {
     // Short tail: fetches exactly the footer range.
     let short_tail = &bytes[bytes.len() - 8..];
     let mut fetched_range = None;
-    let fetched = block_on(ParquetFile::open_with(short_tail, file_len, |range| {
-        fetched_range = Some(range);
-        core::future::ready(Ok::<Vec<u8>, String>(range.slice(&bytes).unwrap().to_vec()))
+    let fetched = block_on(ParquetFile::open_with(short_tail, file_len, |ranges| {
+        assert_eq!(ranges.len(), 1);
+        fetched_range = Some(ranges[0].clone());
+        let r = ByteRange::try_from(ranges[0].clone()).unwrap();
+        core::future::ready(Ok::<Vec<Vec<u8>>, String>(vec![
+            r.slice(&bytes).unwrap().to_vec(),
+        ]))
     }))
     .unwrap();
-    assert_eq!(fetched_range.unwrap().end(), file_len - 8);
+    assert_eq!(fetched_range.unwrap().end, file_len - 8);
     assert_eq!(fetched.num_rows(), 2);
 
     // Fetch errors come back unchanged.
     let err = block_on(ParquetFile::open_with(short_tail, file_len, |_range| {
-        core::future::ready(Err::<Vec<u8>, _>("network reset".to_string()))
+        core::future::ready(Err::<Vec<Vec<u8>>, _>("network reset".to_string()))
     }))
     .unwrap_err();
     assert!(matches!(err, ReadError::Fetch(ref e) if e == "network reset"));
@@ -142,7 +146,7 @@ fn open_with_handles_complete_tail_need_bytes_and_errors() {
     let mut called_on_err = false;
     let err = block_on(ParquetFile::open_with(b"0000BAD!", file_len, |_range| {
         called_on_err = true;
-        core::future::ready(Ok::<Vec<u8>, String>(Vec::new()))
+        core::future::ready(Ok::<Vec<Vec<u8>>, String>(vec![Vec::new()]))
     }))
     .unwrap_err();
     assert!(!called_on_err);
@@ -155,7 +159,7 @@ fn open_with_handles_complete_tail_need_bytes_and_errors() {
     let mut called = false;
     let err = block_on(ParquetFile::open_with(short_tail, file_len / 2, |_range| {
         called = true;
-        core::future::ready(Ok::<Vec<u8>, String>(Vec::new()))
+        core::future::ready(Ok::<Vec<Vec<u8>>, String>(vec![Vec::new()]))
     }))
     .unwrap_err();
     assert!(!called, "must not fetch an out-of-bounds range: {err}");
@@ -429,7 +433,7 @@ fn one_call_decode_slice_decode_with_and_decoded_row_group_ergonomics() {
     let pool = crate::BoundedPool::new(1 << 20);
     let admitted = file.plan(0, &[id, label]).unwrap().admit(&pool).unwrap();
     let rg = block_on(admitted.decode_with(
-        |r| std::future::ready(Ok::<_, ()>(r.slice(&bytes).unwrap().to_vec())),
+        |rs| std::future::ready(Ok::<_, ()>(slice_wave(&bytes, &rs))),
         &DecodeOptions::default(),
     ))
     .unwrap();
@@ -452,17 +456,45 @@ fn open_with_does_not_borrow_tail_across_await() {
     let fut = {
         // Short tail owned in an inner scope and dropped BEFORE polling the future!
         let tail = bytes[bytes.len() - 8..].to_vec();
-        ParquetFile::open_with(&tail, file_len, |range| {
-            let fetched = range.slice(&bytes).unwrap().to_vec();
-            std::future::ready(Ok::<_, ()>(fetched))
+        ParquetFile::open_with(&tail, file_len, |ranges| {
+            std::future::ready(Ok::<_, ()>(slice_wave(&bytes, &ranges)))
         })
     };
     let file = block_on(fut).unwrap();
     assert_eq!(file.num_rows(), 2);
 }
 
+fn slice_wave(file: &[u8], ranges: &[std::ops::Range<u64>]) -> Vec<Vec<u8>> {
+    ranges
+        .iter()
+        .map(|r| file[r.start as usize..r.end as usize].to_vec())
+        .collect()
+}
+
 #[test]
-fn decode_with_rejects_oversized_fetch_before_subsequent_requests() {
+fn decode_with_issues_one_wave_with_all_ranges() {
+    let bytes = sample_parquet_bytes();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let leaves: Vec<usize> = ["id", "label"]
+        .iter()
+        .map(|n| file.leaf_index(&[n]).unwrap())
+        .collect();
+    let admitted = file.plan(0, &leaves).unwrap().admit(&Unbounded).unwrap();
+    let mut waves = Vec::new();
+    let rg = block_on(admitted.decode_with(
+        |rs| {
+            waves.push(rs.len());
+            std::future::ready(Ok::<_, ()>(slice_wave(&bytes, &rs)))
+        },
+        &DecodeOptions::default(),
+    ))
+    .unwrap();
+    assert_eq!(waves, vec![2], "exactly one wave carrying both ranges");
+    assert_eq!(rg.len(), 2);
+}
+
+#[test]
+fn decode_with_rejects_oversized_fetch_and_wrong_count() {
     let bytes = sample_parquet_bytes();
     let file = ParquetFile::from_slice(&bytes).unwrap();
     let id = file.leaf_index(&["id"]).unwrap();
@@ -471,20 +503,12 @@ fn decode_with_rejects_oversized_fetch_before_subsequent_requests() {
     let admitted = file.plan(0, &[id, label]).unwrap().admit(&pool).unwrap();
     assert_eq!(admitted.ranges().len(), 2);
 
-    let mut fetch_calls = 0usize;
     let err = block_on(admitted.decode_with(
-        |_range| {
-            fetch_calls += 1;
-            // Misbehaving backend returns the entire file instead of the requested range.
-            std::future::ready(Ok::<_, ()>(bytes.clone()))
-        },
+        // Misbehaving backend returns the entire file for every requested range.
+        |rs| std::future::ready(Ok::<_, ()>(rs.iter().map(|_| bytes.clone()).collect())),
         &DecodeOptions::default(),
     ))
     .unwrap_err();
-    assert_eq!(
-        fetch_calls, 1,
-        "decode_with must fail immediately on length mismatch before fetching subsequent ranges"
-    );
     match err {
         ReadError::Parquet(pe) => assert_eq!(pe.kind(), ErrorKind::InvalidInput),
         other => panic!("expected Parquet InvalidInput error, got {other:?}"),
@@ -492,6 +516,120 @@ fn decode_with_rejects_oversized_fetch_before_subsequent_requests() {
     assert_eq!(
         pool.live_bytes(),
         0,
-        "reservation must be released on length mismatch"
+        "reservation released on length mismatch"
     );
+
+    let admitted = file.plan(0, &[id, label]).unwrap().admit(&pool).unwrap();
+    let err = block_on(admitted.decode_with(
+        |rs| std::future::ready(Ok::<Vec<Vec<u8>>, ()>(slice_wave(&bytes, &rs[..1]))),
+        &DecodeOptions::default(),
+    ))
+    .unwrap_err();
+    assert!(matches!(err, ReadError::Parquet(_)));
+    assert_eq!(pool.live_bytes(), 0);
+}
+
+// ---- Wave-closure experiments: Send proof + simulated remote latency ----
+
+fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+fn eight_column_parquet() -> Vec<u8> {
+    let n = 2_000usize;
+    let cols: Vec<Column> = (0..8)
+        .map(|c| {
+            Column::new(
+                format!("c{c}"),
+                ColumnData::Int64(Values::Required(
+                    (0..n as i64).map(|i| i * (c + 1)).collect(),
+                )),
+            )
+        })
+        .collect();
+    let opts = WriterOptions::default().with_compression(CompressionCodec::Uncompressed);
+    write_parquet(&cols, &opts).unwrap()
+}
+
+#[test]
+fn wave_futures_are_send_with_async_closures() {
+    let bytes = eight_column_parquet();
+    let file_len = bytes.len() as u64;
+    let tail = &bytes[bytes.len() - 8..];
+    // open_with: borrowing async closure (non-`move`), FnOnce wave.
+    assert_send(ParquetFile::open_with(tail, file_len, async |rs| {
+        Ok::<_, std::io::Error>(slice_wave(&bytes, &rs))
+    }));
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let leaves: Vec<usize> = (0..8).collect();
+    let admitted = file.plan(0, &leaves).unwrap().admit(&Unbounded).unwrap();
+    let opts = DecodeOptions::default();
+    // decode_with: borrows `file` (via plan lifetime), `opts`, and `bytes`.
+    assert_send(admitted.decode_with(
+        async |rs| Ok::<_, std::io::Error>(slice_wave(&bytes, &rs)),
+        &opts,
+    ));
+    // ...and the same under a `Send + 'static` spawn-like bound once everything is owned.
+    fn spawnable<F: std::future::Future + Send + 'static>(_: F) {}
+    let owned = std::sync::Arc::new(bytes.clone());
+    spawnable(async move {
+        let file = ParquetFile::from_slice(&owned).unwrap();
+        let admitted = file.plan(0, &[0, 1]).unwrap().admit(&Unbounded).unwrap();
+        let opts = DecodeOptions::default();
+        let o = owned.clone();
+        admitted
+            .decode_with(
+                async |rs| Ok::<_, std::io::Error>(slice_wave(&o, &rs)),
+                &opts,
+            )
+            .await
+            .map(|rg| rg.len())
+    });
+}
+
+#[test]
+fn simulated_latency_serial_vs_wave() {
+    use std::time::{Duration, Instant};
+    const LATENCY: Duration = Duration::from_millis(5);
+    let bytes = eight_column_parquet();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    let leaves: Vec<usize> = (0..8).collect();
+    let opts = DecodeOptions::default();
+
+    // OLD behaviour: one round trip per column range (serial), via the public sans-IO API.
+    let mut serial_waves = 0usize;
+    let t = Instant::now();
+    let admitted = file.plan(0, &leaves).unwrap().admit(&Unbounded).unwrap();
+    let mut chunks = Vec::new();
+    for r in admitted.ranges().collect::<Vec<_>>() {
+        serial_waves += 1;
+        std::thread::sleep(LATENCY);
+        chunks.push(r.slice(&bytes).unwrap().to_vec());
+    }
+    let serial_rg = admitted.decode(&chunks, &opts).unwrap();
+    let serial_time = t.elapsed();
+
+    // NEW behaviour: ONE wave carrying all ranges.
+    let mut wave_sizes = Vec::new();
+    let t = Instant::now();
+    let admitted = file.plan(0, &leaves).unwrap().admit(&Unbounded).unwrap();
+    let wave_rg = block_on(admitted.decode_with(
+        |rs| {
+            wave_sizes.push(rs.len());
+            std::thread::sleep(LATENCY);
+            std::future::ready(Ok::<_, ()>(slice_wave(&bytes, &rs)))
+        },
+        &opts,
+    ))
+    .unwrap();
+    let wave_time = t.elapsed();
+
+    eprintln!(
+        "LATENCY-SIM 8 cols @5ms/wave: serial waves={serial_waves} time={serial_time:?} | \
+         wave-closure waves={} (ranges/wave={wave_sizes:?}) time={wave_time:?}",
+        wave_sizes.len()
+    );
+    assert_eq!(serial_waves, 8);
+    assert_eq!(wave_sizes, vec![8]);
+    assert_eq!(serial_rg.len(), wave_rg.len());
+    assert!(serial_time >= LATENCY * 8);
+    assert!(wave_time < serial_time);
 }

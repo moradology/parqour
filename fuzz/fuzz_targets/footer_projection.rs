@@ -138,12 +138,14 @@ fuzz_target!(|input: Input| {
     let mut requested: Vec<ByteRange> = Vec::new();
     let mut response_exact = true;
     let mut response_len_ok = true;
-    let range_open = block_on(ParquetFile::open_with(tail, file_len, |range| {
+    let range_open = block_on(ParquetFile::open_with(tail, file_len, |ranges| {
+        assert_eq!(ranges.len(), 1);
+        let range = ByteRange::try_from(ranges[0].clone()).expect("ordered range");
         requested.push(range);
         let resp = respond(bytes, range, input.mode);
         response_exact = resp.as_slice() == range.slice(bytes).expect("checked range");
         response_len_ok = resp.len() as u64 == range.len();
-        ready(Ok::<_, ()>(resp))
+        ready(Ok::<_, ()>(vec![resp]))
     }));
     assert!(requested.len() <= 1, "at most one footer fetch");
     assert!(

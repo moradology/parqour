@@ -166,9 +166,15 @@ fn ranged_footer_open_binds_authoritative_file_len_and_plans_ranges() {
     // A tiny 16-byte tail forces a ranged footer fetch.
     let tail = &bytes[bytes.len() - 16..];
     let mut fetched_range: Option<ByteRange> = None;
-    let file = block_on(ParquetFile::open_with(tail, file_len, |range| {
+    let file = block_on(ParquetFile::open_with(tail, file_len, |ranges| {
+        let range = ByteRange::try_from(ranges[0].clone()).unwrap();
         fetched_range = Some(range);
-        std::future::ready(range.slice(&bytes).ok_or("range out of bounds"))
+        std::future::ready(
+            range
+                .slice(&bytes)
+                .map(|b| vec![b])
+                .ok_or("range out of bounds"),
+        )
     }))
     .unwrap();
 
@@ -197,7 +203,7 @@ fn ranged_footer_open_binds_authoritative_file_len_and_plans_ranges() {
 
     // Fetch failures surface as `ReadError::Fetch`, untouched.
     let err = block_on(ParquetFile::open_with(tail, file_len, |_| {
-        std::future::ready(Err::<Vec<u8>, _>("offline"))
+        std::future::ready(Err::<Vec<Vec<u8>>, _>("offline"))
     }))
     .unwrap_err();
     assert!(matches!(err, ReadError::Fetch("offline")));
