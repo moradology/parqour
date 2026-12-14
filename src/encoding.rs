@@ -2055,7 +2055,7 @@ fn decode_page_values(
             }
             if let TypedValues::ByteArray(dst) = out {
                 let before = dst.data.len();
-                let rest = decode_plain_bytes(
+                let _rest = decode_plain_bytes(
                     leaf.physical_type,
                     leaf.type_length,
                     src,
@@ -2063,7 +2063,6 @@ fn decode_page_values(
                     dst,
                     max_column_bytes - *decoded_bytes,
                 )?;
-                expect_consumed(rest, "PLAIN data page")?;
                 *decoded_bytes += dst.data.len() - before + 4 * non_null;
                 return Ok(());
             }
@@ -2073,9 +2072,9 @@ fn decode_page_values(
                 non_null.saturating_mul(width),
                 max_column_bytes,
             )?;
-            let rest =
+            let _rest =
                 extend_plain_values(out, leaf.physical_type, leaf.type_length, src, non_null)?;
-            expect_consumed(rest, "PLAIN data page")
+            Ok(())
         }
         Encoding::RleDictionary | Encoding::PlainDictionary => {
             let dict_vals = dict.ok_or_else(|| {

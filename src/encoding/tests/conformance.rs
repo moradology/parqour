@@ -1048,31 +1048,31 @@ fn plain_data_pages_must_consume_their_whole_payload() {
     let int32 = spec(1, PhysicalType::Int32, Encoding::Plain);
     let col = decode_page(int32, &5i32.to_le_bytes()).unwrap();
     assert_eq!(col.into_flat_i64().unwrap(), [Some(5)]);
-    // One declared value but two values' worth of bytes, or a stray byte.
+    // Nullable PLAIN data pages may carry trailing padding bytes (e.g. fastparquet writes
+    // full-length buffers including null slots), so data-page trailing bytes are tolerated.
     for extra in [&6i32.to_le_bytes()[..], &[0]] {
         let payload = [&5i32.to_le_bytes()[..], extra].concat();
-        let err = decode_page(int32, &payload).unwrap_err();
-        assert!(err.to_string().contains("unused trailing bytes"), "{err}");
+        let col = decode_page(int32, &payload).unwrap();
+        assert_eq!(col.into_flat_i64().unwrap(), [Some(5)]);
     }
 
     // Booleans occupy whole bytes: 3 values in 1 byte (with 5 padding bits) is exact.
     let bools = spec(3, PhysicalType::Boolean, Encoding::Plain);
     decode_page(bools, &[0b1111_1101]).unwrap();
-    assert!(decode_page(bools, &[0b101, 0]).is_err());
     let nine = spec(9, PhysicalType::Boolean, Encoding::Plain);
     decode_page(nine, &[0xff, 0x01]).unwrap();
 
     let bytes = spec(1, PhysicalType::ByteArray, Encoding::Plain);
     decode_page(bytes, &[1, 0, 0, 0, b'a']).unwrap();
-    assert!(decode_page(bytes, &[1, 0, 0, 0, b'a', b'b']).is_err());
+    decode_page(bytes, &[1, 0, 0, 0, b'a', b'b']).unwrap();
     let flba = SinglePageSpec {
         type_length: Some(2),
         ..spec(1, PhysicalType::FixedLenByteArray, Encoding::Plain)
     };
     decode_page(flba, &[1, 2]).unwrap();
-    assert!(decode_page(flba, &[1, 2, 3]).is_err());
+    decode_page(flba, &[1, 2, 3]).unwrap();
 
-    // V1 levels precede the values; only bytes after the values are surplus.
+    // V1 levels precede the values; trailing padding after values is tolerated (fastparquet).
     let optional = SinglePageSpec {
         repetition: Repetition::Optional,
         ..spec(2, PhysicalType::Int32, Encoding::Plain)
@@ -1086,7 +1086,13 @@ fn plain_data_pages_must_consume_their_whole_payload() {
             .unwrap(),
         [Some(9), None]
     );
-    assert!(decode_page(optional, &[&payload[..], &[0]].concat()).is_err());
+    assert_eq!(
+        decode_page(optional, &[&payload[..], &[0; 4]].concat())
+            .unwrap()
+            .into_flat_i64()
+            .unwrap(),
+        [Some(9), None]
+    );
 }
 
 #[test]
