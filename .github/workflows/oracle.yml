@@ -46,6 +46,14 @@ jobs:
       - run: uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 --with polars==2.2.0 tests/oracle/polars_oracle.py
       - run: uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 --with duckdb==2.0.1 tests/oracle/duckdb_oracle.py
       - run: uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 --with fastparquet==2026.11.0 --with pandas==2.3.3 tests/oracle/fastparquet_oracle.py
+      - name: Legacy writer compatibility (#125)
+        run: |
+          out="$RUNNER_TEMP/legacy-writers"
+          gen() { uv run --no-project "$@" tests/oracle/legacy_writers_oracle.py generate "$out"; }
+          for v in 6.0.1 9.0.0 11.0.0; do gen --python 3.10 --with "pyarrow==$v" --with "numpy<2"; done
+          for v in 0.18.15 0.19.19; do gen --python 3.11 --with "polars==$v"; done
+          gen --python 3.10 --with fastparquet==0.8.3 --with "pandas<2" --with "numpy<1.24"
+          uv run --no-project --python 3.12 --with numpy==2.5.5 --with pyarrow==26.0.1 tests/oracle/legacy_writers_oracle.py compare "$out"
   release-check:
     name: Verify release candidate
     needs: pyarrow

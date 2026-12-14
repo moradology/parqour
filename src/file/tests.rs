@@ -305,13 +305,24 @@ fn plan_rejects_invalid_indices_and_corrupt_chunks() {
     zero_data_room.total_compressed_size = 16;
     assert!(zero_data_room.byte_range(100).is_err());
 
-    // dictionary_page_offset >= data_page_offset must be rejected
-    for bad_dict in [20, 24] {
+    // dictionary_page_offset == data_page_offset (fastparquet 0.8 categoricals) starts the
+    // chunk at the shared offset, i.e. at the dictionary page.
+    let mut shared = dict_cm.clone();
+    shared.dictionary_page_offset = Some(20);
+    shared.data_page_offset = 20;
+    shared.total_compressed_size = 16;
+    let range = shared.byte_range(100).unwrap();
+    assert_eq!((range.start(), range.end()), (20, 36));
+    assert!(shared.byte_range(35).is_err());
+
+    // dictionary_page_offset > data_page_offset must be rejected
+    for bad_dict in [21, 24] {
         let mut inverted = dict_cm.clone();
         inverted.dictionary_page_offset = Some(bad_dict);
         inverted.data_page_offset = 20;
         inverted.total_compressed_size = 16;
-        assert!(inverted.byte_range(100).is_err());
+        let err = inverted.byte_range(100).unwrap_err();
+        assert_eq!(err.stage(), Some(crate::Stage::Plan));
     }
 }
 
