@@ -67,12 +67,13 @@ pub mod geoparquet;
 pub mod wkb;
 
 pub use encoding::{
-    ByteArrayBuffer, ByteArrayIter, DecodedColumn, Levels, TypedValues, int96_to_unix_nanos,
+    ByteArrayBuffer, ByteArrayIter, DecodedColumn, FromDecodedColumn, Levels, TypedValues,
+    int96_to_unix_nanos,
 };
 pub use error::{ErrorKind, ParquetError, ReadError, Stage, Unsupported};
 pub use file::{
     AdmittedRowGroup, DecodeOptions, DecodedRowGroup, DecodedRowGroupIter, FooterRequest, Open,
-    ParquetFile, RowGroupPlan,
+    ParquetFile, RowGroupPlan, StatsValue,
 };
 pub use memory::{BoundedPool, MemoryError, MemoryPool, MemoryReservation, Reservation, Unbounded};
 pub use metadata::{

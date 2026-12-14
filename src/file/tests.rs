@@ -495,3 +495,127 @@ fn decode_with_rejects_oversized_fetch_before_subsequent_requests() {
         "reservation must be released on length mismatch"
     );
 }
+
+fn typed_file(row_group_size: usize) -> (Vec<u8>, ParquetFile) {
+    let cols = [
+        Column::int64("id", vec![5i64, -3, 9, 1]),
+        Column::opt_int64("maybe", [Some(1i64), None, Some(3), Some(4)]),
+        Column::opt_utf8("tag", [Some("b"), None, Some("a"), Some("c")]),
+        Column::int32("small", vec![1i32, 2, 3, 4]),
+        Column::double("d", vec![0.5f64, 1.5, -2.5, 3.0]),
+        Column::opt_float("f", [Some(1.0f32), None, Some(2.0), Some(3.0)]),
+        Column::bool("b", vec![true, false, true, true]),
+        Column::opt_bool("ob", [Some(true), None, Some(false), Some(true)]),
+        Column::binary("bin", vec![vec![1u8], vec![2, 3], vec![], vec![4]]),
+        Column::opt_binary("obin", [Some(vec![1u8]), None, Some(vec![2]), None]),
+        Column::opt_int32("osmall", [None, Some(7i32), Some(8), None]),
+    ];
+    let opts = WriterOptions::default()
+        .with_compression(CompressionCodec::Uncompressed)
+        .with_row_group_size(row_group_size);
+    let bytes = write_parquet(&cols, &opts).unwrap();
+    let file = ParquetFile::from_slice(&bytes).unwrap();
+    (bytes, file)
+}
+
+fn decode_all(file: &ParquetFile, bytes: &[u8], rg: usize) -> DecodedRowGroup {
+    let leaves: Vec<usize> = (0..file.metadata().leaves().len()).collect();
+    file.decode_slice(rg, &leaves, bytes, &DecodeOptions::default())
+        .unwrap()
+}
+
+#[test]
+fn typed_read_all_supported_targets() {
+    let (bytes, file) = typed_file(1024);
+    let leaf = |n: &str| file.leaf_index(&[n]).unwrap();
+    let mut rg = decode_all(&file, &bytes, 0);
+    assert_eq!(rg.read::<Vec<i64>>(leaf("id")).unwrap(), [5, -3, 9, 1]);
+    assert_eq!(
+        rg.read::<Vec<Option<i64>>>(leaf("maybe")).unwrap(),
+        [Some(1), None, Some(3), Some(4)]
+    );
+    assert_eq!(
+        rg.read::<Vec<Option<String>>>(leaf("tag")).unwrap(),
+        [Some("b".into()), None, Some("a".into()), Some("c".into())]
+    );
+    assert_eq!(rg.read::<Vec<i32>>(leaf("small")).unwrap(), [1, 2, 3, 4]);
+    assert_eq!(
+        rg.read::<Vec<Option<i32>>>(leaf("osmall")).unwrap(),
+        [None, Some(7), Some(8), None]
+    );
+    assert_eq!(
+        rg.read::<Vec<f64>>(leaf("d")).unwrap(),
+        [0.5, 1.5, -2.5, 3.0]
+    );
+    assert_eq!(
+        rg.read::<Vec<Option<f32>>>(leaf("f")).unwrap(),
+        [Some(1.0), None, Some(2.0), Some(3.0)]
+    );
+    assert_eq!(
+        rg.read::<Vec<bool>>(leaf("b")).unwrap(),
+        [true, false, true, true]
+    );
+    assert_eq!(
+        rg.read::<Vec<Option<bool>>>(leaf("ob")).unwrap(),
+        [Some(true), None, Some(false), Some(true)]
+    );
+    assert_eq!(
+        rg.read::<Vec<Vec<u8>>>(leaf("bin")).unwrap(),
+        [vec![1], vec![2, 3], vec![], vec![4]]
+    );
+    assert_eq!(
+        rg.read::<Vec<Option<Vec<u8>>>>(leaf("obin")).unwrap(),
+        [Some(vec![1]), None, Some(vec![2]), None]
+    );
+}
+
+#[test]
+fn typed_read_widening_and_non_null_errors() {
+    let (bytes, file) = typed_file(1024);
+    let leaf = |n: &str| file.leaf_index(&[n]).unwrap();
+    let mut rg = decode_all(&file, &bytes, 0);
+    // INT32 widens to i64; FLOAT is not accepted as f32 from a DOUBLE column.
+    assert_eq!(rg.read::<Vec<i64>>(leaf("small")).unwrap(), [1, 2, 3, 4]);
+    assert!(rg.read::<Vec<f32>>(leaf("d")).is_err());
+
+    // Nulls under a non-Option target error and name the first null row.
+    let err = rg.read::<Vec<i64>>(leaf("maybe")).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("null at row 1"), "{err}");
+    assert!(rg.read::<Vec<String>>(leaf("tag")).is_err());
+    assert!(rg.read::<Vec<bool>>(leaf("ob")).is_err());
+    assert!(rg.read::<Vec<Vec<u8>>>(leaf("obin")).is_err());
+
+    // Already taken / wrong type / unplanned leaf.
+    assert!(rg.read::<Vec<i64>>(leaf("id")).is_ok());
+    assert!(rg.read::<Vec<i64>>(leaf("id")).is_err());
+    assert!(rg.read::<Vec<String>>(leaf("small")).is_err());
+    assert!(rg.read::<Vec<i64>>(999).is_err());
+}
+
+#[test]
+fn file_min_max_is_bound_to_schema_and_row_group() {
+    let (_, file) = typed_file(2);
+    assert_eq!(file.num_row_groups(), 2);
+    let id = file.leaf_index(&["id"]).unwrap();
+    assert_eq!(file.min_max::<i64>(0, id), Some((-3, 5)));
+    assert_eq!(file.min_max_i64(1, id), Some((1, 9)));
+    let small = file.leaf_index(&["small"]).unwrap();
+    assert_eq!(file.min_max::<i64>(1, small), Some((3, 4)));
+    let d = file.leaf_index(&["d"]).unwrap();
+    assert_eq!(file.min_max::<f64>(0, d), Some((0.5, 1.5)));
+    let tag = file.leaf_index(&["tag"]).unwrap();
+    assert_eq!(
+        file.min_max::<String>(1, tag),
+        Some(("a".to_owned(), "c".to_owned()))
+    );
+    let b = file.leaf_index(&["b"]).unwrap();
+    assert_eq!(file.min_max::<bool>(0, b), Some((false, true)));
+
+    // Type mismatch, out-of-range row group, and out-of-range leaf yield None.
+    assert_eq!(file.min_max::<String>(0, id), None);
+    assert_eq!(file.min_max::<f64>(0, id), None);
+    assert_eq!(file.min_max::<i64>(0, d), None);
+    assert_eq!(file.min_max::<i64>(9, id), None);
+    assert_eq!(file.min_max::<i64>(0, 999), None);
+}

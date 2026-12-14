@@ -1619,6 +1619,32 @@ impl GeoParquetSpatialIndex {
             .is_some_and(|&b| self.can_prune(b, query))
     }
 
+    /// Row group indices, in file order, that cannot be ruled out for `query`: every `rg` for
+    /// which [`Self::can_prune_row_group`] is `false`.
+    ///
+    /// Row groups without usable bounds are kept, so the result is a superset of the groups
+    /// that actually intersect `query`.
+    ///
+    /// ```no_run
+    /// use parqour::ParquetFile;
+    /// use parqour::geoparquet::GeoParquetSpatialIndex;
+    ///
+    /// let bytes = std::fs::read("example.parquet").unwrap();
+    /// let file = ParquetFile::from_slice(&bytes)?;
+    /// let index = GeoParquetSpatialIndex::from_meta(file.metadata())?;
+    /// for rg in index.intersecting_row_groups([-10.0, 40.0, 10.0, 60.0]) {
+    ///     // plan and decode only `rg`
+    ///     # let _ = rg;
+    /// }
+    /// # Ok::<(), parqour::ParquetError>(())
+    /// ```
+    pub fn intersecting_row_groups(&self, query: impl Into<Bbox2D>) -> Vec<usize> {
+        let query = query.into();
+        (0..self.rg_bounds.len())
+            .filter(|&rg| !self.can_prune_row_group(rg, query))
+            .collect()
+    }
+
     /// Test the whole file in the indexed geometry's CRS.
     #[inline]
     pub fn can_prune_file(&self, query: impl Into<Bbox2D>) -> bool {

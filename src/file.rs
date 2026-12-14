@@ -15,7 +15,7 @@
 use std::fmt;
 use std::future::Future;
 
-use crate::encoding::{self, DecodedColumn, check_cancel};
+use crate::encoding::{self, DecodedColumn, FromDecodedColumn, check_cancel};
 use crate::memory::{MemoryPool, Reservation, Unbounded};
 use crate::metadata::{
     ColumnMetaData, FileMetaData, FooterParse, LeafColumn, RowGroupMetaData,
@@ -163,6 +163,43 @@ impl ParquetFile {
             .ok_or_else(|| ParquetError::UnknownColumn {
                 path: path.iter().map(|s| (*s).to_string()).collect(),
             })
+    }
+
+    /// Exact `(min, max)` statistics of `leaf` in `row_group`, decoded as `T`.
+    ///
+    /// The leaf's physical/logical type and effective [`ColumnOrder`](crate::ColumnOrder) come
+    /// from this file's own schema, so they cannot be mismatched with the statistics. Returns
+    /// `None` when the row group or leaf does not exist, statistics are missing, legacy or
+    /// inexact, the column order is not `TypeDefinedOrder`, or the column is not of a type
+    /// `T` can represent (`i64`: `INT32`/`INT64`-backed non-decimal columns; `f64`: finite
+    /// `FLOAT`/`DOUBLE` bounds; `bool`: `BOOLEAN`; `String`: UTF-8 strings).
+    ///
+    /// ```no_run
+    /// use parqour::ParquetFile;
+    ///
+    /// let bytes = std::fs::read("example.parquet").unwrap();
+    /// let file = ParquetFile::from_slice(&bytes)?;
+    /// let id = file.leaf_index(&["id"])?;
+    /// if let Some((lo, hi)) = file.min_max::<i64>(0, id) {
+    ///     println!("row group 0 ids span {lo}..={hi}");
+    /// }
+    /// # Ok::<(), parqour::ParquetError>(())
+    /// ```
+    pub fn min_max<T: StatsValue>(&self, row_group: usize, leaf: usize) -> Option<(T, T)> {
+        let stats = self
+            .meta
+            .row_groups
+            .get(row_group)?
+            .column(leaf)?
+            .statistics()?;
+        let col = self.meta.leaves.get(leaf)?;
+        T::min_max(stats, col, self.meta.column_order(leaf))
+    }
+
+    /// [`Self::min_max::<i64>`](Self::min_max).
+    #[inline]
+    pub fn min_max_i64(&self, row_group: usize, leaf: usize) -> Option<(i64, i64)> {
+        self.min_max(row_group, leaf)
     }
 
     /// Plan reading `leaves` of `row_group`: check each column chunk's value count against the
@@ -484,6 +521,39 @@ fn check_fetched_len(actual: usize, range: ByteRange) -> Result<(), ParquetError
     Ok(())
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Value types [`ParquetFile::min_max`] can decode statistics into: `i64`, `f64`, `bool` and
+/// `String`. Sealed.
+pub trait StatsValue: sealed::Sealed + Sized {
+    #[doc(hidden)]
+    fn min_max(
+        stats: &crate::ColumnStats,
+        leaf: &LeafColumn,
+        order: crate::ColumnOrder,
+    ) -> Option<(Self, Self)>;
+}
+
+macro_rules! impl_stats_value {
+    ($($t:ty => |$s:ident, $l:ident, $o:ident| $e:expr),* $(,)?) => {$(
+        impl sealed::Sealed for $t {}
+        impl StatsValue for $t {
+            fn min_max($s: &crate::ColumnStats, $l: &LeafColumn, $o: crate::ColumnOrder) -> Option<(Self, Self)> {
+                $e
+            }
+        }
+    )*};
+}
+
+impl_stats_value! {
+    i64 => |s, l, o| s.min_max_i64(l, o),
+    f64 => |s, l, o| s.min_max_f64(l, o),
+    bool => |s, l, o| s.min_max_bool(l, o),
+    String => |s, l, o| s.min_max_str(l, o).map(|(a, b)| (a.to_owned(), b.to_owned())),
+}
+
 /// Decoded columns of one row group, holding the memory reservation until dropped.
 #[derive(Debug)]
 pub struct DecodedRowGroup {
@@ -550,6 +620,29 @@ impl DecodedRowGroup {
                 "decoded column for leaf {leaf} is missing (not planned or already taken)"
             ))
         })
+    }
+
+    /// Move the column for `leaf` out and convert it into owned, row-aligned values of type `T`
+    /// (see [`FromDecodedColumn`] for every supported target and its null behaviour).
+    ///
+    /// Errors with [`ParquetError::InvalidInput`] when `leaf` was not planned or was already
+    /// taken, the column's type does not match `T`, or `T` is not an `Option` type and the
+    /// column contains a null. The column is consumed even when conversion fails.
+    ///
+    /// ```no_run
+    /// use parqour::{DecodeOptions, ParquetFile};
+    ///
+    /// let bytes = std::fs::read("example.parquet").unwrap();
+    /// let file = ParquetFile::from_slice(&bytes)?;
+    /// let id = file.leaf_index(&["id"])?;
+    /// let tag = file.leaf_index(&["tag"])?;
+    /// let mut rg = file.decode_slice(0, &[id, tag], &bytes, &DecodeOptions::default())?;
+    /// let ids: Vec<i64> = rg.read(id)?; // errors if `id` holds a null
+    /// let tags = rg.read::<Vec<Option<String>>>(tag)?; // nulls preserved
+    /// # Ok::<(), parqour::ParquetError>(())
+    /// ```
+    pub fn read<T: FromDecodedColumn>(&mut self, leaf: usize) -> Result<T, ParquetError> {
+        T::from_decoded(self.take_required(leaf)?)
     }
 
     /// Borrow remaining `(leaf_index, &DecodedColumn)` pairs in ascending leaf-index order.
