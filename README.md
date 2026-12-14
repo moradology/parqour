@@ -1,6 +1,51 @@
 # `parqour`
 
-A small, pure-Rust, sans-IO reader for Apache Parquet, with GeoParquet row-group bbox pruning. It does not depend on `arrow`, `parquet`, or `thrift`.
+**Zero Arrow. Typed `Vec`s. Memory admitted before decode. CRS-aware GeoParquet pruning.**
+
+`parqour` is a small, pure-Rust, sans-IO Parquet reader. It does not depend on `arrow`, `parquet`, or `thrift`: columns decode straight into plain `Vec<i64>`, `Vec<f64>`, `Vec<Option<_>>`, and friends. Every read follows `plan → admit → decode`, so memory is reserved against a pool *before* any bytes are fetched or allocated, and GeoParquet row groups are pruned by bbox with the file's CRS taken into account.
+
+### In memory
+
+```rust,no_run
+use parqour::{DecodeOptions, ParquetFile};
+
+let bytes = std::fs::read("example.parquet")?;
+let file = ParquetFile::from_slice(&bytes)?;
+let id = file.leaf_index(&["id"])?;
+let mut rows = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
+let ids: Vec<i64> = rows.read::<Vec<i64>>(id)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+### Ranged GeoParquet, bbox-pruned
+
+Bring any transport: `fetch` takes the byte ranges parqour needs and returns the bytes (this shape matches `object_store`'s `get_ranges`). Only row groups that can intersect the bbox are planned, admitted, and fetched.
+
+```rust,no_run
+use parqour::geoparquet::GeoParquetSpatialIndex;
+use parqour::{BoundedPool, DecodeOptions, ParquetFile};
+use std::ops::Range;
+
+async fn fetch(ranges: Vec<Range<u64>>) -> Result<Vec<Vec<u8>>, std::io::Error> {
+    // Issue HTTP range requests / object-store `get_ranges` here.
+    # let _ = ranges; Ok(Vec::new())
+}
+
+# async fn run(tail: Vec<u8>, len: u64) -> Result<(), Box<dyn std::error::Error>> {
+// `tail` holds the last `ParquetFile::TAIL_HINT` bytes; a short tail triggers one footer fetch.
+let file = ParquetFile::open_with(&tail, len, fetch).await?;
+let spatial = GeoParquetSpatialIndex::from_meta(file.metadata())?;
+let id = file.leaf_index(&["id"])?;
+let pool = BoundedPool::new(64 << 20);
+
+for rg in spatial.intersecting_row_groups([-10.0, 40.0, 10.0, 60.0]) {
+    let admitted = file.plan(rg, &[id])?.admit(&pool)?; // fails before any fetch if over budget
+    let mut rows = admitted.decode_with(fetch, &DecodeOptions::default()).await?;
+    let ids = rows.read::<Vec<i64>>(id)?;
+    # let _ = ids;
+}
+# Ok(()) }
+```
 
 Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
@@ -15,38 +60,6 @@ Spatial catalog lookups (STAC-GeoParquet, Kerchunk-style reference stores, brows
 - **Bounded memory.** Plans are admitted against a `BoundedPool` before any decode allocation.
 - **Spatial pruning.** With the `geoparquet` feature, row groups are pruned by bbox using GeoParquet 1.1 metadata or Parquet native geometry statistics; WKB is decoded in-crate.
 - **Small and safe.** `#![forbid(unsafe_code)]`, a short dependency list, and builds for `wasm32-unknown-unknown` with and without default features. MSRV is Rust 1.88.
-
-## Example
-
-Reading is one typestate chain: open the footer, **plan** a row group's leaf columns into checked byte ranges, **admit** the plan against a memory pool, then **decode** the fetched chunks (or use `ParquetFile::decode_slice` for in-memory files):
-
-```rust,no_run
-use parqour::{BoundedPool, DecodeOptions, Open, ParquetFile};
-
-let bytes = std::fs::read("example.parquet").unwrap();
-let file_len = bytes.len() as u64;
-
-// 1. Open from a suffix of the file; fetch the footer if the suffix was too short.
-let tail = ParquetFile::tail_range(file_len, ParquetFile::TAIL_HINT);
-let file = match ParquetFile::open(tail.slice(&bytes).unwrap(), file_len)? {
-    Open::Ready(file) => file,
-    Open::NeedFooter(req) => req.finish(req.range().slice(&bytes).unwrap())?,
-};
-
-// 2. One-call sync decode for in-memory files (unbounded admission):
-let id = file.leaf_index(&["id"])?;
-let mut row_group = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
-let ids = row_group.take_required(id)?.into_flat_i64()?;
-println!("read {} rows", ids.len());
-
-// Or explicit ranged plan -> admit under a 64 MiB pool -> decode fetched ranges:
-let pool = BoundedPool::new(64 << 20);
-let admitted = file.plan(0, &[id])?.admit(&pool)?;
-let chunks: Vec<&[u8]> = admitted.ranges().map(|r| r.slice(&bytes).unwrap()).collect();
-let mut row_group = admitted.decode(&chunks, &DecodeOptions::default())?;
-let _ids = row_group.take_required(id)?.into_flat_i64()?;
-# Ok::<(), parqour::ParquetError>(())
-```
 
 Errors are a structured, `#[non_exhaustive]` `ParquetError`; match on `err.kind()` (`Corrupt`, `Unsupported`, `NotFound`, `InvalidInput`, `LimitExceeded`, `Busy`, `Cancelled`) rather than on messages.
 
@@ -82,14 +95,4 @@ The reader exposes legacy `INT96` values in wire order. Use `DecodedColumn::into
 
 [MIT](LICENSE). See [NOTICE](NOTICE) for Apache Parquet/Thrift specification attribution.
 
-## Release verification
-
-Run the [oracle workflow](https://github.com/moradology/parqour/actions/workflows/oracle.yml)
-manually on the candidate revision before tagging. Require a successful
-**Verify release candidate** job on that same commit and its `v*` tag before
-publishing. The job requires the independent comparison to pass and runs
-`cargo publish --dry-run`. It does not publish.
-
-Keep reference versions pinned and inputs reproducible. When updating a
-reference, review fixture differences and document any tolerance or intentional
-deviation alongside the comparison.
+Maintainers: see [RELEASING.md](RELEASING.md) for release verification.
