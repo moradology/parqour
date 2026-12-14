@@ -14,6 +14,7 @@
 
 use std::fmt;
 use std::future::Future;
+use std::ops::Range;
 
 use crate::encoding::{self, DecodedColumn, FromDecodedColumn, check_cancel};
 use crate::memory::{MemoryPool, Reservation, Unbounded};
@@ -97,10 +98,15 @@ impl ParquetFile {
         })
     }
 
-    /// [`Self::open`], calling `fetch` once for the footer range when `tail` is too short.
+    /// [`Self::open`], calling the wave closure `fetch` once (with a one-element
+    /// `Vec<Range<u64>>` holding the footer range) when `tail` is too short.
+    ///
+    /// The closure shape is `FnOnce(Vec<Range<u64>>) -> Fut` with
+    /// `Fut: Future<Output = Result<Vec<B>, E>>`, so `object_store`'s
+    /// `get_ranges(&path, &ranges)` plugs in directly.
     ///
     /// Parses `tail` eagerly before returning the future so `tail` does not remain borrowed
-    /// across `.await`. The fetched buffer must be exactly the requested length.
+    /// across `.await`. `fetch` must return exactly one buffer of exactly the requested length.
     pub fn open_with<B, E, F, Fut>(
         tail: &[u8],
         file_len: u64,
@@ -108,15 +114,20 @@ impl ParquetFile {
     ) -> impl Future<Output = Result<Self, ReadError<E>>> + use<B, E, F, Fut>
     where
         B: AsRef<[u8]>,
-        F: FnOnce(ByteRange) -> Fut,
-        Fut: Future<Output = Result<B, E>>,
+        F: FnOnce(Vec<Range<u64>>) -> Fut,
+        Fut: Future<Output = Result<Vec<B>, E>>,
     {
         let opened = Self::open(tail, file_len);
         async move {
             match opened? {
                 Open::Ready(file) => Ok(file),
                 Open::NeedFooter(req) => {
-                    let bytes = fetch(req.range()).await.map_err(ReadError::Fetch)?;
+                    let range = req.range();
+                    let bufs = fetch(vec![range.into()]).await.map_err(ReadError::Fetch)?;
+                    let [bytes] = bufs.as_slice() else {
+                        return Err(wave_count_error(1, bufs.len()).into());
+                    };
+                    check_fetched_len(bytes.as_ref().len(), range)?;
                     Ok(req.finish(bytes.as_ref())?)
                 }
             }
@@ -484,30 +495,50 @@ impl AdmittedRowGroup<'_> {
         self.decode(&chunks, opts)
     }
 
-    /// Fetch each planned column-chunk range via `fetch` and decode them in one async step,
-    /// matching [`ParquetFile::open_with`].
+    /// Fetch **all** planned column-chunk ranges in ONE wave and decode them.
     ///
-    /// Each fetched buffer must be exactly the requested [`ByteRange::len`].
+    /// `fetch` is called at most once (not at all for an empty plan) with every range from
+    /// [`Self::ranges`] in a single `Vec<Range<u64>>`, and must return one buffer per range, in
+    /// order, each exactly [`ByteRange::len`] long. The backend is free to coalesce or issue the
+    /// requests concurrently. Matches [`ParquetFile::open_with`].
+    ///
+    /// The closure shape is `FnOnce(Vec<Range<u64>>) -> Fut` with
+    /// `Fut: Future<Output = Result<Vec<B>, E>>`; e.g. `|rs| store.get_ranges(&path, &rs)`
+    /// with `object_store`.
     pub async fn decode_with<B, E, F, Fut>(
         self,
-        mut fetch: F,
+        fetch: F,
         opts: &DecodeOptions<'_>,
     ) -> Result<DecodedRowGroup, ReadError<E>>
     where
         B: AsRef<[u8]>,
-        F: FnMut(ByteRange) -> Fut,
-        Fut: Future<Output = Result<B, E>>,
+        F: FnOnce(Vec<Range<u64>>) -> Fut,
+        Fut: Future<Output = Result<Vec<B>, E>>,
     {
         check_cancel(opts.cancel)?;
-        let mut chunks = Vec::with_capacity(self.plan.chunks.len());
-        for range in self.ranges() {
-            check_cancel(opts.cancel)?;
-            let bytes = fetch(range).await.map_err(ReadError::Fetch)?;
-            check_fetched_len(bytes.as_ref().len(), range)?;
-            chunks.push(bytes);
-        }
+        let ranges: Vec<ByteRange> = self.ranges().collect();
+        let chunks = if ranges.is_empty() {
+            Vec::new()
+        } else {
+            let wave = ranges.iter().map(|r| Range::from(*r)).collect();
+            let chunks = fetch(wave).await.map_err(ReadError::Fetch)?;
+            if chunks.len() != ranges.len() {
+                return Err(wave_count_error(ranges.len(), chunks.len()).into());
+            }
+            for (bytes, range) in chunks.iter().zip(&ranges) {
+                check_fetched_len(bytes.as_ref().len(), *range)?;
+            }
+            chunks
+        };
+        check_cancel(opts.cancel)?;
         Ok(self.decode(&chunks, opts)?)
     }
+}
+
+fn wave_count_error(expected: usize, got: usize) -> ParquetError {
+    ParquetError::invalid(format!(
+        "fetch returned {got} buffers for a wave of {expected} ranges"
+    ))
 }
 
 #[inline]

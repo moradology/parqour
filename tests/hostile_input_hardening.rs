@@ -166,9 +166,10 @@ fn open_with_response(
     block_on(ParquetFile::open_with(
         tail,
         REPEATED.len() as u64,
-        |range| {
+        |ranges| {
+            let range = parqour::ByteRange::try_from(ranges[0].clone()).unwrap();
             let exact = range.slice(REPEATED).unwrap().to_vec();
-            std::future::ready(Ok::<_, ParquetError>(adjust(exact)))
+            std::future::ready(Ok::<_, ParquetError>(vec![adjust(exact)]))
         },
     ))
 }
