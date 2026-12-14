@@ -923,6 +923,7 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
         })
         .transpose()?;
     let native_only = result.is_none();
+    let mut resolved_projjson: HashMap<&str, GeoCrs> = HashMap::new();
     for leaf in &meta.leaves {
         let [name] = leaf.path.as_slice() else {
             continue;
@@ -964,12 +965,16 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
             if raw.is_empty() {
                 continue;
             }
-            let value = if let Some(key) = raw.strip_prefix("projjson:") {
+            if let Some(key) = raw.strip_prefix("projjson:") {
                 if key.is_empty() {
                     return Err(ParquetError::corrupt(
                         Stage::GeoMetadata,
                         format!("empty native PROJJSON metadata key for {name}"),
                     ));
+                }
+                if let Some(cached) = resolved_projjson.get(key) {
+                    col.crs_state = GeoCrsState::Declared(cached.clone());
+                    continue;
                 }
                 let bytes = meta.key_value_bytes(key.as_bytes()).ok_or_else(|| {
                     ParquetError::corrupt(
@@ -999,8 +1004,17 @@ pub fn parse_geo_metadata(meta: &FileMetaData) -> Result<Option<GeoParquetMeta>,
                         ),
                     ));
                 }
-                val
-            } else if raw.trim_start().starts_with('{') {
+                let parsed = GeoCrs::parse_declared(&val).map_err(|e| {
+                    ParquetError::corrupt(
+                        Stage::GeoMetadata,
+                        format!("invalid native CRS for {name}: {e}"),
+                    )
+                })?;
+                resolved_projjson.insert(key, parsed.clone());
+                col.crs_state = GeoCrsState::Declared(parsed);
+                continue;
+            }
+            let value = if raw.trim_start().starts_with('{') {
                 serde_json::from_str(raw).map_err(|e| {
                     ParquetError::corrupt(
                         Stage::GeoMetadata,

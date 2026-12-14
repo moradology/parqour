@@ -1387,3 +1387,14 @@ fn unresolved_crs_multi_row_prunes_disjoint_y_conservatively() {
     assert!(!order_idx.can_prune_row_group(0, [0.0, 10.0, 1.0, 20.0]));
     assert!(!order_idx.can_prune_file([0.0, 10.0, 1.0, 20.0]));
 }
+
+#[test]
+fn geo_bbox_float_roundtrip_preserves_exact_f64_bits() {
+    let exact = 12.345678901234587_f64;
+    let raw = format!(
+        r#"{{"version":"1.1.0","primary_column":"geometry","columns":{{"geometry":{{"encoding":"WKB","bbox":[{exact},0.0,13.0,1.0]}}}}}}"#
+    );
+    let parsed = parse_legacy_geo(&raw).unwrap();
+    let bbox = parsed.primary().unwrap().bbox().unwrap();
+    assert_eq!(bbox[0].to_bits(), exact.to_bits());
+}
