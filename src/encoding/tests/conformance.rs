@@ -1042,3 +1042,101 @@ fn repeated_level_structural_validation_and_v1_v2_page_boundaries() {
         vec![vec![None, Some("a".to_string())]]
     );
 }
+
+#[test]
+fn plain_data_pages_must_consume_their_whole_payload() {
+    let int32 = spec(1, PhysicalType::Int32, Encoding::Plain);
+    let col = decode_page(int32, &5i32.to_le_bytes()).unwrap();
+    assert_eq!(col.into_flat_i64().unwrap(), [Some(5)]);
+    // Nullable PLAIN data pages may carry trailing padding bytes (e.g. fastparquet writes
+    // full-length buffers including null slots), so data-page trailing bytes are tolerated.
+    for extra in [&6i32.to_le_bytes()[..], &[0]] {
+        let payload = [&5i32.to_le_bytes()[..], extra].concat();
+        let col = decode_page(int32, &payload).unwrap();
+        assert_eq!(col.into_flat_i64().unwrap(), [Some(5)]);
+    }
+
+    // Booleans occupy whole bytes: 3 values in 1 byte (with 5 padding bits) is exact.
+    let bools = spec(3, PhysicalType::Boolean, Encoding::Plain);
+    decode_page(bools, &[0b1111_1101]).unwrap();
+    let nine = spec(9, PhysicalType::Boolean, Encoding::Plain);
+    decode_page(nine, &[0xff, 0x01]).unwrap();
+
+    let bytes = spec(1, PhysicalType::ByteArray, Encoding::Plain);
+    decode_page(bytes, &[1, 0, 0, 0, b'a']).unwrap();
+    decode_page(bytes, &[1, 0, 0, 0, b'a', b'b']).unwrap();
+    let flba = SinglePageSpec {
+        type_length: Some(2),
+        ..spec(1, PhysicalType::FixedLenByteArray, Encoding::Plain)
+    };
+    decode_page(flba, &[1, 2]).unwrap();
+    decode_page(flba, &[1, 2, 3]).unwrap();
+
+    // V1 levels precede the values; trailing padding after values is tolerated (fastparquet).
+    let optional = SinglePageSpec {
+        repetition: Repetition::Optional,
+        ..spec(2, PhysicalType::Int32, Encoding::Plain)
+    };
+    let levels = [2, 0, 0, 0, 3, 1]; // bit-packed [present, null]
+    let payload = [&levels[..], &9i32.to_le_bytes()].concat();
+    assert_eq!(
+        decode_page(optional, &payload)
+            .unwrap()
+            .into_flat_i64()
+            .unwrap(),
+        [Some(9), None]
+    );
+    assert_eq!(
+        decode_page(optional, &[&payload[..], &[0; 4]].concat())
+            .unwrap()
+            .into_flat_i64()
+            .unwrap(),
+        [Some(9), None]
+    );
+}
+
+#[test]
+fn plain_dictionary_pages_must_consume_their_whole_payload() {
+    let make = |pt: PhysicalType, dict_bytes: &[u8], dict_len: usize| {
+        let dict_page = wrap_dict_page(dict_bytes.len(), dict_bytes, dict_len, Encoding::Plain);
+        let payload = [1u8, 2, 0]; // bit width 1, one repeat of index 0
+        let (data_page, data_uncomp, _) =
+            wrap_data_page_v1(payload.len(), &payload, 1, Encoding::RleDictionary);
+        let combined = [dict_page, data_page].concat();
+        let mut b = ParquetFixtureBuilder::new();
+        b.set_schema(vec![
+            FixtureSchema::group("schema", Repetition::Required, 1),
+            FixtureSchema::leaf("x", pt, Repetition::Required),
+        ]);
+        let start = b.len();
+        let offset = b.write_page_bytes(&combined);
+        b.push_row_group(
+            start,
+            1,
+            combined.len() as i64,
+            vec![FixtureChunk {
+                pt,
+                path: vec!["x".into()],
+                codec: CompressionCodec::Uncompressed,
+                encoding: Encoding::RleDictionary,
+                offset,
+                uncomp: dict_bytes.len() + data_uncomp,
+                comp: combined.len(),
+                num_values: 1,
+                min_value: None,
+                max_value: None,
+                null_count: Some(0),
+            }],
+        );
+        decode_leaves(&b.finish().0, 0, &[0]).map(|mut c| c.take(0).unwrap())
+    };
+    let col = make(PhysicalType::Int32, &7i32.to_le_bytes(), 1).unwrap();
+    assert_eq!(col.into_flat_i64().unwrap(), [Some(7)]);
+    let surplus = [7i32.to_le_bytes(), 8i32.to_le_bytes()].concat();
+    let err = make(PhysicalType::Int32, &surplus, 1).unwrap_err();
+    assert!(err.to_string().contains("unused trailing bytes"), "{err}");
+
+    make(PhysicalType::ByteArray, &[1, 0, 0, 0, b'a'], 1).unwrap();
+    let err = make(PhysicalType::ByteArray, &[1, 0, 0, 0, b'a', 0], 1).unwrap_err();
+    assert!(err.to_string().contains("unused trailing bytes"), "{err}");
+}

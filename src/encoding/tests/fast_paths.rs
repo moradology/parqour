@@ -131,6 +131,8 @@ fn byte_dictionary_page_cap_and_admission_precede_copying() {
     let pool = BoundedPool::new(64 * 1024);
     let mut reservation = Reservation::reserve(&pool, 0).unwrap();
     let mut admission = admission(&mut reservation);
+    let mut src = Vec::new();
+    repeat_run(0, 100, 1, &mut src);
     let indices = runs(&src, 1, 100);
     let err = extend_dict_bytes(
         &mut out,
@@ -267,6 +269,8 @@ fn byte_dictionary_page_cap_is_reported_before_pool_admission() {
     assert_eq!(pool.live_bytes(), 0);
 
     // The column budget is likewise checked before the pool is asked for anything.
+    let mut src = Vec::new();
+    repeat_run(0, 100, 1, &mut src);
     let indices = runs(&src, 1, 100);
     let err = extend_dict_bytes(
         &mut out,
@@ -454,9 +458,7 @@ fn fixed_dictionary_covering_the_index_range_skips_literal_scans_but_checks_repe
         .unwrap_err();
     assert!(err.to_string().contains("index 4 out of bounds"), "{err}");
 
-    // A zero-length repeat run with an in-width value selects nothing and is not looked up.
     let mut src = Vec::new();
-    repeat_run(4, 0, 3, &mut src);
     repeat_run(1, 2, 3, &mut src);
     let mut out = Vec::new();
     extend_dict_fixed(&mut out, &dict, runs(&src, 3, 2), &mut 0, usize::MAX).unwrap();

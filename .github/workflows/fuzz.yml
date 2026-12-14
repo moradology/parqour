@@ -22,7 +22,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [footer_projection, page_and_rows]
+        target:
+          - footer_projection
+          - page_and_rows
+          - encodings_and_v2
+          - geoparquet_prune
+          - lzo_diff
+          - parquet_rs_diff
+          - wkb_diff
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,9 +43,11 @@ jobs:
         run: |
           secs=60
           if [ "${{ github.event_name }}" = "schedule" ]; then secs=1800; fi
-          mkdir -p fuzz/corpus/${{ matrix.target }}
-          cargo fuzz run ${{ matrix.target }} \
-            fuzz/corpus/${{ matrix.target }} fuzz/seeds/${{ matrix.target }} \
+          target="${{ matrix.target }}"
+          mkdir -p "fuzz/corpus/$target"
+          dirs=("fuzz/corpus/$target")
+          if [ -d "fuzz/seeds/$target" ]; then dirs+=("fuzz/seeds/$target"); fi
+          cargo fuzz run "$target" "${dirs[@]}" \
             -- -max_total_time=$secs -rss_limit_mb=4096
       - if: failure()
         uses: actions/upload-artifact@v4

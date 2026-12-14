@@ -132,11 +132,14 @@ fn repeat_runs_use_little_endian_value_bytes() {
 }
 
 #[test]
-fn mixed_runs_stop_at_len_and_expand_empty_repeats_to_nothing() {
+fn mixed_runs_decode_exactly_len() {
     let mut src = Vec::new();
     repeat_run(3, 4, 3, &mut src);
-    repeat_run(6, 0, 3, &mut src); // empty run: contributes nothing
-    packed_run(&[1, 2, 3, 4, 5, 6, 7, 0, 1, 2], 3, &mut src);
+    packed_run(
+        &[1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 0, 0, 0, 0, 0, 0],
+        3,
+        &mut src,
+    );
     repeat_run(5, 100, 3, &mut src);
     let all: Vec<u32> = [3; 4]
         .into_iter()
@@ -144,9 +147,50 @@ fn mixed_runs_stop_at_len_and_expand_empty_repeats_to_nothing() {
         .chain([5; 100])
         .collect();
     assert_eq!(collect(&src, 3, all.len()).unwrap(), all);
-    // Shorter lengths truncate mid-run, both packed and repeated, without reading further.
-    for len in [0, 3, 4, 5, 13, 20, 21, 50] {
-        assert_eq!(collect(&src, 3, len).unwrap(), &all[..len], "len {len}");
+}
+
+#[test]
+fn oversized_and_empty_runs_are_rejected() {
+    let corrupt = |src: &[u8], width: u8, len: usize| {
+        let err = collect(src, width, len).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Corrupt, "{src:?}: {err}");
+    };
+    // A repeat run declaring 100 values when only 3 remain.
+    let mut src = Vec::new();
+    repeat_run(1, 100, 1, &mut src);
+    corrupt(&src, 1, 3);
+    // A repeat run overrunning a later boundary.
+    let mut src = Vec::new();
+    repeat_run(1, 2, 1, &mut src);
+    repeat_run(0, 5, 1, &mut src);
+    corrupt(&src, 1, 4);
+    // Zero-length repeat and bit-packed runs.
+    let mut src = Vec::new();
+    repeat_run(0, 0, 1, &mut src);
+    repeat_run(0, 2, 1, &mut src);
+    corrupt(&src, 1, 2);
+    corrupt(&[0x01, 0x02, 0x01], 1, 1);
+    // Padded bit-packed batches (e.g. DuckDB's 32-group / 256-value flushes) are accepted
+    // and truncated to the requested `len` as long as all declared bytes are present.
+    let mut src = Vec::new();
+    packed_run(&[1; 16], 1, &mut src);
+    assert_eq!(collect(&src, 1, 8).unwrap(), vec![1; 8]);
+    assert_eq!(collect(&src, 1, 1).unwrap(), vec![1; 1]);
+}
+
+#[test]
+fn final_bit_packed_group_may_pad_up_to_seven_values() {
+    for width in [1usize, 3, 8, 13, 32] {
+        let vals = values(16, width, 5);
+        let mut src = Vec::new();
+        repeat_run(0, 3, width, &mut src);
+        packed_run(&vals, width, &mut src);
+        for pad in 0..=7 {
+            let len = 3 + 16 - pad;
+            let got = collect(&src, width as u8, len).unwrap();
+            assert_eq!(&got[3..], &vals[..16 - pad], "width {width}, pad {pad}");
+        }
+        assert_eq!(&collect(&src, width as u8, 3 + 8).unwrap()[3..], &vals[..8]);
     }
 }
 
@@ -231,38 +275,9 @@ fn level_cap_is_checked_before_a_repeat_is_expanded() {
 }
 
 #[test]
-fn empty_repeat_runs_are_reported_and_range_checked() {
-    // A zero-length repeat run still carries a value; like `main`, level decoding rejects
-    // one above the schema maximum even though it contributes no levels.
-    let mut src = Vec::new();
-    repeat_run(3, 0, 2, &mut src);
-    repeat_run(1, 4, 2, &mut src);
-    let mut seen = Vec::new();
-    RleRuns::new(&src, 2, 4)
-        .unwrap()
-        .for_each(|run| {
-            if let Run::Repeat { value, count } = run {
-                seen.push((value, count));
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(seen, [(3, 0), (1, 4)]);
-
-    let runs = RleRuns::new(&src, 2, 4).unwrap();
-    let err = decode_levels_into(runs, 2, None, &mut Vec::new()).unwrap_err();
-    assert!(err.to_string().contains("RLE level 3 exceeds"), "{err}");
-    // Within range it is a no-op.
-    let runs = RleRuns::new(&src, 2, 4).unwrap();
-    let mut out = Vec::new();
-    assert_eq!(decode_levels_into(runs, 3, None, &mut out), Ok(0));
-    assert_eq!(out, [1; 4]);
-}
-
-#[test]
 fn bit_packed_runs_followed_by_more_data_round_trip() {
     // With bytes after the run, most groups load whole words straight from the source; the
-    // trailing run must not leak into the values. Short `len`s decode only a prefix of the run.
+    // trailing run must not leak into the values. A `len` up to 7 short pads the last group.
     for width in 1..=32 {
         let n = 3 * BATCH + 24;
         let expected = values(n, width, width as u64 * 77);
@@ -271,7 +286,7 @@ fn bit_packed_runs_followed_by_more_data_round_trip() {
         repeat_run(0, 5, width, &mut src);
         src.extend([0xff; 40]);
         let all: Vec<u32> = expected.iter().copied().chain([0; 5]).collect();
-        for len in [1, 9, BATCH - 1, BATCH + 8, n, n + 5] {
+        for len in [n - 7, n - 1, n, n + 5] {
             assert_eq!(
                 collect(&src, width as u8, len).unwrap(),
                 &all[..len],
@@ -291,10 +306,9 @@ fn identity_detection_stops_at_the_first_mismatch() {
     assert_eq!(identity(&src, 10, 600), Ok(true));
     assert_eq!(identity(&src, 10, 0), Ok(true));
 
-    // Single-value repeat runs in sequence, and empty runs, still count as the identity.
+    // Single-value repeat runs in sequence still count as the identity.
     let mut src = Vec::new();
     repeat_run(0, 1, 4, &mut src);
-    repeat_run(9, 0, 4, &mut src);
     repeat_run(1, 1, 4, &mut src);
     packed_run(&[2, 3, 4, 5, 6, 7, 8, 9], 4, &mut src);
     assert_eq!(identity(&src, 4, 10), Ok(true));

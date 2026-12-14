@@ -1727,7 +1727,7 @@ pub(crate) fn decode_column_chunk(
                             let budget = out.max_column_bytes - *out.decoded_bytes;
                             check_byte_budget(4, budget)?;
                             let mut dst = ByteArrayBuffer::new();
-                            decode_plain_bytes(
+                            let rest = decode_plain_bytes(
                                 leaf.physical_type,
                                 leaf.type_length,
                                 raw,
@@ -1735,15 +1735,17 @@ pub(crate) fn decode_column_chunk(
                                 &mut dst,
                                 budget - 4,
                             )?;
+                            expect_consumed(rest, "PLAIN dictionary page")?;
                             TypedValues::ByteArray(dst)
                         } else {
-                            decode_plain_values(
+                            let (values, rest) = decode_plain_values(
                                 leaf.physical_type,
                                 leaf.type_length,
                                 raw,
                                 num_values,
-                            )?
-                            .0
+                            )?;
+                            expect_consumed(rest, "PLAIN dictionary page")?;
+                            values
                         };
                         charge_decoded_bytes(
                             out.decoded_bytes,
@@ -2053,7 +2055,7 @@ fn decode_page_values(
             }
             if let TypedValues::ByteArray(dst) = out {
                 let before = dst.data.len();
-                decode_plain_bytes(
+                let _rest = decode_plain_bytes(
                     leaf.physical_type,
                     leaf.type_length,
                     src,
@@ -2070,7 +2072,8 @@ fn decode_page_values(
                 non_null.saturating_mul(width),
                 max_column_bytes,
             )?;
-            extend_plain_values(out, leaf.physical_type, leaf.type_length, src, non_null)?;
+            let _rest =
+                extend_plain_values(out, leaf.physical_type, leaf.type_length, src, non_null)?;
             Ok(())
         }
         Encoding::RleDictionary | Encoding::PlainDictionary => {
@@ -2515,6 +2518,18 @@ fn extend_plain_fixed<'a, T, const N: usize>(
         .ok_or_else(|| ParquetError::encoding(format!("truncated PLAIN {label}")))?;
     dst.extend(values.as_chunks::<N>().0.iter().map(|&c| from_le(c)));
     Ok(rest)
+}
+
+/// Rejects bytes left over after a complete PLAIN page section has been decoded.
+fn expect_consumed(rest: &[u8], what: &str) -> Result<(), ParquetError> {
+    if rest.is_empty() {
+        Ok(())
+    } else {
+        Err(ParquetError::encoding(format!(
+            "{what} has {} unused trailing bytes",
+            rest.len()
+        )))
+    }
 }
 
 fn check_byte_budget(cost: usize, budget: usize) -> Result<(), ParquetError> {
