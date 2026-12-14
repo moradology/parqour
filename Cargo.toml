@@ -12,7 +12,7 @@ categories = ["parsing", "encoding", "science::geo"]
 # Ship only the library sources (including `src/test_support`, compiled under
 # `#[cfg(test)]`); fixtures, integration tests, examples, CI config and the `fuzz/` crate stay
 # out of the crates.io tarball.
-include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"]
 
 [package.metadata.docs.rs]
 all-features = true

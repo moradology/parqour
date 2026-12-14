@@ -1,0 +1,16 @@
+parqour
+Copyright (c) 2026 Nathan Zimmerman
+
+This crate is licensed under the MIT License (see LICENSE).
+
+parqour is an independent implementation of the Apache Parquet file format.
+It does not include or link Apache Parquet or Apache Thrift code. Its decoders
+follow these specifications, published by The Apache Software Foundation under
+the Apache License, Version 2.0:
+
+  - Apache Parquet Format (https://github.com/apache/parquet-format),
+    including the parquet.thrift metadata definitions
+  - Apache Thrift Compact Protocol (https://github.com/apache/thrift)
+
+Apache Parquet, Apache Thrift, and Apache are trademarks of The Apache Software
+Foundation. This project is not affiliated with or endorsed by the ASF.
