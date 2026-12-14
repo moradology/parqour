@@ -1449,3 +1449,77 @@ fn intersecting_row_groups_matches_can_prune_row_group() {
         assert_eq!(index.intersecting_row_groups(q), expected);
     }
 }
+
+#[test]
+fn spherical_edges_never_file_prune_on_coordinate_bbox() {
+    use crate::test_support::writer::*;
+    let bytes = write_geoparquet(
+        &[Column::new(
+            "geometry",
+            ColumnData::Binary(Values::Required(vec![encode_wkb_point(0., 50.)])),
+        )],
+        &GeoParquetSpec::new(),
+        &WriterOptions::default().with_compression(CompressionCodec::Uncompressed),
+    )
+    .unwrap();
+    let mut meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+    // LINESTRING(-60 50, 60 50): coordinate bbox tops out at 50N, but the
+    // great-circle edge reaches ~67.2N and so intersects the query.
+    let query = [-5., 60., 5., 70.];
+    for (edges, prunes) in [("planar", true), ("spherical", false)] {
+        let geo = serde_json::json!({
+            "version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {
+                "encoding": "WKB", "geometry_types": ["LineString"],
+                "edges": edges, "bbox": [-60., 50., 60., 50.]
+            }}
+        });
+        set_geo_kv(&mut meta, geo.to_string());
+        let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+        assert_eq!(index.can_prune_file(query), prunes, "edges={edges}");
+    }
+}
+
+#[test]
+fn shared_projjson_is_not_cloned_per_geometry_column() {
+    const N: usize = 200;
+    let mut schema = vec![FixtureSchema::group(
+        "schema",
+        Repetition::Required,
+        N as i32,
+    )];
+    for i in 0..N {
+        schema.push(FixtureSchema::leaf(
+            format!("g{i}"),
+            PhysicalType::ByteArray,
+            Repetition::Required,
+        ));
+    }
+    let mut builder = ParquetFixtureBuilder::new();
+    builder.set_schema(schema);
+    let (bytes, _) = builder.finish();
+    let mut meta = parse_file_metadata(&bytes[4..bytes.len() - 8]).unwrap();
+    for leaf in &mut meta.leaves {
+        leaf.logical_type = Some(LogicalType::Geometry {
+            crs: Some("projjson:big".to_owned()),
+        });
+    }
+    let pad = "x".repeat(256 * 1024);
+    let json = serde_json::json!({
+        "type": "ProjectedCRS", "name": pad,
+        "id": {"authority": "EPSG", "code": 3857}
+    })
+    .to_string();
+    meta.key_value_metadata_raw
+        .push((b"big".to_vec(), Some(json.into_bytes())));
+    let geo = parse_geo_metadata(&meta).unwrap().unwrap();
+    assert_eq!(geo.columns().len(), N);
+    let mut raws = geo
+        .columns()
+        .values()
+        .map(|c| c.crs_state().declared().unwrap().raw() as *const Value);
+    let first = raws.next().unwrap();
+    assert!(raws.all(|p| p == first), "PROJJSON must be shared");
+}

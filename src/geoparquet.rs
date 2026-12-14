@@ -17,6 +17,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -365,7 +366,7 @@ pub struct GeoCrs {
     code_str: Option<String>,
     name: Option<String>,
     crs_type: Option<String>,
-    raw: Value,
+    raw: Arc<Value>,
 }
 
 impl GeoCrs {
@@ -432,7 +433,7 @@ impl GeoCrs {
                     code_str,
                     name: Some(trimmed.to_string()),
                     crs_type: None,
-                    raw: val.clone(),
+                    raw: Arc::new(val.clone()),
                 })
             }
             Value::Object(map) => {
@@ -466,7 +467,7 @@ impl GeoCrs {
                     code_str,
                     name,
                     crs_type,
-                    raw: val.clone(),
+                    raw: Arc::new(val.clone()),
                 })
             }
             Value::Null => Err("null is not a declared CRS"),
@@ -576,7 +577,7 @@ impl GeoCrs {
                 return CrsSemantics::Unresolved;
             }
         }
-        if let Value::String(raw) = &self.raw {
+        if let Value::String(raw) = &*self.raw {
             let trimmed = raw.trim_start();
             let prefix = trimmed.get(..8).unwrap_or(trimmed);
             if prefix
@@ -1466,7 +1467,13 @@ impl GeoParquetSpatialIndex {
         let crs_semantics = column
             .map(|c| c.crs_state.pruning_semantics())
             .unwrap_or(CrsSemantics::Unresolved);
-        let file_bbox = column.and_then(GeoColumnMeta::bbox);
+        let planar_edges = column.is_none_or(|c| c.edges() == Edges::Planar);
+        // Under non-planar edges the file bbox is a coordinate range, not the
+        // geodesic envelope (e.g. LINESTRING(-60 50, 60 50) reaches ~67N), so
+        // it must not be used as an outer bound for pruning.
+        let file_bbox = column
+            .and_then(GeoColumnMeta::bbox)
+            .filter(|_| planar_edges);
         // A connected geometry spanning the dateline reaches that meridian.
         // A disconnected geometry (e.g. points at +179 and -179) can have
         // a wrapping envelope even when the file excludes the meridian.
@@ -1480,7 +1487,6 @@ impl GeoParquetSpatialIndex {
                     )
                 })
         });
-        let planar_edges = column.is_none_or(|c| c.edges() == Edges::Planar);
         let (rg_bounds, rg_y_bounds): (Vec<SpatialBoundEvidence>, Vec<YBoundEvidence>) = meta
             .row_groups
             .iter()
