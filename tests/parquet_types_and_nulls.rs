@@ -303,6 +303,7 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
     let flat_u64 = decoded.clone().into_flat_u64().expect("into_flat_u64");
     assert_eq!(flat_u64, u64_vals);
     // Values above i64::MAX must not silently wrap to negative i64.
+    assert!(decoded.iter_flat_i64().is_err());
     let err = decoded.into_flat_i64().unwrap_err();
     assert!(err.to_string().contains("UINT_64"), "{err}");
 
@@ -328,6 +329,14 @@ fn uint64_within_i64_range_reads_as_i64_and_u64() {
     );
     let opts = parqour::DecodeOptions::default();
     let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
+    assert_eq!(
+        rg.column(leaf_idx)
+            .unwrap()
+            .iter_flat_i64()
+            .unwrap()
+            .collect::<Vec<_>>(),
+        [Some(0), Some(5), Some(i64::MAX)]
+    );
     assert_eq!(rg.read::<Vec<i64>>(leaf_idx).unwrap(), vec![0, 5, i64::MAX]);
     let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
     assert_eq!(rg.read::<Vec<u64>>(leaf_idx).unwrap(), vals.to_vec());
@@ -347,6 +356,14 @@ fn uint32_above_i32_max_reads_zero_extended_as_i64_and_as_u32() {
     let opts = parqour::DecodeOptions::default();
 
     let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
+    assert_eq!(
+        rg.column(leaf_idx)
+            .unwrap()
+            .iter_flat_i64()
+            .unwrap()
+            .collect::<Vec<_>>(),
+        vals.map(|v| Some(i64::from(v)))
+    );
     let as_i64: Vec<i64> = rg.read(leaf_idx).unwrap();
     assert_eq!(as_i64, vec![0, 7, 3_000_000_000, u32::MAX as i64]);
 

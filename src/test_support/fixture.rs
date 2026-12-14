@@ -437,6 +437,12 @@ impl ParquetFixtureBuilder {
                         if let Some(mn) = &ch.min_value {
                             fmd.write_binary_field(&mut st, 6, mn);
                         }
+                        if ch.max_value.is_some() {
+                            fmd.write_bool_field(&mut st, 7, true);
+                        }
+                        if ch.min_value.is_some() {
+                            fmd.write_bool_field(&mut st, 8, true);
+                        }
                         if matches!(ch.pt, PhysicalType::Float | PhysicalType::Double)
                             && let Some(nan_c) = rg.float_nan_count.unwrap_or(Some(0))
                         {

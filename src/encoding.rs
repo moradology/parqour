@@ -1049,9 +1049,21 @@ impl<I: ExactSizeIterator> Iterator for FlatIter<'_, I> {
 impl<I: ExactSizeIterator> ExactSizeIterator for FlatIter<'_, I> {}
 impl<I: ExactSizeIterator> FusedIterator for FlatIter<'_, I> {}
 
+fn checked_uint64(v: i64) -> Result<i64, ParquetError> {
+    if v < 0 {
+        Err(bad_input(format!(
+            "UINT_64 value {} exceeds i64::MAX; read as u64",
+            v as u64
+        )))
+    } else {
+        Ok(v)
+    }
+}
+
 enum IntIter<'a> {
     I64(std::slice::Iter<'a, i64>),
     I32(std::slice::Iter<'a, i32>),
+    U32(std::slice::Iter<'a, i32>),
 }
 
 impl Iterator for IntIter<'_> {
@@ -1062,6 +1074,7 @@ impl Iterator for IntIter<'_> {
         match self {
             Self::I64(it) => it.next().copied(),
             Self::I32(it) => it.next().map(|&v| i64::from(v)),
+            Self::U32(it) => it.next().map(|&v| i64::from(v as u32)),
         }
     }
 
@@ -1069,7 +1082,7 @@ impl Iterator for IntIter<'_> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
             Self::I64(it) => it.size_hint(),
-            Self::I32(it) => it.size_hint(),
+            Self::I32(it) | Self::U32(it) => it.size_hint(),
         }
     }
 }
@@ -1369,12 +1382,21 @@ impl DecodedColumn {
     }
 
     /// Iterates scalar `INT64` or `INT32` values widened to `i64` in row order without allocating.
+    /// Zero-extends `UINT_32` and checks `UINT_64` for overflow before returning the iterator.
     pub fn iter_flat_i64(
         &self,
     ) -> Result<impl ExactSizeIterator<Item = Option<i64>> + FusedIterator + '_, ParquetError> {
         self.ensure_scalar("iter_flat_i64")?;
         let iter = match &self.values {
-            TypedValues::Int64(vals) => IntIter::I64(vals.iter()),
+            TypedValues::Int64(vals) => {
+                if self.unsigned {
+                    for &v in vals {
+                        checked_uint64(v)?;
+                    }
+                }
+                IntIter::I64(vals.iter())
+            }
+            TypedValues::Int32(vals) if self.unsigned => IntIter::U32(vals.iter()),
             TypedValues::Int32(vals) => IntIter::I32(vals.iter()),
             other => {
                 return Err(bad_input(format!(
@@ -1394,16 +1416,9 @@ impl DecodedColumn {
         self.ensure_scalar("into_flat_i64")?;
         let unsigned = self.unsigned;
         match self.values {
-            TypedValues::Int64(vals) if unsigned => Self::scatter_flat(&self.levels, vals, |v| {
-                if v < 0 {
-                    Err(bad_input(format!(
-                        "UINT_64 value {} exceeds i64::MAX; read as u64",
-                        v as u64
-                    )))
-                } else {
-                    Ok(v)
-                }
-            }),
+            TypedValues::Int64(vals) if unsigned => {
+                Self::scatter_flat(&self.levels, vals, checked_uint64)
+            }
             TypedValues::Int64(vals) => Self::scatter_flat(&self.levels, vals, Ok),
             TypedValues::Int32(vals) if unsigned => {
                 Self::scatter_flat(&self.levels, vals, |v| Ok(i64::from(v as u32)))

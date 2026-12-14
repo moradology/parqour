@@ -741,15 +741,14 @@ pub enum Bounds<'a> {
         /// Plain-encoded maximum.
         max: &'a [u8],
     },
-    /// Modern bounds with at least one endpoint explicitly marked inexact.
+    /// Modern bounds with at least one missing or false exactness flag.
     Enclosing {
         /// Plain-encoded lower bound.
         min: &'a [u8],
         /// Plain-encoded upper bound.
         max: &'a [u8],
     },
-    /// Modern min/max pair with neither endpoint explicitly marked inexact.
-    /// Inspect the exactness accessors on [`ColumnStats`] to distinguish omitted flags.
+    /// Modern min/max pair with both endpoints explicitly marked exact.
     Exact {
         /// Plain-encoded minimum.
         min: &'a [u8],
@@ -784,8 +783,8 @@ impl ColumnStats {
             StoredBounds::Missing => Bounds::Missing,
             StoredBounds::Legacy(min, max) => Bounds::Legacy { min, max },
             StoredBounds::Modern(min, max)
-                if self.is_min_value_exact == Some(false)
-                    || self.is_max_value_exact == Some(false) =>
+                if self.is_min_value_exact != Some(true)
+                    || self.is_max_value_exact != Some(true) =>
             {
                 Bounds::Enclosing { min, max }
             }

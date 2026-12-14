@@ -1251,6 +1251,15 @@ fn heuristic_bbox(meta: &FileMetaData, geo: Option<&GeoParquetMeta>) -> Option<B
     None
 }
 
+// ISO WKB Point and MultiPoint (XY, Z, M, ZM) have no edges that can
+// extend beyond the coordinate bounds. An empty type list proves nothing.
+fn only_point_types(types: &[i32]) -> bool {
+    !types.is_empty()
+        && types
+            .iter()
+            .all(|code| matches!(code, 1 | 4 | 1001 | 1004 | 2001 | 2004 | 3001 | 3004))
+}
+
 /// Spatial evidence from the selected geometry chunk's native statistics.
 ///
 /// Requires `cm.num_values() == rg.num_rows()` on non-empty row groups before trusting either
@@ -1502,7 +1511,13 @@ impl GeoParquetSpatialIndex {
                         if !leaf.has_valid_cardinality(cm.num_values(), rg.num_rows) {
                             return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
                         }
-                        if cm.geospatial_statistics().is_some() {
+                        if let Some(stats) = cm.geospatial_statistics() {
+                            if !planar_edges
+                                && stats.bbox.is_some()
+                                && !only_point_types(&stats.geospatial_types)
+                            {
+                                return (SpatialBoundEvidence::Unknown, YBoundEvidence::Unknown);
+                            }
                             let evidence = extract_rg_geospatial_evidence(rg, leaf.leaf_index);
                             if evidence != SpatialBoundEvidence::Unknown {
                                 return (evidence, YBoundEvidence::from_spatial(evidence));
