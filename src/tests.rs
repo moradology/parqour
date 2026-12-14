@@ -274,7 +274,8 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
         ),
         null_count: Some(0),
         nan_count: None,
-        ..Default::default()
+        is_min_value_exact: Some(true),
+        is_max_value_exact: Some(true),
     };
     assert_eq!(
         st_ts.min_max_i64(&meta.leaves[0], meta.column_order(0)),
@@ -299,7 +300,8 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
         bounds: StoredBounds::Modern(b"sentinel-2a".to_vec(), b"sentinel-2b".to_vec()),
         null_count: Some(0),
         nan_count: None,
-        ..Default::default()
+        is_min_value_exact: Some(true),
+        is_max_value_exact: Some(true),
     };
     assert_eq!(
         st_str.min_max_str(&meta.leaves[2], ColumnOrder::TypeDefinedOrder),
@@ -318,7 +320,8 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
         ),
         null_count: Some(0),
         nan_count: Some(1),
-        ..Default::default()
+        is_min_value_exact: Some(true),
+        is_max_value_exact: Some(true),
     };
     assert_eq!(
         st_nan.min_max_f64(&meta.leaves[3], meta.column_order(3)),
@@ -330,7 +333,8 @@ fn parses_logical_types_column_orders_and_typed_stats_safety() {
         bounds: StoredBounds::Modern(vec![0], vec![1]),
         null_count: Some(0),
         nan_count: None,
-        ..Default::default()
+        is_min_value_exact: Some(true),
+        is_max_value_exact: Some(true),
     };
     assert_eq!(
         st_bool.min_max_bool(&meta.leaves[4], meta.column_order(4)),

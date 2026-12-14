@@ -21,11 +21,11 @@ fn absent_bounds_are_missing() {
 }
 
 #[test]
-fn v2_pair_wins_and_is_exact() {
+fn v2_pair_wins_but_omitted_flags_do_not_prove_exactness() {
     let s = stats((Some(b"a"), Some(b"z")), (Some(b"b"), Some(b"y")));
     assert_eq!(
         s.bounds(),
-        Bounds::Exact {
+        Bounds::Enclosing {
             min: b"b",
             max: b"y"
         }
@@ -114,7 +114,7 @@ fn modern_bounds_preserve_each_optional_exactness_flag() {
             assert_eq!((s.is_min_value_exact(), s.is_max_value_exact()), (min, max));
             let strings = leaf(PhysicalType::ByteArray, Some(LogicalType::String), None);
             let typed = s.min_max_str(&strings, ColumnOrder::TypeDefinedOrder);
-            if min == Some(false) || max == Some(false) {
+            if min != Some(true) || max != Some(true) {
                 assert_eq!(
                     s.bounds(),
                     Bounds::Enclosing {
@@ -141,7 +141,12 @@ fn modern_bounds_preserve_each_optional_exactness_flag() {
 fn string_bounds_require_text_annotation_and_byte_array_storage() {
     use LogicalType::*;
     use PhysicalType::{ByteArray, FixedLenByteArray};
-    let s = stats((None, None), (Some(b"a"), Some(b"z")));
+    let s = ColumnStats {
+        bounds: StoredBounds::Modern(b"a".to_vec(), b"z".to_vec()),
+        is_min_value_exact: Some(true),
+        is_max_value_exact: Some(true),
+        ..Default::default()
+    };
     for (pt, logical, converted, text) in [
         (ByteArray, Some(String), None, true),
         (ByteArray, Some(Enum), None, true),

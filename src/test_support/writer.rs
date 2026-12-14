@@ -1379,6 +1379,8 @@ fn encode_file_metadata(
             if let Some((min_b, max_b)) = &ch.stats.bounds {
                 fmd.write_binary_field(&mut st, 5, max_b);
                 fmd.write_binary_field(&mut st, 6, min_b);
+                fmd.write_bool_field(&mut st, 7, true);
+                fmd.write_bool_field(&mut st, 8, true);
             }
             if let Some(nc) = ch.stats.nan_count {
                 fmd.write_i64_field(&mut st, 9, nc);

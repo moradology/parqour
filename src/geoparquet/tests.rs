@@ -213,7 +213,8 @@ fn bbox_evidence_rejects_legacy_null_nan_and_undefined_order() {
                     },
                     null_count,
                     nan_count: Some(0),
-                    ..Default::default()
+                    is_min_value_exact: Some(true),
+                    is_max_value_exact: Some(true),
                 }),
             }),
         };
@@ -439,6 +440,35 @@ fn native_discovery_and_dual_crs_precedence() {
         assert_eq!(shape.edges(), Edges::Vincenty);
         assert_eq!(shape.bbox(), Some([1., 2., 3., 4.]));
     }
+}
+
+#[test]
+fn native_spherical_line_keeps_geodesic_bow_and_prunes_all_null_group() {
+    use crate::test_support::writer::*;
+    let mut line = vec![1];
+    line.extend(2u32.to_le_bytes());
+    line.extend(2u32.to_le_bytes());
+    line.extend([-60., 50., 60., 50.].into_iter().flat_map(f64::to_le_bytes));
+    // Write vertex extrema, then mark the column as spherical. The fixture
+    // writer otherwise expands spherical line bounds to the entire globe.
+    let bytes = write_geoparquet(
+        &[Column::binary("geometry", vec![Some(line), None])],
+        &GeoParquetSpec::new().with_mode(GeoParquetWriteMode::Native2_0),
+        &WriterOptions::default().with_row_group_size(1),
+    )
+    .unwrap();
+    let mut meta = crate::ParquetFile::from_slice(&bytes)
+        .unwrap()
+        .into_metadata();
+    meta.leaves[0].logical_type = Some(LogicalType::Geography {
+        crs: None,
+        algorithm: Some(EdgeInterpolationAlgorithm::Spherical),
+    });
+    let index = GeoParquetSpatialIndex::from_meta(&meta).unwrap();
+    let query = [-5., 60., 5., 70.];
+    assert!(!index.can_prune_row_group(0, query));
+    assert!(!index.can_prune_file(query));
+    assert_eq!(index.row_group_bounds()[1], SpatialBoundEvidence::Empty);
 }
 
 #[test]
