@@ -938,6 +938,70 @@ pub struct DecodedColumn {
     levels: Levels,
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Owned, row-aligned Rust values a scalar [`DecodedColumn`] can be converted into; the target
+/// of [`DecodedRowGroup::read`](crate::DecodedRowGroup::read).
+///
+/// This trait is sealed: it is implemented for exactly the following types and cannot be
+/// implemented outside this crate.
+///
+/// | Target type | Accepts column of | Nulls |
+/// |---|---|---|
+/// | `Vec<i64>` / `Vec<Option<i64>>` | `INT64`, or `INT32` widened | error / preserved |
+/// | `Vec<i32>` / `Vec<Option<i32>>` | `INT32` | error / preserved |
+/// | `Vec<f64>` / `Vec<Option<f64>>` | `DOUBLE`, or `FLOAT` widened | error / preserved |
+/// | `Vec<f32>` / `Vec<Option<f32>>` | `FLOAT` | error / preserved |
+/// | `Vec<bool>` / `Vec<Option<bool>>` | `BOOLEAN` | error / preserved |
+/// | `Vec<String>` / `Vec<Option<String>>` | UTF-8 `BYTE_ARRAY` | error / preserved |
+/// | `Vec<Vec<u8>>` / `Vec<Option<Vec<u8>>>` | `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` | error / preserved |
+///
+/// Targets without `Option` return [`ParquetError::InvalidInput`] naming the first null row;
+/// `Option` targets keep one entry per row with `None` for nulls. Repeated (nested list/map)
+/// columns and mismatched physical types are also rejected with
+/// [`ParquetError::InvalidInput`].
+pub trait FromDecodedColumn: sealed::Sealed + Sized {
+    #[doc(hidden)]
+    fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError>;
+}
+
+fn require_non_null<T>(values: Vec<Option<T>>) -> Result<Vec<T>, ParquetError> {
+    let mut out = Vec::with_capacity(values.len());
+    for (row, v) in values.into_iter().enumerate() {
+        out.push(v.ok_or_else(|| bad_input(format!("unexpected null at row {row}")))?);
+    }
+    Ok(out)
+}
+
+macro_rules! impl_from_decoded {
+    ($($t:ty => $m:ident),* $(,)?) => {$(
+        impl sealed::Sealed for Vec<Option<$t>> {}
+        impl FromDecodedColumn for Vec<Option<$t>> {
+            fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError> {
+                column.$m()
+            }
+        }
+        impl sealed::Sealed for Vec<$t> {}
+        impl FromDecodedColumn for Vec<$t> {
+            fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError> {
+                require_non_null(column.$m()?)
+            }
+        }
+    )*};
+}
+
+impl_from_decoded! {
+    i64 => into_flat_i64,
+    i32 => into_flat_i32,
+    f64 => into_flat_f64,
+    f32 => into_flat_f32,
+    bool => into_flat_bool,
+    String => into_flat_strings,
+    Vec<u8> => into_flat_bytes,
+}
+
 fn bad_input(msg: String) -> ParquetError {
     ParquetError::InvalidInput(msg)
 }

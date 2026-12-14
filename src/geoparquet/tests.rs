@@ -1398,3 +1398,54 @@ fn geo_bbox_float_roundtrip_preserves_exact_f64_bits() {
     let bbox = parsed.primary().unwrap().bbox().unwrap();
     assert_eq!(bbox[0].to_bits(), exact.to_bits());
 }
+
+#[test]
+fn intersecting_row_groups_matches_can_prune_row_group() {
+    use crate::test_support::writer::*;
+    // Three single-row row groups at x = -50, 0, 50 (all y = 5).
+    let wkb: Vec<Vec<u8>> = [-50., 0., 50.]
+        .iter()
+        .map(|&x| encode_wkb_point(x, 5.))
+        .collect();
+    let bytes = write_geoparquet(
+        &[Column::new(
+            "geometry",
+            ColumnData::Binary(Values::Required(wkb)),
+        )],
+        &GeoParquetSpec::new(),
+        &WriterOptions::default()
+            .with_compression(CompressionCodec::Uncompressed)
+            .with_row_group_size(1),
+    )
+    .unwrap();
+    let file = crate::ParquetFile::from_slice(&bytes).unwrap();
+    let index = GeoParquetSpatialIndex::from_meta(file.metadata()).unwrap();
+    assert_eq!(index.row_group_bounds().len(), 3);
+
+    assert_eq!(index.intersecting_row_groups([-1., 0., 1., 10.]), [1]);
+    assert_eq!(index.intersecting_row_groups([-60., 0., 10., 10.]), [0, 1]);
+    assert_eq!(
+        index.intersecting_row_groups([-100., -10., 100., 10.]),
+        [0, 1, 2]
+    );
+    assert!(
+        index
+            .intersecting_row_groups([20., 0., 30., 10.])
+            .is_empty()
+    );
+    assert!(
+        index
+            .intersecting_row_groups([-1., 50., 1., 60.])
+            .is_empty()
+    );
+    for q in [
+        [-1., 0., 1., 10.],
+        [40., 0., 60., 10.],
+        [-100., 0., 100., 3.],
+    ] {
+        let expected: Vec<usize> = (0..3)
+            .filter(|&rg| !index.can_prune_row_group(rg, q))
+            .collect();
+        assert_eq!(index.intersecting_row_groups(q), expected);
+    }
+}
