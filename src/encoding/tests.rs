@@ -1292,6 +1292,20 @@ mod page_integrity {
         writer: Option<&str>,
         dictionary: bool,
     ) -> Vec<u8> {
+        chunk_file(pages, rows, encoding, codec, writer, dictionary, false)
+    }
+
+    /// [`single_chunk`], optionally with `data_page_offset` equal to the dictionary page
+    /// offset, as fastparquet 0.8 writes categorical columns.
+    fn chunk_file(
+        pages: &[Vec<u8>],
+        rows: usize,
+        encoding: Encoding,
+        codec: CompressionCodec,
+        writer: Option<&str>,
+        dictionary: bool,
+        shared_dict_offset: bool,
+    ) -> Vec<u8> {
         let mut b = ParquetFixtureBuilder::new();
         b.set_schema(vec![
             FixtureSchema::group("schema", Repetition::Required, 1),
@@ -1323,7 +1337,12 @@ mod page_integrity {
                 path: vec!["s".into()],
                 codec,
                 encoding,
-                offset: (start + if dictionary { pages[0].len() } else { 0 }) as i64,
+                offset: (start
+                    + if dictionary && !shared_dict_offset {
+                        pages[0].len()
+                    } else {
+                        0
+                    }) as i64,
                 uncomp,
                 comp,
                 num_values: rows,
@@ -1602,6 +1621,87 @@ mod page_integrity {
     }
 
     #[test]
+    fn dictionary_offset_may_equal_data_page_offset() {
+        // fastparquet 0.8.3 categoricals point both offsets at the dictionary page (#125).
+        let entries: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        let present: Vec<bool> = (0..20).map(|i| i % 5 != 2).collect();
+        let indices: Vec<u32> = (0..16).map(|i| [0, 1, 0, 2][i % 4]).collect();
+        for codec in codecs() {
+            let pages = vec![
+                strings_dict_page(&entries, codec),
+                v1_dict_page(&present[..10], &indices[..8], codec),
+                v2_dict_page(&present[10..], &indices[8..], codec, true),
+            ];
+            let shared = |pages: &[Vec<u8>]| {
+                chunk_file(pages, 20, Encoding::RleDictionary, codec, None, true, true)
+            };
+            let bytes = shared(&pages);
+            let file = ParquetFile::from_slice(&bytes).unwrap();
+            let meta = file.metadata().row_groups()[0].column(0).unwrap();
+            assert_eq!(meta.dictionary_page_offset(), Some(meta.data_page_offset()));
+            let range = file.plan(0, &[0]).unwrap().ranges().next().unwrap();
+            assert_eq!(range.start(), meta.data_page_offset());
+            assert_eq!(
+                decode_strings(&bytes).unwrap(),
+                expected(&entries, &present, &indices),
+                "{codec}"
+            );
+
+            // The shared offset must still point at the dictionary page: a data page there
+            // followed by a dictionary page is rejected like any late dictionary.
+            let swapped = [pages[1].clone(), pages[0].clone(), pages[2].clone()];
+            let err = decode_strings(&shared(&swapped)).unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::Corrupt, "{codec}: {err}");
+        }
+    }
+
+    #[test]
+    fn final_dictionary_index_run_may_stop_after_last_index() {
+        // polars 0.19.19 ends a page's last bit-packed index run after the byte holding the
+        // final index instead of padding it to whole 8-value groups (#125).
+        let entries: Vec<String> = (0..700).map(|i| format!("cat{i}")).collect();
+        for n in [1usize, 5, 13, 300, 517] {
+            let indices: Vec<u32> = (0..n as u32).map(|i| (i * 37) % 700).collect();
+            let present = vec![true; n];
+            // Width 10; the header byte(s) precede `groups * 10` packed bytes.
+            let padded = dict_indices(&indices, 10);
+            let header_len = padded.len() - n.div_ceil(8) * 10;
+            let short = padded[..header_len + (n * 10).div_ceil(8)].to_vec();
+            for codec in codecs() {
+                let dict = strings_dict_page(&entries, codec);
+                let page = |values: &[u8]| {
+                    let mut raw = encode_v1_def_levels(&present);
+                    raw.extend(values);
+                    let comp = compress(&raw, codec);
+                    wrap_data_page_v1(raw.len(), &comp, n, Encoding::RleDictionary).0
+                };
+                let file = |values: &[u8]| {
+                    single_chunk(
+                        &[dict.clone(), page(values)],
+                        n,
+                        Encoding::RleDictionary,
+                        codec,
+                        Some("Polars"),
+                        true,
+                    )
+                };
+                assert_eq!(
+                    decode_strings(&file(&short)).unwrap(),
+                    expected(&entries, &present, &indices),
+                    "{codec}, n {n}"
+                );
+                // Missing a byte of the last index is still a truncated stream.
+                let err = decode_strings(&file(&short[..short.len() - 1])).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    crate::ErrorKind::Corrupt,
+                    "{codec}, n {n}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn v2_pages_mix_compressed_and_stored_values_through_one_decompressor() {
         let entries: Vec<String> = (0..40).map(|i| "x".repeat(i * 37 % 300)).collect();
         // Pages alternate compressed and stored values, growing and shrinking the shared
@@ -1650,6 +1750,49 @@ mod page_integrity {
     }
 
     #[test]
+    fn legacy_delta_writer_matches_parquet_mr_application_and_version() {
+        // Mirrors parquet-mr's `CorruptDeltaByteArrays.requiresSequentialReads`: the
+        // application (everything before `version`) must be exactly `parquet-mr`, and a
+        // parquet-mr without a parseable semantic version is assumed affected.
+        for (created_by, legacy) in [
+            ("parquet-mr", true),
+            ("  parquet-mr  ", true),
+            ("parquet-mr version", true),
+            ("parquet-mr version 1.6.0", true),
+            ("parquet-mr version 1.7.0 (build abc)", true),
+            ("parquet-mr version 1.7.0-SNAPSHOT (build abc)", true),
+            ("parquet-mr version 1.8.0-rc1", true),
+            ("parquet-mr version 1.8.0rc1", true),
+            ("parquet-mr version 1.8", true),
+            ("parquet-mr version unknown", true),
+            ("parquet-mr   version   1.7.0", true),
+            ("parquet-mr version 1.8.0", false),
+            ("parquet-mr version 1.8.0+build.5", false),
+            ("parquet-mr version 1.8.1", false),
+            ("parquet-mr version 1.13.1 (build db41831)", false),
+            ("parquet-mr version 2.0.0", false),
+            (
+                "parquet-mr compatible Photon version 1.7.0 (build abc)",
+                false,
+            ),
+            ("parquet-mr compatible Photon", false),
+            ("parquet-mr-compatible version 1.7.0", false),
+            ("parquet-mrx version 1.7.0", false),
+            ("Parquet-MR version 1.7.0", false),
+            ("parquet-cpp-arrow version 11.0.0", false),
+            ("parquet-cpp version 1.5.1-SNAPSHOT", false),
+            ("", false),
+        ] {
+            assert_eq!(
+                legacy_delta_writer(Some(created_by)),
+                legacy,
+                "{created_by:?}"
+            );
+        }
+        assert!(!legacy_delta_writer(None));
+    }
+
+    #[test]
     fn delta_prefix_history_depends_on_footer_writer() {
         for (writer, legacy) in [
             (Some("parquet-mr version 1.7.0 (build test)"), true),
@@ -1659,6 +1802,11 @@ mod page_integrity {
             (Some("parquet-mr version 1.8.0"), false),
             (Some("parquet-mr version 1.12.0"), false),
             (Some("other version 1.7.0"), false),
+            // #125: only the application `parquet-mr` itself is the PARQUET-246 writer.
+            (
+                Some("parquet-mr compatible Photon version 1.7.0 (build test)"),
+                false,
+            ),
             (None, false),
         ] {
             for prefix in [0, 2] {

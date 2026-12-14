@@ -334,3 +334,99 @@ fn identity_detection_stops_at_the_first_mismatch() {
     let err = identity(&src, 4, 20).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Corrupt);
 }
+
+/// A bit-packed run declaring `groups` groups but carrying only the bytes that hold `values`
+/// (no zero padding to whole groups), as polars 0.19 / parquet2 writes a stream's last run.
+fn short_packed_run(values: &[u32], groups: u32, width: usize, out: &mut Vec<u8>) {
+    uleb128((groups << 1) | 1, out);
+    out.extend(pack(values, width));
+}
+
+#[test]
+fn final_bit_packed_run_may_stop_after_last_wanted_value() {
+    for width in 1..=32 {
+        for n in [
+            1,
+            3,
+            5,
+            7,
+            8,
+            9,
+            13,
+            100,
+            BATCH - 1,
+            BATCH,
+            BATCH + 3,
+            3 * BATCH + 5,
+        ] {
+            let vals = values(n, width, (width * 7919 + n) as u64);
+            let exact = n.div_ceil(8) as u32;
+            // The minimal declaration, and a padded one (e.g. a 32-group / 256-value batch).
+            for groups in [exact, exact.next_multiple_of(32)] {
+                let mut src = Vec::new();
+                repeat_run(1, 2, width, &mut src);
+                short_packed_run(&vals, groups, width, &mut src);
+                let got = collect(&src, width as u8, 2 + n)
+                    .unwrap_or_else(|e| panic!("width {width}, n {n}, groups {groups}: {e}"));
+                assert_eq!(got[..2], [1, 1]);
+                assert_eq!(&got[2..], vals, "width {width}, n {n}, groups {groups}");
+                // Asking for fewer values never needs the missing tail either.
+                assert_eq!(
+                    collect(&src, width as u8, 2 + n / 2).unwrap()[2..],
+                    vals[..n / 2]
+                );
+
+                // One byte short of the last wanted value is a genuinely truncated stream.
+                let err = collect(&src[..src.len() - 1], width as u8, 2 + n).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::Corrupt, "width {width}, n {n}");
+                assert!(
+                    err.to_string().contains("truncated bit-packed RLE run"),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn short_bit_packed_run_must_end_the_stream() {
+    for width in [1usize, 4, 7, 9, 17, 32] {
+        // The run declares two groups (16 values) but its bytes stop after 9 values. Values
+        // whose bits are missing, or any value after the run, cannot be decoded.
+        let vals = values(9, width, width as u64);
+        let mut src = Vec::new();
+        short_packed_run(&vals, 2, width, &mut src);
+        let packed_len = (9 * width).div_ceil(8);
+        assert_eq!(collect(&src, width as u8, 9).unwrap(), vals);
+        for len in 10..=20 {
+            let got = collect(&src, width as u8, len);
+            if len <= 16 && (len * width).div_ceil(8) <= packed_len {
+                // Bits still inside the final partial byte (zero padding) are present.
+                assert_eq!(got.unwrap()[..9], vals);
+            } else {
+                assert_eq!(
+                    got.unwrap_err().kind(),
+                    ErrorKind::Corrupt,
+                    "width {width}, len {len}"
+                );
+            }
+        }
+        // Bytes past the wanted values that still fall short of the declared run are ignored
+        // (the run consumes the rest of the stream).
+        let mut padded = src.clone();
+        padded.push(0xff);
+        if packed_len + 1 < 2 * width {
+            assert_eq!(collect(&padded, width as u8, 9).unwrap(), vals);
+        }
+    }
+    // A hostile group count does not change what is read: only the wanted values' bytes.
+    let mut src = Vec::new();
+    short_packed_run(&[1, 0, 1], u32::MAX >> 1, 1, &mut src);
+    assert_eq!(collect(&src, 1, 3).unwrap(), [1, 0, 1]);
+    assert_eq!(collect(&src, 1, 9).unwrap_err().kind(), ErrorKind::Corrupt);
+    // Identity detection walks the same short run.
+    let mut src = Vec::new();
+    short_packed_run(&[0, 1, 2, 3, 4], 4, 3, &mut src);
+    assert!(RleRuns::new(&src, 3, 5).unwrap().is_identity().unwrap());
+    assert!(RleRuns::new(&src, 3, 6).unwrap().is_identity().is_err());
+}

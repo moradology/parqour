@@ -64,7 +64,9 @@ impl<'a> RleRuns<'a> {
     /// A zero bit width encodes only zeros and reads nothing from the source. Empty runs, repeat
     /// runs that extend past `len`, and runs whose bytes extend past the source are errors.
     /// Bit-packed runs may pad past `len` (e.g., DuckDB flushes 32-group / 256-value batches);
-    /// excess values are ignored once `len` values are emitted. Reported runs are never empty.
+    /// excess values are ignored once `len` values are emitted. The final bit-packed run may
+    /// also stop short of its declared groups once the bytes holding the last wanted value are
+    /// present (polars 0.19). Reported runs are never empty.
     pub(super) fn for_each(
         self,
         on_run: impl FnMut(Run<'_>) -> Result<(), ParquetError>,
@@ -127,20 +129,40 @@ impl<'a> RleRuns<'a> {
                     .into());
                 }
                 let body = src;
-                let rest = run_len
-                    .checked_mul(bw)
-                    .and_then(|n| src.get(n..))
-                    .ok_or_else(|| ParquetError::encoding("truncated bit-packed RLE run".into()))?;
-                src = rest;
                 let mut take = run_len.saturating_mul(8).min(remaining);
+                src = match run_len.checked_mul(bw).and_then(|n| src.get(n..)) {
+                    Some(rest) => rest,
+                    // Some writers (e.g. polars 0.19 / parquet2) end the stream's final
+                    // bit-packed run after the last value's byte instead of padding it to whole
+                    // groups. Accept that only when this run finishes the stream and every bit
+                    // of the `take` wanted values is present; the run then consumes the rest.
+                    None if take == remaining
+                        && take
+                            .checked_mul(bw)
+                            .is_some_and(|bits| bits.div_ceil(8) <= src.len()) =>
+                    {
+                        &[]
+                    }
+                    None => {
+                        return Err(
+                            ParquetError::encoding("truncated bit-packed RLE run".into()).into(),
+                        );
+                    }
+                };
                 remaining -= take;
                 // Only the groups holding the `take` wanted values are unpacked. `body` runs on
-                // past this run, so most groups can be loaded as whole words straight from it.
+                // past this run, so most groups can be loaded as whole words straight from it;
+                // a short final group is zero-padded, and its padding values are never emitted.
                 let mut offset = 0;
                 while take > 0 {
                     let n = take.min(BATCH);
                     let groups = n.div_ceil(8);
-                    unpack(&body[offset..], groups, bw, &mut batch);
+                    unpack(
+                        body.get(offset..).unwrap_or_default(),
+                        groups,
+                        bw,
+                        &mut batch,
+                    );
                     on_run(Run::Literal(&batch[..n]))?;
                     offset += groups * bw;
                     take -= n;
@@ -255,9 +277,10 @@ fn read_uleb128_u32(src: &mut &[u8]) -> Result<u32, ParquetError> {
     Ok(out)
 }
 
-/// Unpacks `groups` whole 8-value groups of `bit_width`-bit values (`1..=32`) from the start
-/// of `packed` into `out`. `packed` holds at least `groups * bit_width` bytes (anything after
-/// them is ignored), and `groups` is at most `BATCH / 8`.
+/// Unpacks `groups` 8-value groups of `bit_width`-bit values (`1..=32`) from the start of
+/// `packed` into `out`; `groups` is at most `BATCH / 8`. Bytes after the `groups * bit_width`
+/// packed bytes are ignored, and missing ones read as zero (a final run cut short after its
+/// last wanted value), so callers must only use values whose bits lie inside `packed`.
 fn unpack(packed: &[u8], groups: usize, bit_width: usize, out: &mut [u32; BATCH]) {
     macro_rules! dispatch {
         ($($w:literal)*) => {
@@ -297,7 +320,9 @@ fn unpack_groups<const W: usize>(packed: &[u8], groups: usize, out: &mut [u32]) 
     }
     for (g, dst) in (direct..groups).zip(values) {
         let mut padded = [0u8; 40];
-        padded[..W].copy_from_slice(&packed[g * W..][..W]);
+        let group = packed.get(g * W..).unwrap_or_default();
+        let have = group.len().min(W);
+        padded[..have].copy_from_slice(&group[..have]);
         unpack_group::<W>(&padded[..need], dst);
     }
 }

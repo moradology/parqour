@@ -1622,13 +1622,21 @@ fn crc32(bytes: &[u8]) -> u32 {
     })
 }
 
+/// Whether `created_by` names a parquet-mr release affected by PARQUET-246 (DELTA_BYTE_ARRAY
+/// prefixes carried across pages), following parquet-mr's own `CorruptDeltaByteArrays`: the
+/// application is everything before the `version` token and must be exactly `parquet-mr`
+/// (so `parquet-mr compatible Photon version ...` is not), and an unparseable version is
+/// assumed to be affected.
 fn legacy_delta_writer(created_by: Option<&str>) -> bool {
     let mut words = created_by.unwrap_or_default().split_whitespace();
     if words.next() != Some("parquet-mr") {
         return false;
     }
-    if words.next() != Some("version") {
-        return true;
+    match words.next() {
+        // Bare `parquet-mr`: no version to clear it.
+        None => return true,
+        Some("version") => {}
+        Some(_) => return false,
     }
     let version = words.next().unwrap_or_default();
     let release = version.split('+').next().unwrap_or_default(); // ignore build metadata
@@ -1854,14 +1862,17 @@ pub(crate) fn decode_column_chunk(
                     },
                     dict.as_mut(),
                     final_page,
-                    None,
                     &mut out,
                 )?;
             }
+            // The header's `num_nulls` / `num_rows` are only bounded by `num_values`, as in
+            // parquet-cpp and arrow-rs: nulls and row boundaries come from the decoded levels.
+            // pyarrow 6-11 writes `num_nulls = 0` without statistics and, for lists,
+            // `num_rows = num_values` with pages split mid-row; polars 0.18/0.19 miscounts
+            // nulls on list columns. Whole-column row counts are still checked against the
+            // row group.
             PageHeaderKind::DataV2 {
                 num_values,
-                num_nulls,
-                num_rows,
                 encoding,
                 def_levels_byte_len,
                 rep_levels_byte_len,
@@ -1914,10 +1925,6 @@ pub(crate) fn decode_column_chunk(
                     },
                     dict.as_mut(),
                     final_page,
-                    Some(DataPageV2Counts {
-                        num_nulls,
-                        num_rows,
-                    }),
                     &mut out,
                 )?;
             }
@@ -2474,12 +2481,6 @@ fn validate_data_page_num_values(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct DataPageV2Counts {
-    num_nulls: usize,
-    num_rows: usize,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn decode_and_append_data_page(
     leaf: &LeafColumn,
@@ -2488,7 +2489,6 @@ fn decode_and_append_data_page(
     slices: DataPageSlices<'_>,
     dict: Option<&mut TypedValues>,
     final_page: bool,
-    v2_counts: Option<DataPageV2Counts>,
     out: &mut PageOut<'_, '_>,
 ) -> Result<(), ParquetError> {
     let max_non_null = max_encodable_values(
@@ -2504,15 +2504,6 @@ fn decode_and_append_data_page(
         }
         None => num_values,
     };
-    if let Some(v2) = v2_counts {
-        let actual_nulls = num_values - non_null;
-        if actual_nulls != v2.num_nulls {
-            return Err(ParquetError::encoding(format!(
-                "DataPageV2 declares {} nulls, but decoded {} from definition levels",
-                v2.num_nulls, actual_nulls
-            )));
-        }
-    }
     if let Some(cap) = max_non_null
         && non_null > cap
     {
@@ -2527,25 +2518,11 @@ fn decode_and_append_data_page(
     if leaf.max_rep_level > 0 {
         let page_rep = &out.rep_levels[rep_start..];
         let page_def = &out.def_levels[def_start..];
-        let prev_def = if v2_counts.is_some() {
-            None
-        } else {
-            def_start.checked_sub(1).map(|i| out.def_levels[i])
-        };
+        // A page may continue the previous page's row (V1 always could; legacy pyarrow writes
+        // V2 pages split mid-row too), so the structural check carries the last slot across
+        // pages. The column's first slot still has no predecessor and must start a row.
+        let prev_def = def_start.checked_sub(1).map(|i| out.def_levels[i]);
         validate_repeated_level_pairs(page_rep, page_def, &leaf.repeated_def_levels, prev_def)?;
-    }
-    if let Some(v2) = v2_counts {
-        let actual_rows = if leaf.max_rep_level > 0 {
-            repeated_row_count(&out.rep_levels[rep_start..])?
-        } else {
-            num_values
-        };
-        if actual_rows != v2.num_rows {
-            return Err(ParquetError::encoding(format!(
-                "DataPageV2 declares {} rows, but decoded {} rows",
-                v2.num_rows, actual_rows
-            )));
-        }
     }
     decode_page_values(
         leaf,

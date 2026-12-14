@@ -314,7 +314,7 @@ fn issue_100_delta_binary_packed_int32_overflow_and_error_stage() {
 }
 
 #[test]
-fn issue_101_data_page_v2_rejects_rows_spanning_page_boundary() {
+fn issue_101_data_page_v2_rows_may_span_pages_but_not_absent_ancestors() {
     // Helper to build a DataPageV2 with both rep_levels and def_levels (uncompressed).
     let make_v2_page = |rep: &[bool], def: &[bool], vals: &[i32], num_rows: i32| -> Vec<u8> {
         let rep_bytes = encode_rle_bits(rep);
@@ -345,23 +345,48 @@ fn issue_101_data_page_v2_rejects_rows_spanning_page_boundary() {
         out
     };
 
-    // Page 1: rep=[0, 1] (1 row with 2 items).
-    // Page 2: rep=[1, 0] (starts with rep=1 -> illegally continues row from page 1!).
-    let p1 = make_v2_page(&[false, true], &[true, true], &[10, 20], 1);
-    let p2 = make_v2_page(&[true, false], &[true, true], &[30, 40], 1);
-    let mut pages = p1;
-    pages.extend_from_slice(&p2);
+    let file = |pages: &[u8]| {
+        single_col_file(
+            PhysicalType::Int32,
+            Repetition::Repeated,
+            CompressionCodec::Uncompressed,
+            Encoding::Plain,
+            pages,
+            pages.len(),
+            4,
+            2,
+        )
+    };
 
-    let file = single_col_file(
-        PhysicalType::Int32,
-        Repetition::Repeated,
-        CompressionCodec::Uncompressed,
-        Encoding::Plain,
-        &pages,
-        pages.len(),
-        4,
-        2,
+    // Page 1: rep=[0, 1] (1 row with 2 items). Page 2: rep=[1, 0] continues that row.
+    // The format asks V2 writers to start pages at row boundaries, but pyarrow 6-11 split list
+    // pages mid-row and PyArrow / arrow-rs read them (#125), so this decodes like the V1
+    // equivalent: rows [[10, 20, 30], [40]].
+    let mut pages = make_v2_page(&[false, true], &[true, true], &[10, 20], 1);
+    pages.extend(make_v2_page(&[true, false], &[true, true], &[30, 40], 1));
+    let col = common::decode_path(&file(&pages), 0, &["x"])
+        .expect("DataPageV2 continuing the previous page's row decodes");
+    assert_eq!(col.levels().rep_levels(), Some(&[0, 1, 1, 0][..]));
+    let parqour::TypedValues::Int32(values) = col.values() else {
+        panic!("expected INT32 values");
+    };
+    assert_eq!(values, &[10, 20, 30, 40]);
+
+    // The (rep, def) structure is still checked across the page boundary: page 2 cannot
+    // continue a row whose list was empty (def=0) at the end of page 1.
+    let mut pages = make_v2_page(&[false, false], &[true, false], &[10], 2);
+    pages.extend(make_v2_page(&[true, false], &[true, true], &[30, 40], 1));
+    let err = common::decode_path(&file(&pages), 0, &["x"])
+        .expect_err("continuing an absent repeated ancestor across pages must be rejected");
+    assert!(
+        err.to_string().contains("absent repeated ancestor"),
+        "{err}"
     );
-    common::decode_path(&file, 0, &["x"])
-        .expect_err("DataPageV2 starting with rep=1 (spanning page boundary) must be rejected");
+
+    // The column's first page still has no row to continue.
+    let mut pages = make_v2_page(&[true, false], &[true, true], &[10, 20], 1);
+    pages.extend(make_v2_page(&[false, true], &[true, true], &[30, 40], 1));
+    let err = common::decode_path(&file(&pages), 0, &["x"])
+        .expect_err("a column starting with rep=1 must be rejected");
+    assert!(err.to_string().contains("does not start a row"), "{err}");
 }

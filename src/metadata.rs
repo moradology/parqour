@@ -1052,9 +1052,12 @@ impl ColumnMetaData {
             && self.dictionary_page_offset.is_some_and(|offset| offset > 0);
         let mut start = data_off;
         if let Some(dict_off) = self.dictionary_page_offset {
-            if !dictionary_only && len > 0 && dict_off >= data_off {
+            // fastparquet 0.8 writes `data_page_offset == dictionary_page_offset` for
+            // categorical columns; the chunk then simply starts at the dictionary page, which
+            // the page walk decodes before the data pages that follow it.
+            if !dictionary_only && len > 0 && dict_off > data_off {
                 return Err(ParquetError::plan(format!(
-                    "Parquet dictionary page offset {dict_off} does not precede data page offset {data_off}{}",
+                    "Parquet dictionary page offset {dict_off} follows data page offset {data_off}{}",
                     col_label()
                 )));
             }
@@ -2256,10 +2259,11 @@ pub(crate) enum PageHeaderKind {
         encoding: Encoding,
     },
     /// `DataPageHeaderV2`.
+    ///
+    /// `num_nulls` and `num_rows` are validated against `num_values` but not kept: like
+    /// parquet-cpp and arrow-rs, decoding takes nulls and row boundaries from the levels.
     DataV2 {
         num_values: usize,
-        num_nulls: usize,
-        num_rows: usize,
         encoding: Encoding,
         def_levels_byte_len: usize,
         rep_levels_byte_len: usize,
@@ -2488,8 +2492,6 @@ fn read_data_page_header_v2(r: &mut CompactReader<'_>) -> Result<PageHeaderKind,
     })?;
     Ok(PageHeaderKind::DataV2 {
         num_values: num_values as usize,
-        num_nulls: num_nulls as usize,
-        num_rows: num_rows as usize,
         encoding,
         def_levels_byte_len,
         rep_levels_byte_len,
