@@ -934,6 +934,8 @@ impl Levels {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedColumn {
     repeated_def_level: Option<u16>,
+    /// The leaf's schema marks it as an unsigned integer (`UINT_*`); set by the chunk decoder.
+    unsigned: bool,
     values: TypedValues,
     levels: Levels,
 }
@@ -950,8 +952,10 @@ mod sealed {
 ///
 /// | Target type | Accepts column of | Nulls |
 /// |---|---|---|
-/// | `Vec<i64>` / `Vec<Option<i64>>` | `INT64`, or `INT32` widened | error / preserved |
+/// | `Vec<i64>` / `Vec<Option<i64>>` | `INT64`, or `INT32` widened (`UINT_32` zero-extended; `UINT_64` above `i64::MAX` is an error) | error / preserved |
 /// | `Vec<i32>` / `Vec<Option<i32>>` | `INT32` | error / preserved |
+/// | `Vec<u32>` / `Vec<Option<u32>>` | `INT32` (bit pattern reinterpreted as unsigned) | error / preserved |
+/// | `Vec<u64>` / `Vec<Option<u64>>` | `INT64`, or `INT32` (bit pattern reinterpreted as unsigned) | error / preserved |
 /// | `Vec<f64>` / `Vec<Option<f64>>` | `DOUBLE`, or `FLOAT` widened | error / preserved |
 /// | `Vec<f32>` / `Vec<Option<f32>>` | `FLOAT` | error / preserved |
 /// | `Vec<bool>` / `Vec<Option<bool>>` | `BOOLEAN` | error / preserved |
@@ -995,6 +999,8 @@ macro_rules! impl_from_decoded {
 impl_from_decoded! {
     i64 => into_flat_i64,
     i32 => into_flat_i32,
+    u32 => into_flat_u32,
+    u64 => into_flat_u64,
     f64 => into_flat_f64,
     f32 => into_flat_f32,
     bool => into_flat_bool,
@@ -1180,6 +1186,7 @@ impl DecodedColumn {
             values,
             levels,
             repeated_def_level: None,
+            unsigned: false,
         })
     }
 
@@ -1380,10 +1387,27 @@ impl DecodedColumn {
     }
 
     /// Consume a scalar `INT64` or `INT32` column into a row-aligned `Vec<Option<i64>>`.
+    ///
+    /// When the column's schema type is unsigned, `UINT_32` values are zero-extended and a
+    /// `UINT_64` value above `i64::MAX` is an error (use [`Self::into_flat_u64`] instead).
     pub fn into_flat_i64(self) -> Result<Vec<Option<i64>>, ParquetError> {
         self.ensure_scalar("into_flat_i64")?;
+        let unsigned = self.unsigned;
         match self.values {
+            TypedValues::Int64(vals) if unsigned => Self::scatter_flat(&self.levels, vals, |v| {
+                if v < 0 {
+                    Err(bad_input(format!(
+                        "UINT_64 value {} exceeds i64::MAX; read as u64",
+                        v as u64
+                    )))
+                } else {
+                    Ok(v)
+                }
+            }),
             TypedValues::Int64(vals) => Self::scatter_flat(&self.levels, vals, Ok),
+            TypedValues::Int32(vals) if unsigned => {
+                Self::scatter_flat(&self.levels, vals, |v| Ok(i64::from(v as u32)))
+            }
             TypedValues::Int32(vals) => {
                 Self::scatter_flat(&self.levels, vals, |v| Ok(i64::from(v)))
             }
@@ -1948,6 +1972,7 @@ pub(crate) fn decode_column_chunk(
             other => other,
         })?;
     column.repeated_def_level = leaf.repeated_def_level();
+    column.unsigned = leaf.is_unsigned_int();
     Ok(column)
 }
 
