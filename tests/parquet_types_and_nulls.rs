@@ -300,13 +300,119 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
         decoded.levels().def_levels(),
         Some(&[1u16, 1, 0, 1, 1, 1][..])
     );
-    let flat_u64: Vec<Option<u64>> = decoded
-        .into_flat_i64()
-        .expect("into_flat_i64")
-        .into_iter()
-        .map(|opt| opt.map(|v| v as u64))
-        .collect();
+    let flat_u64 = decoded.clone().into_flat_u64().expect("into_flat_u64");
     assert_eq!(flat_u64, u64_vals);
+    // Values above i64::MAX must not silently wrap to negative i64.
+    let err = decoded.into_flat_i64().unwrap_err();
+    assert!(err.to_string().contains("UINT_64"), "{err}");
+
+    // Same through `DecodedRowGroup::read`.
+    let leaf_idx = file.leaf_index(&["uid"]).unwrap();
+    let opts = parqour::DecodeOptions::default();
+    let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
+    assert!(rg.read::<Vec<Option<i64>>>(leaf_idx).is_err());
+    let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
+    assert_eq!(rg.read::<Vec<Option<u64>>>(leaf_idx).unwrap(), u64_vals);
+}
+
+#[cfg(feature = "snappy")]
+#[test]
+fn uint64_within_i64_range_reads_as_i64_and_u64() {
+    let vals = [0u64, 5, i64::MAX as u64];
+    let (bytes, leaf_idx, file) = single_required_int_file(
+        PhysicalType::Int64,
+        64,
+        14,
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        vals.len(),
+    );
+    let opts = parqour::DecodeOptions::default();
+    let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
+    assert_eq!(rg.read::<Vec<i64>>(leaf_idx).unwrap(), vec![0, 5, i64::MAX]);
+    let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
+    assert_eq!(rg.read::<Vec<u64>>(leaf_idx).unwrap(), vals.to_vec());
+}
+
+#[cfg(feature = "snappy")]
+#[test]
+fn uint32_above_i32_max_reads_zero_extended_as_i64_and_as_u32() {
+    let vals = [0u32, 7, 3_000_000_000, u32::MAX];
+    let (bytes, leaf_idx, file) = single_required_int_file(
+        PhysicalType::Int32,
+        32,
+        13,
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        vals.len(),
+    );
+    let opts = parqour::DecodeOptions::default();
+
+    let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
+    let as_i64: Vec<i64> = rg.read(leaf_idx).unwrap();
+    assert_eq!(as_i64, vec![0, 7, 3_000_000_000, u32::MAX as i64]);
+
+    let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
+    let as_u32: Vec<u32> = rg.read(leaf_idx).unwrap();
+    assert_eq!(as_u32, vals.to_vec());
+
+    let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
+    let as_opt_u32: Vec<Option<u32>> = rg.read(leaf_idx).unwrap();
+    assert_eq!(
+        as_opt_u32,
+        vals.iter().map(|v| Some(*v)).collect::<Vec<_>>()
+    );
+
+    // Agrees with the statistics path.
+    let stats = file.metadata().row_groups()[0]
+        .column(0)
+        .unwrap()
+        .statistics()
+        .unwrap();
+    let leaf = file.metadata().leaf_by_path(&["v"]).unwrap();
+    assert_eq!(
+        stats.min_max_i64(leaf, file.metadata().column_order(0)),
+        Some((0, u32::MAX as i64))
+    );
+}
+
+/// Build a one-column REQUIRED unsigned-integer file with a single PLAIN uncompressed page.
+#[cfg(feature = "snappy")]
+fn single_required_int_file(
+    pt: PhysicalType,
+    bit_width: u8,
+    converted: i32,
+    raw: Vec<u8>,
+    n: usize,
+) -> (Vec<u8>, usize, parqour::ParquetFile) {
+    let (page, uncomp_sz, comp_sz) = wrap_data_page_v1(raw.len(), &raw, n, Encoding::Plain);
+    let (min, max) = if bit_width == 32 {
+        (0u32.to_le_bytes().to_vec(), u32::MAX.to_le_bytes().to_vec())
+    } else {
+        (0u64.to_le_bytes().to_vec(), u64::MAX.to_le_bytes().to_vec())
+    };
+    let chunk = SingleColChunk {
+        chunk_bytes: page,
+        num_values: n as i64,
+        uncompressed_size: uncomp_sz as i64,
+        compressed_size: comp_sz as i64,
+        dict_page_offset: None,
+        data_page_offset_rel: 0,
+        encodings: vec![Encoding::Plain],
+        stats_min: Some(min),
+        stats_max: Some(max),
+        stats_null_count: Some(0),
+    };
+    let bytes = assemble_single_column_parquet(
+        "v",
+        pt,
+        Repetition::Required,
+        Some((bit_width, false)),
+        Some(converted),
+        CompressionCodec::Uncompressed,
+        &[chunk],
+    );
+    let file = parqour::ParquetFile::from_slice(&bytes).unwrap();
+    let leaf = file.leaf_index(&["v"]).unwrap();
+    (bytes, leaf, file)
 }
 
 // ---------------------------------------------------------------------------
