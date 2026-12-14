@@ -170,11 +170,12 @@ fn oversized_and_empty_runs_are_rejected() {
     repeat_run(0, 2, 1, &mut src);
     corrupt(&src, 1, 2);
     corrupt(&[0x01, 0x02, 0x01], 1, 1);
-    // A bit-packed run padded by 8 or more values (a whole surplus group).
+    // Padded bit-packed batches (e.g. DuckDB's 32-group / 256-value flushes) are accepted
+    // and truncated to the requested `len` as long as all declared bytes are present.
     let mut src = Vec::new();
     packed_run(&[1; 16], 1, &mut src);
-    corrupt(&src, 1, 8);
-    corrupt(&src, 1, 1);
+    assert_eq!(collect(&src, 1, 8).unwrap(), vec![1; 8]);
+    assert_eq!(collect(&src, 1, 1).unwrap(), vec![1; 1]);
 }
 
 #[test]
@@ -189,10 +190,7 @@ fn final_bit_packed_group_may_pad_up_to_seven_values() {
             let got = collect(&src, width as u8, len).unwrap();
             assert_eq!(&got[3..], &vals[..16 - pad], "width {width}, pad {pad}");
         }
-        assert_eq!(
-            collect(&src, width as u8, 3 + 8).unwrap_err().kind(),
-            ErrorKind::Corrupt
-        );
+        assert_eq!(&collect(&src, width as u8, 3 + 8).unwrap()[3..], &vals[..8]);
     }
 }
 

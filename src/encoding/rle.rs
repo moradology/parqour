@@ -62,8 +62,9 @@ impl<'a> RleRuns<'a> {
     /// Feeds exactly `len` values to `on_run` in order.
     ///
     /// A zero bit width encodes only zeros and reads nothing from the source. Empty runs, repeat
-    /// runs that extend past `len`, bit-packed runs padded by more than 7 values, and runs whose
-    /// bytes extend past the source are errors. Reported runs are never empty.
+    /// runs that extend past `len`, and runs whose bytes extend past the source are errors.
+    /// Bit-packed runs may pad past `len` (e.g., DuckDB flushes 32-group / 256-value batches);
+    /// excess values are ignored once `len` values are emitted. Reported runs are never empty.
     pub(super) fn for_each(
         self,
         on_run: impl FnMut(Run<'_>) -> Result<(), ParquetError>,
@@ -116,12 +117,13 @@ impl<'a> RleRuns<'a> {
                     count: run_len,
                 })?;
             } else {
-                // `run_len` groups of 8 values; each group spans exactly `bw` bytes. Only the
-                // last group of the stream may be padded, by at most 7 unused values.
-                if run_len == 0 || (run_len - 1).saturating_mul(8) >= remaining {
-                    return Err(ParquetError::encoding(format!(
-                        "bit-packed RLE run of {run_len} groups with {remaining} values remaining"
-                    ))
+                // `run_len` groups of 8 values; each group spans exactly `bw` bytes.
+                // Real writers (e.g. DuckDB) legitimately pad final bit-packed runs to
+                // 32-group (256-value) SIMD batches, so only reject empty runs here.
+                if run_len == 0 {
+                    return Err(ParquetError::encoding(
+                        "empty bit-packed RLE run (0 groups)".into(),
+                    )
                     .into());
                 }
                 let body = src;
