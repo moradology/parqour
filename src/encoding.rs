@@ -2276,7 +2276,7 @@ fn decode_page_values(
             let mut end = dst.data.len() as u32;
             dst.data.extend_from_slice(data);
             dst.offsets.extend(lengths.iter().map(|&len| {
-                end += len as u32;
+                end += len;
                 end
             }));
             Ok(())
@@ -2410,8 +2410,8 @@ struct PageOut<'a, 'r> {
     values: &'a mut TypedValues,
     decoded_bytes: &'a mut usize,
     max_column_bytes: usize,
-    delta_scratch: &'a mut Vec<i64>,
-    delta_len_scratch: &'a mut Vec<i64>,
+    delta_scratch: &'a mut Vec<u32>,
+    delta_len_scratch: &'a mut Vec<u32>,
 }
 
 fn slice_v1_level_bytes(src: &[u8]) -> Result<(&[u8], &[u8]), ParquetError> {
@@ -2926,21 +2926,42 @@ fn decode_delta_binary_packed(
     Ok((out, used))
 }
 
+/// Decode a `DELTA_BINARY_PACKED` run of non-negative lengths/prefixes into `u32`, failing
+/// cleanly (instead of wrapping) when any value is negative or exceeds `u32::MAX`.
+fn decode_delta_u32_into(
+    src: &[u8],
+    count: usize,
+    out: &mut Vec<u32>,
+    what: &str,
+) -> Result<usize, ParquetError> {
+    let mut bad: Option<i64> = None;
+    let used = decode_delta_binary_packed_into(src, count, 64, out, |v| {
+        u32::try_from(v).unwrap_or_else(|_| {
+            bad.get_or_insert(v);
+            0
+        })
+    })?;
+    match bad {
+        Some(v) => Err(ParquetError::encoding(format!(
+            "invalid {what}: {v} is negative or exceeds u32::MAX"
+        ))),
+        None => Ok(used),
+    }
+}
+
 // Validate all lengths before using them as slice boundaries or allocating payload storage.
 fn delta_lengths_into<'a>(
     src: &'a [u8],
     count: usize,
-    lengths: &mut Vec<i64>,
+    lengths: &mut Vec<u32>,
 ) -> Result<&'a [u8], ParquetError> {
     lengths.clear();
-    let used = decode_delta_binary_packed_into(src, count, 64, lengths, |v| v)?;
+    let used = decode_delta_u32_into(src, count, lengths, "DELTA_LENGTH_BYTE_ARRAY len")?;
     let data = &src[used..];
     let mut total = 0usize;
     for &len in lengths.iter() {
-        let len = usize::try_from(len)
-            .map_err(|_| ParquetError::encoding("invalid DELTA_LENGTH_BYTE_ARRAY len".into()))?;
         total = total
-            .checked_add(len)
+            .checked_add(len as usize)
             .filter(|&n| n <= data.len())
             .ok_or_else(|| {
                 ParquetError::encoding("truncated DELTA_LENGTH_BYTE_ARRAY payload".into())
@@ -2964,11 +2985,11 @@ fn decode_delta_byte_array_with_scratch(
     carry: bool,
     remaining_column_bytes: usize,
     admission: &mut Admission<'_>,
-    prefixes: &mut Vec<i64>,
-    lengths: &mut Vec<i64>,
+    prefixes: &mut Vec<u32>,
+    lengths: &mut Vec<u32>,
 ) -> Result<usize, ParquetError> {
     prefixes.clear();
-    let used = decode_delta_binary_packed_into(src, count, 64, prefixes, |v| v)?;
+    let used = decode_delta_u32_into(src, count, prefixes, "DELTA_BYTE_ARRAY prefix len")?;
     let mut suffixes = delta_lengths_into(&src[used..], count, lengths)?;
     let mut prev = if carry {
         out.iter().next_back().map_or(0, <[_]>::len)
@@ -2977,8 +2998,7 @@ fn decode_delta_byte_array_with_scratch(
     };
     let mut bytes = 0usize;
     for (&p, &len) in prefixes.iter().zip(lengths.iter()) {
-        let prefix = usize::try_from(p)
-            .ok()
+        let prefix = Some(p as usize)
             .filter(|&n| n <= prev)
             .ok_or_else(|| ParquetError::encoding("DELTA_BYTE_ARRAY prefix overflow".into()))?;
         prev = prefix.saturating_add(len as usize);
