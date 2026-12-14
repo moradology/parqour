@@ -1,14 +1,20 @@
 # `parqour`
 
-**A small, pure-Rust, sans-IO ranged Apache Parquet reader with no `arrow`, `parquet`, or `thrift` dependency tree.** Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+A small, pure-Rust, sans-IO reader for Apache Parquet, with GeoParquet row-group bbox pruning. It does not depend on `arrow`, `parquet`, or `thrift`.
 
-Not yet published to crates.io; API may change before a first release.
+Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-## Why it exists
+Status: pre-release, not yet published to crates.io. The API may change before the first release.
 
-In STAC-GeoParquet catalogs, Kerchunk reference stores, and browser/WASM viewers, you rarely want to materialize Arrow `RecordBatch`es—you want a 1-RTT tail read, row-group bbox pruning, and 3–4 small columns decoded straight into Rust values without pulling in 150+ crates or a multi-megabyte `.wasm` bundle.
+## Why
 
-The crate does no I/O: you pass byte slices or a fetch closure and it tells you which byte ranges to read. `#![forbid(unsafe_code)]`, builds for `wasm32-unknown-unknown` with and without default features.
+Spatial catalog lookups (STAC-GeoParquet, Kerchunk-style reference stores, browser/WASM viewers) usually need a few columns from a few row groups, fetched over HTTP range requests. `parqour` targets that path:
+
+- **Sans-IO.** You supply bytes; the reader tells you which byte ranges it needs next. Use any transport (HTTP, object store, `fetch` in WASM, a local file).
+- **Ranged reads.** Open from a file suffix (one request in the common case), plan exact column-chunk ranges, then decode only what you fetched.
+- **Bounded memory.** Plans are admitted against a `BoundedPool` before any decode allocation.
+- **Spatial pruning.** With the `geoparquet` feature, row groups are pruned by bbox using GeoParquet 1.1 metadata or Parquet native geometry statistics; WKB is decoded in-crate.
+- **Small and safe.** `#![forbid(unsafe_code)]`, a short dependency list, and builds for `wasm32-unknown-unknown` with and without default features. MSRV is Rust 1.88.
 
 ## Example
 
@@ -74,7 +80,7 @@ The reader exposes legacy `INT96` values in wire order. Use `DecodedColumn::into
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). See [NOTICE](NOTICE) for Apache Parquet/Thrift specification attribution.
 
 ## Release verification
 
