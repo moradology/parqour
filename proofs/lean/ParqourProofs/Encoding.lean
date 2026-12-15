@@ -102,24 +102,34 @@ private theorem signBit {w i : Nat} (n : BitVec (w + 1)) (hi : i ≤ w) :
 
 private theorem maskBit {w i : Nat} (u : BitVec (w + 1)) (hi : i ≤ w) :
     (-(u &&& 1)).getLsbD i = u.getLsbD 0 := by
-  cases h : u.getLsbD 0 with
-  | false =>
+  have h0 : (u &&& 1).toNat = u.toNat % 2 := by
+    rw [BitVec.toNat_and, BitVec.toNat_ofNat]
+    have hpow : 1 < 2 ^ (w + 1) := by
+      have : 2 ^ 1 ≤ 2 ^ (w + 1) := Nat.pow_le_pow_right (by omega) (by omega)
+      omega
+    rw [Nat.mod_eq_of_lt hpow]
+    exact Nat.and_one_is_mod u.toNat
+  have hbit : u.getLsbD 0 = (u.toNat % 2 == 1) := by
+    rw [BitVec.getLsbD_eq_getElem, BitVec.getElem_eq_testBit_toNat, Nat.testBit_zero]
+    cases Nat.mod_two_eq_zero_or_one u.toNat with
+    | inl h => simp [h]
+    | inr h => simp [h]
+  cases Nat.mod_two_eq_zero_or_one u.toNat with
+  | inl heven =>
     have hm : u &&& 1 = 0 := by
-      apply BitVec.eq_of_getLsbD_eq_iff.mpr
-      intro j _
-      cases j with
-      | zero => simp [h]
-      | succ => simp
-    rw [hm, BitVec.neg_zero, BitVec.getLsbD_zero]
-  | true =>
+      apply BitVec.eq_of_toNat_eq
+      simp [h0, heven]
+    rw [hm, hbit, heven]
+    simp
+  | inr hodd =>
     have hm : u &&& 1 = 1 := by
-      apply BitVec.eq_of_getLsbD_eq_iff.mpr
-      intro j _
-      cases j with
-      | zero => simp [h]
-      | succ => simp
-    rw [hm, BitVec.neg_one_eq_allOnes, BitVec.getLsbD_allOnes,
-        decide_eq_true (show i < w + 1 by omega)]
+      apply BitVec.eq_of_toNat_eq
+      have hpow : 1 < 2 ^ (w + 1) := by
+        have : 2 ^ 1 ≤ 2 ^ (w + 1) := Nat.pow_le_pow_right (by omega) (by omega)
+        omega
+      simp [h0, hodd, Nat.mod_eq_of_lt hpow]
+    rw [hm, hbit, hodd]
+    simp [BitVec.neg_one_eq_allOnes, BitVec.getLsbD_allOnes, show i < w + 1 by omega]
 
 private theorem encodeLow {w : Nat} (n : BitVec (w + 1)) :
     (zigzagEncode n).getLsbD 0 = n.getLsbD w := by
