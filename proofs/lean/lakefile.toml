@@ -1,0 +1,5 @@
+name = "parqour-proofs"
+defaultTargets = ["ParqourProofs"]
+
+[[lean_lib]]
+name = "ParqourProofs"

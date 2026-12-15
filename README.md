@@ -119,8 +119,13 @@ LZO is opt-in. The other features are enabled by default and can be disabled wit
 
 The reader exposes legacy `INT96` values in wire order. Use `DecodedColumn::into_flat_int96` to preserve null positions and `int96_to_unix_nanos` for checked timestamp conversion.
 
-**Verification:**
-- Differential oracles (run in CI by `oracle.yml`) compare decoded values, nulls, metadata, WKB geometries, and spatial pruning against PyArrow 26.0.1, DuckDB, Polars, GeoPandas/GDAL, DataFusion, FastParquet, Shapely, and the pinned Apache `parquet-testing` corpus. Run locally, e.g.: `cargo build --all-features --example parquet_oracle_dump && uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
+## Verification
+
+[Lean 4](proofs/lean/README.md) proves that the run type and count reconstruct the RLE header, eight packed values occupy exactly one byte per bit of width, and masked values fit their width. Every unsigned integer survives a ULEB128 round trip with any following bytes untouched. Encoded 32-bit values use at most five bytes and 64-bit values at most ten. ZigZag encoding and decoding undo each other in both directions for 32- and 64-bit integers.
+
+Lean checks standalone mathematical models written by hand. They are not mechanically extracted from Rust.
+
+Differential oracles (run in CI by `oracle.yml`) compare decoded values, nulls, metadata, WKB geometries, and spatial pruning against PyArrow 26.0.1, DuckDB, Polars, GeoPandas/GDAL, DataFusion, FastParquet, Shapely, and the pinned Apache `parquet-testing` corpus. Run locally, e.g.: `cargo build --all-features --example parquet_oracle_dump && uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
 
 ## License
 
