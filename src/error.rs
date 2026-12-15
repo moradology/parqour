@@ -216,7 +216,7 @@ impl<E> From<ParquetError> for ReadError<E> {
 impl<E: fmt::Display> fmt::Display for ReadError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Fetch(e) => write!(f, "fetch failed: {e}"),
+            Self::Fetch(_) => f.write_str("fetch failed"),
             Self::Parquet(e) => e.fmt(f),
         }
     }
@@ -226,7 +226,7 @@ impl<E: std::error::Error + 'static> std::error::Error for ReadError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Fetch(e) => Some(e),
-            Self::Parquet(e) => Some(e),
+            Self::Parquet(e) => e.source(),
         }
     }
 }
@@ -234,6 +234,25 @@ impl<E: std::error::Error + 'static> std::error::Error for ReadError<E> {
 #[cfg(test)]
 mod tests {
     use super::{ParquetError, ReadError};
+    use std::error::Error;
+
+    #[test]
+    fn fetch_detail_appears_only_in_source() {
+        let err = ReadError::Fetch(std::io::Error::other("network reset"));
+        assert_eq!(err.to_string(), "fetch failed");
+        let source = err.source().unwrap();
+        assert_eq!(source.to_string(), "network reset");
+        assert!(source.source().is_none());
+    }
+
+    #[test]
+    fn parquet_error_is_transparent() {
+        let inner = ParquetError::InvalidInput("bad index".into());
+        let expected = inner.to_string();
+        let err = ReadError::<std::io::Error>::Parquet(inner);
+        assert_eq!(err.to_string(), expected);
+        assert!(err.source().is_none());
+    }
 
     #[test]
     fn read_error_clones_and_compares() {
