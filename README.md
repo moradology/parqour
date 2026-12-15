@@ -119,8 +119,17 @@ LZO is opt-in. The other features are enabled by default and can be disabled wit
 
 The reader exposes legacy `INT96` values in wire order. Use `DecodedColumn::into_flat_int96` to preserve null positions and `int96_to_unix_nanos` for checked timestamp conversion.
 
-**Verification:**
-- Differential oracles (run in CI by `oracle.yml`) compare decoded values, nulls, metadata, WKB geometries, and spatial pruning against PyArrow 26.0.1, DuckDB, Polars, GeoPandas/GDAL, DataFusion, FastParquet, Shapely, and the pinned Apache `parquet-testing` corpus. Run locally, e.g.: `cargo build --all-features --example parquet_oracle_dump && uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
+## Verification
+
+[Lean 4](proofs/lean/README.md) checks hand-written mathematical models. It does not verify the Rust implementation against them.
+
+- **RLE** — Each of eight lanes fits its unpacker's `u64`, `u128`, or sliding `u64` word. The sliding loads end within the computed window of at most 36 bytes, which fits the 40-byte scratch buffer.
+- **ULEB128** — The unbounded codec round-trips natural numbers and preserves trailing bytes. Separate bounds characterize which fifth bytes fit at shift 28 for `u32` and which tenth bytes fit at shift 63 for `u64`.
+- **ZigZag** — Encoding and decoding are mutual inverses on 32- and 64-bit words.
+
+Rust has two `u32` varint paths. [RLE](src/encoding/rle.rs) enforces a five-byte limit. [CompactProtocol](src/compact.rs) decodes a `u64` and applies `u32::try_from`, so it can accept longer encodings of small values.
+
+Differential oracles (run in CI by `oracle.yml`) compare decoded values, nulls, metadata, WKB geometries, and spatial pruning against PyArrow 26.0.1, DuckDB, Polars, GeoPandas/GDAL, DataFusion, FastParquet, Shapely, and the pinned Apache `parquet-testing` corpus. Run locally, e.g.: `cargo build --all-features --example parquet_oracle_dump && uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
 
 ## License
 
