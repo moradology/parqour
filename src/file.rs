@@ -861,3 +861,6 @@ impl fmt::Debug for DecodeOptions<'_> {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+mod waves;
+pub use waves::{RowGroupWave, WaveBudget};
