@@ -199,7 +199,7 @@ impl From<Unsupported> for ParquetError {
 
 /// Error from [`crate::ParquetFile::open_with`] or [`crate::AdmittedRowGroup::decode_with`]:
 /// either the caller's fetch failed or Parquet parsing/decoding failed.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ReadError<E> {
     /// The fetch callback failed.
     Fetch(E),
@@ -228,5 +228,20 @@ impl<E: std::error::Error + 'static> std::error::Error for ReadError<E> {
             Self::Fetch(e) => Some(e),
             Self::Parquet(e) => Some(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ParquetError, ReadError};
+
+    #[test]
+    fn read_error_clones_and_compares() {
+        let fetch = ReadError::Fetch("timeout");
+        let parquet = ReadError::Parquet(ParquetError::InvalidInput("bad index".into()));
+
+        assert_eq!(fetch.clone(), fetch);
+        assert_eq!(parquet.clone(), parquet);
+        assert_ne!(fetch, parquet);
     }
 }
