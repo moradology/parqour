@@ -30,14 +30,14 @@ geoparquet = ["dep:serde_json"]
 
 [dependencies]
 blosc-decode = { version = "0.1", default-features = false, optional = true }
-brotli = { version = "8", default-features = false, features = ["std"], optional = true }
+brotli = { version = "9", default-features = false, features = ["std"], optional = true }
 serde_json = { version = "1.0.54", optional = true, features = ["float_roundtrip"] }
 snap = { version = "1", optional = true }
 thiserror = "2"
 
 [dev-dependencies]
 # Integration tests build pages compressed with every codec independently of the writer.
-brotli = { version = "8", default-features = false, features = ["std"] }
+brotli = { version = "9", default-features = false, features = ["std"] }
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 geo-traits = "0.3.0"
 geo-types = "0.7.21"
