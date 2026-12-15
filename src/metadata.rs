@@ -461,7 +461,7 @@ pub enum ColumnOrder {
 }
 
 /// One element of the flattened, depth-first schema list.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaElement {
     pub(crate) name: String,
     pub(crate) physical_type: Option<PhysicalType>,
@@ -537,7 +537,7 @@ impl SchemaElement {
 
 /// Flattened leaf descriptor built from the schema, tracking exact repetition and definition
 /// depths so nested STRUCT / MAP / LIST columns decode cleanly row-by-row.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeafColumn {
     pub(crate) leaf_index: usize,
     pub(crate) path: Vec<String>,
@@ -2511,3 +2511,11 @@ mod statistics_tests;
 
 #[cfg(test)]
 mod thrift_validation_tests;
+
+#[test]
+fn schema_descriptors_support_equality() {
+    fn assert_eq_traits<T: PartialEq + Eq>() {}
+
+    assert_eq_traits::<SchemaElement>();
+    assert_eq_traits::<LeafColumn>();
+}
