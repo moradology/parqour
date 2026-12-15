@@ -9,13 +9,19 @@ run_cmd do
     | throwError "Encoding module missing"
   let allowed := #[``propext, ``Classical.choice, ``Quot.sound]
   let mut count : Nat := 0
-  -- Use module membership for the audit, including private and generated names.
+  -- Audit by module, including private helpers and generated declarations.
+  -- Only the public theorem count should depend on the proof inventory.
   for decl in env.header.moduleData[idx.toNat]!.constants do
+    match decl with
+    | .axiomInfo ax => throwError "Unexpected axiom declaration {ax.name}"
+    | .thmInfo thm =>
+      if thm.name.getPrefix == `ParqourProofs then
+        count := count + 1
+    | .defnInfo _ | .opaqueInfo _ => pure ()
+    | _ => pure ()
     for ax in ← collectAxioms decl.name do
       unless allowed.contains ax do
         throwError "{decl.name} depends on unexpected axiom {ax}"
-    if decl.isTheorem && decl.name.getPrefix == `ParqourProofs then
-      count := count + 1
-  if count == 0 then
-    throwError "No named theorems found"
+  if count != 17 then
+    throwError "Expected 17 named public theorems in ParqourProofs.Encoding, found {count}"
   logInfo m!"Audited ParqourProofs.Encoding ({count} named public theorems)"

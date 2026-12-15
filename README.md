@@ -121,9 +121,13 @@ The reader exposes legacy `INT96` values in wire order. Use `DecodedColumn::into
 
 ## Verification
 
-[Lean 4](proofs/lean/README.md) proves that the run type and count reconstruct the RLE header, eight packed values occupy exactly one byte per bit of width, and masked values fit their width. Every unsigned integer survives a ULEB128 round trip with any following bytes untouched. Encoded 32-bit values use at most five bytes and 64-bit values at most ten. ZigZag encoding and decoding undo each other in both directions for 32- and 64-bit integers.
+[Lean 4](proofs/lean/README.md) checks hand-written mathematical models. It does not verify the Rust implementation against them.
 
-Lean checks standalone mathematical models written by hand. They are not mechanically extracted from Rust.
+- **RLE** — Each of eight lanes fits its unpacker's `u64`, `u128`, or sliding `u64` word. The sliding loads end within the computed window of at most 36 bytes, which fits the 40-byte scratch buffer.
+- **ULEB128** — The unbounded codec round-trips natural numbers and preserves trailing bytes. Separate bounds characterize which fifth bytes fit at shift 28 for `u32` and which tenth bytes fit at shift 63 for `u64`.
+- **ZigZag** — Encoding and decoding are mutual inverses on 32- and 64-bit words.
+
+Rust has two `u32` varint paths. [RLE](src/encoding/rle.rs) enforces a five-byte limit. [CompactProtocol](src/compact.rs) decodes a `u64` and applies `u32::try_from`, so it can accept longer encodings of small values.
 
 Differential oracles (run in CI by `oracle.yml`) compare decoded values, nulls, metadata, WKB geometries, and spatial pruning against PyArrow 26.0.1, DuckDB, Polars, GeoPandas/GDAL, DataFusion, FastParquet, Shapely, and the pinned Apache `parquet-testing` corpus. Run locally, e.g.: `cargo build --all-features --example parquet_oracle_dump && uv run --no-project --with 'numpy>=2' --with pyarrow==26.0.1 python tests/oracle/pyarrow_oracle.py`.
 

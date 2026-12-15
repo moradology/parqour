@@ -10,14 +10,41 @@ theorem headerSplit (h : Nat) :
   change (h % 2 = 0 ∨ h % 2 = 1) ∧ h = 2 * (h / 2) + h % 2
   omega
 
-theorem groupSize (numGroups bw : Nat) (_ : bw ≤ 32) :
-    (numGroups * bw) * 8 = (numGroups * 8) * bw :=
-  Nat.mul_right_comm numGroups bw 8
+/- Lane shifts and exclusive field ends in unpack_group. -/
+theorem unpackU64Bounds (j W : Nat) (hj : j < 8) (hw : W ≤ 8) :
+    j * W ≤ 56 ∧ j * W + W ≤ 64 := by
+  have h : j * W ≤ 56 := Nat.mul_le_mul (show j ≤ 7 by omega) hw
+  omega
 
-theorem extractionBound (word bw : Nat) (_ : bw ≤ 32) :
+theorem unpackU128Bounds (j W : Nat) (hj : j < 8) (_ : 9 ≤ W) (hw : W ≤ 16) :
+    j * W ≤ 112 ∧ j * W + W ≤ 128 := by
+  have h : j * W ≤ 112 := Nat.mul_le_mul (show j ≤ 7 by omega) hw
+  omega
+
+/- The last lane determines window::<W>(). The padded path takes a slice
+   of that length from a 40-byte array. -/
+theorem unpackSlidingBounds (j W : Nat) (hj : j < 8) (_ : 17 ≤ W) (hw : W ≤ 32) :
+    j * W % 8 ≤ 7 ∧ j * W % 8 + W ≤ 39 ∧ 39 ≤ 64 ∧
+    j * W / 8 + 8 ≤ 7 * W / 8 + 8 ∧ 7 * W / 8 + 8 ≤ 36 ∧ 36 ≤ 40 := by
+  have h : j * W ≤ 7 * W := Nat.mul_le_mul_right W (by omega)
+  omega
+
+theorem extractionBound (word bw : Nat) :
     word &&& ((1 <<< bw) - 1) < 2 ^ bw := by
   rw [Nat.shiftLeft_eq, Nat.one_mul, Nat.and_two_pow_sub_one_eq_mod]
   exact Nat.mod_lt _ (Nat.two_pow_pos bw)
+
+/- src/varint.rs checks the whole byte before masking the payload.
+   These bounds concern its contribution at the last permitted shift. -/
+theorem varintTerminal32 (b : Nat) : b ≤ 0x0F ↔ b * 2 ^ 28 < 2 ^ 32 := by
+  change b ≤ 0x0F ↔ b * 2 ^ 28 < 16 * 2 ^ 28
+  rw [Nat.mul_lt_mul_right (Nat.two_pow_pos 28)]
+  omega
+
+theorem varintTerminal64 (b : Nat) : b ≤ 1 ↔ b * 2 ^ 63 < 2 ^ 64 := by
+  change b ≤ 1 ↔ b * 2 ^ 63 < 2 * 2 ^ 63
+  rw [Nat.mul_lt_mul_right (Nat.two_pow_pos 63)]
+  omega
 
 /- ULEB128 in src/varint.rs, extended to arbitrary precision.
    Division removes seven bits. Adding 128 sets the continuation bit
@@ -45,13 +72,18 @@ theorem varintRoundtrip (v : Nat) (rest : List UInt8) :
         apply UInt8.toNat_ofNat_of_lt'
         change _ < 256
         omega
-      rw [List.singleton_append, decodeVarint, hb, if_pos (show v < 128 by omega)]
+      rw [List.singleton_append, decodeVarint, hb]
+      split
+      · rfl
+      · omega
     · have hb : (UInt8.ofNat (v % 128 + 128)).toNat = v % 128 + 128 := by
         apply UInt8.toNat_ofNat_of_lt'
         change _ < 256
         omega
-      rw [List.cons_append, decodeVarint, hb, if_neg (show ¬ v % 128 + 128 < 128 by omega),
-          ih (v / 128) (by omega)]
+      rw [List.cons_append, decodeVarint, hb]
+      split
+      · omega
+      rw [ih (v / 128) (by omega)]
       have h : (v % 128 + 128) % 128 + 128 * (v / 128) = v := by omega
       change some ((v % 128 + 128) % 128 + 128 * (v / 128), rest) = some (v, rest)
       rw [h]
