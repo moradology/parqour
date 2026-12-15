@@ -8,7 +8,7 @@ run_cmd do
   let some idx := env.getModuleIdx? `ParqourProofs.Encoding
     | throwError "Encoding module missing"
   let allowed := #[``propext, ``Classical.choice, ``Quot.sound]
-  let mut count := 0
+  let mut count : Nat := 0
   -- Use module membership for the audit, including private and generated names.
   for decl in env.header.moduleData[idx.toNat]!.constants do
     for ax in ← collectAxioms decl.name do
