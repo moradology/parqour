@@ -73,7 +73,7 @@ pub use encoding::{
 pub use error::{ErrorKind, ParquetError, ReadError, Stage, Unsupported};
 pub use file::{
     AdmittedRowGroup, DecodeOptions, DecodedRowGroup, DecodedRowGroupIter, FooterRequest, Open,
-    ParquetFile, RowGroupPlan, StatsValue,
+    ParquetFile, RowGroupPlan, RowGroupWave, StatsValue, WaveBudget,
 };
 pub use memory::{BoundedPool, MemoryError, MemoryPool, MemoryReservation, Reservation, Unbounded};
 pub use metadata::{

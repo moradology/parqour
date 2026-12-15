@@ -47,6 +47,37 @@ for rg in spatial.intersecting_row_groups([-10.0, 40.0, 10.0, 60.0]) {
 # Ok(()) }
 ```
 
+### Bounded multi-group fetches
+
+For wide queries, replace the loop above with one fetch per wave. The iterator
+accepts any sequence of row group indices and preserves its order. Process and
+drop each wave before advancing to keep only one wave in flight.
+
+```rust,no_run
+# use parqour::{BoundedPool, DecodeOptions, ParquetFile, geoparquet::GeoParquetSpatialIndex};
+# async fn fetch(_: Vec<std::ops::Range<u64>>) -> std::io::Result<Vec<Vec<u8>>> { todo!() }
+# async fn run(file: ParquetFile, spatial: GeoParquetSpatialIndex, id: usize, pool: BoundedPool) -> Result<(), Box<dyn std::error::Error>> {
+use parqour::WaveBudget;
+
+let groups = spatial.intersecting_row_groups([-10.0, 40.0, 10.0, 60.0]);
+let budget = WaveBudget::new(4 << 20, 16).with_max_gap_bytes(1024);
+for wave in file.plan_waves(groups, &[id], budget) {
+    let wave = wave?;
+    for mut rows in wave.decode_with(&pool, fetch, &DecodeOptions::default()).await? {
+        let ids = rows.read::<Vec<i64>>(id)?;
+        # let _ = ids;
+    }
+}
+# Ok(()) }
+```
+
+The limits cover compressed fetch bytes and range count after merging nearby
+chunks within each group. Gap bytes count toward both the byte limit and the
+pool. An indivisible group exceeding either limit travels alone. Check
+`wave.is_oversized()` before fetching if the transport has a hard limit.
+`decode_with` reserves the entire wave before I/O and returns an error if
+the pool cannot admit it. Use smaller waves when decode memory is tight.
+
 Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
 Status: pre-release, not yet published to crates.io. The API may change before the first release.
