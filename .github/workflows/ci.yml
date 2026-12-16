@@ -112,23 +112,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: cargo package --list
       - run: "! cargo package --list | grep -E '^(fuzz|tests|examples|\\.github)/'"
-      # Cargo strips Git sources from the normalized manifest. Until #75 lands,
-      # verify the tarball against the same revision used by the checkout.
-      - name: Verify package (pre-release dependency override until #75)
-        run: |
-          python3 - <<'PY'
-          import subprocess
-          import tomllib
-
-          with open("Cargo.toml", "rb") as manifest:
-              dep = tomllib.load(manifest)["dependencies"]["blosc-decode"]
-          args = ["cargo", "package"]
-          if "git" in dep:
-              print("::warning::Testing with the blosc-decode Git pin. Registry release still pending (#75).")
-              for key in ("git", "rev"):
-                  args.extend(["--config", f'patch.crates-io.blosc-decode.{key}="{dep[key]}"'])
-          subprocess.run(args, check=True)
-          PY
+      - run: cargo package
 
   semver:
     name: semver checks
