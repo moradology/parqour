@@ -817,20 +817,23 @@ impl ColumnStats {
         self.nan_count
     }
 
-    fn exact(&self, order: ColumnOrder) -> Option<(&[u8], &[u8])> {
+    fn modern_bounds(&self, order: ColumnOrder) -> Option<(&[u8], &[u8])> {
         match (self.bounds(), order) {
-            (Bounds::Exact { min, max }, ColumnOrder::TypeDefinedOrder) => Some((min, max)),
+            (
+                Bounds::Exact { min, max } | Bounds::Enclosing { min, max },
+                ColumnOrder::TypeDefinedOrder,
+            ) => Some((min, max)),
             _ => None,
         }
     }
 
-    /// Decode signed `i64` bounds (`INT32`, `INT64`, `DATE`, `TIMESTAMP`) when exact bounds and
-    /// `ColumnOrder::TypeDefinedOrder` guarantee valid ordering.
+    /// Decode signed `i64` enclosing bounds (`INT32`, `INT64`, `DATE`, `TIMESTAMP`) when modern
+    /// bounds and `ColumnOrder::TypeDefinedOrder` guarantee valid ordering.
     pub fn min_max_i64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(i64, i64)> {
         if leaf.is_decimal() {
             return None;
         }
-        let (min_b, max_b) = self.exact(order)?;
+        let (min_b, max_b) = self.modern_bounds(order)?;
         let decode = |raw: &[u8]| -> Option<i64> {
             match leaf.physical_type {
                 PhysicalType::Int32 => {
@@ -860,7 +863,7 @@ impl ColumnStats {
     /// Decode finite IEEE-754 `f64` bounds (`FLOAT`, `DOUBLE`) when exact bounds and
     /// `ColumnOrder::TypeDefinedOrder` guarantee valid ordering and neither bound is `NaN`/infinite.
     pub fn min_max_f64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(f64, f64)> {
-        let (min_b, max_b) = self.exact(order)?;
+        let (min_b, max_b) = self.modern_bounds(order)?;
         let decode = |raw: &[u8]| -> Option<f64> {
             match leaf.physical_type {
                 PhysicalType::Float => Some(f32::from_le_bytes(raw.try_into().ok()?) as f64),
@@ -879,7 +882,7 @@ impl ColumnStats {
         if leaf.physical_type != PhysicalType::ByteArray || !leaf.is_string() {
             return None;
         }
-        let (min_b, max_b) = self.exact(order)?;
+        let (min_b, max_b) = self.modern_bounds(order)?;
         let lo = std::str::from_utf8(min_b).ok()?;
         let hi = std::str::from_utf8(max_b).ok()?;
         (lo <= hi).then_some((lo, hi))
@@ -891,7 +894,7 @@ impl ColumnStats {
         if leaf.physical_type != PhysicalType::Boolean {
             return None;
         }
-        let (&[lo], &[hi]) = self.exact(order)? else {
+        let (&[lo], &[hi]) = self.modern_bounds(order)? else {
             return None;
         };
         let (lo, hi) = (lo != 0, hi != 0);

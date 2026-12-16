@@ -122,7 +122,6 @@ fn modern_bounds_preserve_each_optional_exactness_flag() {
                         max: b"z"
                     }
                 );
-                assert_eq!(typed, None);
             } else {
                 assert_eq!(
                     s.bounds(),
@@ -131,8 +130,8 @@ fn modern_bounds_preserve_each_optional_exactness_flag() {
                         max: b"z"
                     }
                 );
-                assert_eq!(typed, Some(("a", "z")));
             }
+            assert_eq!(typed, Some(("a", "z")));
         }
     }
 }
