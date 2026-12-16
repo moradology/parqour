@@ -227,25 +227,67 @@ fn check_wkb_bytes(bytes: &[u8]) {
     // Differential check against `wkb 0.9.3` when both succeed.
     if let (Ok(consumed), Ok(ref_geom)) = (&strict_res, wkb::reader::read_wkb(bytes)) {
         assert_eq!(*consumed, bytes.len());
-        let mut ref_xy = Vec::new();
-        let mut ref_non_finite = false;
-        collect_ref_xy(&ref_geom, &mut ref_xy, &mut ref_non_finite);
-        if !ref_non_finite {
-            assert_eq!(
-                strict_col.xy.len(),
-                ref_xy.len(),
-                "vertex count mismatch vs wkb 0.9.3: ours={} ref={} bytes={bytes:02x?}",
-                strict_col.xy.len(),
-                ref_xy.len()
-            );
-            for (i, (a, b)) in strict_col.xy.iter().zip(&ref_xy).enumerate() {
+        if !ref_has_unsafe_multipoint(&ref_geom) {
+            let mut ref_xy = Vec::new();
+            let mut ref_non_finite = false;
+            collect_ref_xy(&ref_geom, &mut ref_xy, &mut ref_non_finite);
+            if !ref_non_finite {
                 assert_eq!(
-                    [a[0].to_bits(), a[1].to_bits()],
-                    [b[0].to_bits(), b[1].to_bits()],
-                    "vertex {i} mismatch vs wkb 0.9.3"
+                    strict_col.xy.len(),
+                    ref_xy.len(),
+                    "vertex count mismatch vs wkb 0.9.3: ours={} ref={} bytes={bytes:02x?}",
+                    strict_col.xy.len(),
+                    ref_xy.len()
                 );
+                for (i, (a, b)) in strict_col.xy.iter().zip(&ref_xy).enumerate() {
+                    assert_eq!(
+                        [a[0].to_bits(), a[1].to_bits()],
+                        [b[0].to_bits(), b[1].to_bits()],
+                        "vertex {i} mismatch vs wkb 0.9.3"
+                    );
+                }
             }
         }
+    }
+}
+
+/// `wkb 0.9.3`'s `MultiPoint::try_new` computes child offsets assuming every child `Point`
+/// omits an EWKB SRID and matches the parent's byte order, and `MultiPoint::point_unchecked`
+/// panics via `Point::new(...).unwrap()` when a child `Point` sets `0x2000_0000` (SRID)
+/// or disagrees on byte order. Skip the differential check against `wkb 0.9.3` on such inputs.
+fn ref_has_unsafe_multipoint(geom: &wkb::reader::Wkb<'_>) -> bool {
+    match geom.as_type() {
+        GeometryType::MultiPoint(mp) => {
+            let buf = mp.buf();
+            let Some(&parent_order) = buf.first() else {
+                return true;
+            };
+            let parent_be = parent_order == 0;
+            for i in 0..mp.num_points() {
+                let off = mp.point_offset(i as u64) as usize;
+                let Some(&[order, b0, b1, b2, b3]) =
+                    buf.get(off..).and_then(|s| s.first_chunk::<5>())
+                else {
+                    return true;
+                };
+                if order != parent_order {
+                    return true;
+                }
+                let code = if parent_be {
+                    u32::from_be_bytes([b0, b1, b2, b3])
+                } else {
+                    u32::from_le_bytes([b0, b1, b2, b3])
+                };
+                if code & 0x2000_0000 != 0 {
+                    return true;
+                }
+            }
+            false
+        }
+        GeometryType::GeometryCollection(gc) => {
+            gc.geometries().any(|g| ref_has_unsafe_multipoint(g))
+        }
+        _ => false,
     }
 }
 
