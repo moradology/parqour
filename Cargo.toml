@@ -1,6 +1,6 @@
 [package]
 name = "parqour"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -29,7 +29,7 @@ lz4 = ["dep:blosc-decode"]
 geoparquet = ["dep:serde_json"]
 
 [dependencies]
-blosc-decode = { version = "0.1", default-features = false, optional = true }
+blosc-decode = { version = "0.2", default-features = false, optional = true }
 brotli = { version = "9", default-features = false, features = ["std"], optional = true }
 serde_json = { version = "1.0.54", optional = true, features = ["float_roundtrip"] }
 snap = { version = "1", optional = true }
