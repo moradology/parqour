@@ -1053,6 +1053,7 @@ fn repeated_level_structural_validation_and_v1_v2_page_boundaries() {
         DecodedColumn::new(
             TypedValues::ByteArray(ByteArrayBuffer::from_slices(["a"]).unwrap()),
             Levels::Repeated {
+                repeated_def_level: None,
                 max_def: 2,
                 max_rep: 1,
                 rep: vec![0, 1],

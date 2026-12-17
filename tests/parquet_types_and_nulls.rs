@@ -292,6 +292,10 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
         decoded.levels().def_levels(),
         Some(&[1u16, 1, 0, 1, 1, 1][..])
     );
+    let (values, levels) = decoded.clone().into_parts();
+    let rebuilt = parqour::DecodedColumn::new(values, levels).unwrap();
+    assert!(rebuilt.iter_flat_i64().is_err());
+    assert_eq!(rebuilt, decoded);
     let flat_u64 = decoded
         .clone()
         .read::<Vec<Option<u64>>>()
@@ -309,6 +313,29 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
     assert!(rg.read::<Vec<Option<i64>>>(leaf_idx).is_err());
     let mut rg = file.decode_slice(0, &[leaf_idx], &bytes, &opts).unwrap();
     assert_eq!(rg.read::<Vec<Option<u64>>>(leaf_idx).unwrap(), u64_vals);
+}
+
+#[cfg(feature = "snappy")]
+#[test]
+fn double_ignores_stray_unsigned_annotation() {
+    let value = -12.5_f64;
+    let (bytes, _, file) = single_required_int_file(
+        PhysicalType::Double,
+        64,
+        14,
+        value.to_le_bytes().to_vec(),
+        1,
+    );
+    assert!(
+        file.metadata()
+            .leaf_by_path(&["v"])
+            .unwrap()
+            .is_unsigned_int()
+    );
+    let decoded = decode_path(&bytes, 0, &["v"]).unwrap();
+    let (parts, _) = decoded.into_parts();
+    assert_eq!(parts.values, parqour::TypedValues::Double(vec![value]));
+    assert!(!parts.unsigned);
 }
 
 #[cfg(feature = "snappy")]

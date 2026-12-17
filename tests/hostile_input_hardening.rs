@@ -23,6 +23,7 @@ fn map_column(
     DecodedColumn::new(
         TypedValues::ByteArray(parqour::ByteArrayBuffer::from_slices(values).unwrap()),
         Levels::Repeated {
+            repeated_def_level: None,
             max_def: 2,
             max_rep: 1,
             def,
