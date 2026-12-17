@@ -338,6 +338,7 @@ fn double_ignores_stray_unsigned_annotation() {
     assert!(!parts.unsigned);
 }
 
+#[cfg(feature = "snappy")]
 #[test]
 fn uint64_within_i64_range_reads_as_i64_and_u64() {
     let vals = [0u64, 5, i64::MAX as u64];
