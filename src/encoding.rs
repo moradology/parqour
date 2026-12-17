@@ -2844,9 +2844,11 @@ fn decode_delta_binary_packed_into_inner<T>(
     let total_count = r.read_varint_u32()? as usize;
     let first_value = r.read_i64()?;
     let is_int32 = max_bit_width <= 33;
-    if is_int32 && i32::try_from(first_value).is_err() {
+    // DuckDB can write UINT_32 first values as positive i64s. The INT32
+    // output cast and wrapping additions below preserve their low 32 bits.
+    if is_int32 && !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&first_value) {
         return Err(ParquetError::encoding(format!(
-            "DELTA_BINARY_PACKED INT32 first_value {first_value} overflows i32"
+            "DELTA_BINARY_PACKED INT32 first_value {first_value} is outside the signed and unsigned 32-bit ranges"
         )));
     }
     if block_size == 0

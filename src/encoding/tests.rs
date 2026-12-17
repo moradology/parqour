@@ -1793,6 +1793,36 @@ mod page_integrity {
     }
 
     #[test]
+    fn non_utf8_created_by_preserves_rows() {
+        let mut file = single_chunk(
+            &[delta_page(0, b"cat"), delta_page(0, b"dog")],
+            2,
+            Encoding::DeltaByteArray,
+            CompressionCodec::Uncompressed,
+            Some("Xwriter"),
+            false,
+        );
+        let start = file.windows(7).position(|w| w == b"Xwriter").unwrap();
+        file[start] = 0xff;
+        assert_eq!(
+            ParquetFile::from_slice(&file)
+                .unwrap()
+                .metadata()
+                .created_by(),
+            Some("�writer")
+        );
+        assert_eq!(
+            decode_leaves(&file, 0, &[0])
+                .unwrap()
+                .take(0)
+                .unwrap()
+                .into_flat_strings()
+                .unwrap(),
+            [Some("cat".into()), Some("dog".into())]
+        );
+    }
+
+    #[test]
     fn delta_prefix_history_depends_on_footer_writer() {
         for (writer, legacy) in [
             (Some("parquet-mr version 1.7.0 (build test)"), true),

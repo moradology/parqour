@@ -681,8 +681,8 @@ fn delta_trailing_bytes_int32_bounds_and_encoding_stage() {
     .expect_err("DELTA_BYTE_ARRAY trailing bytes must be rejected");
     assert_eq!(err.stage(), Some(Stage::Encoding));
 
-    // 3. INT32 DELTA_BINARY_PACKED rejects overflowing first_value, overflowing min_delta, and bit width > 32.
-    for bad_first in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1] {
+    // 3. Reject first values, minimum deltas and bit widths outside the supported INT32 ranges.
+    for bad_first in [i64::from(u32::MAX) + 1, i64::from(i32::MIN) - 1] {
         let mut raw = vec![0x80, 1, 4, 1];
         encode_zigzag_i64(bad_first, &mut raw);
         let err = decode_page(
@@ -690,6 +690,7 @@ fn delta_trailing_bytes_int32_bounds_and_encoding_stage() {
             &raw,
         )
         .expect_err("overflowing INT32 first_value must fail");
+        assert_eq!(err.kind(), crate::ErrorKind::Corrupt);
         assert_eq!(err.stage(), Some(Stage::Encoding));
     }
 

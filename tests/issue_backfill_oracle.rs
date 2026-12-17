@@ -10,6 +10,7 @@ mod common;
 use common::fixture::{FixtureChunk, FixtureSchema, ParquetFixtureBuilder};
 use common::pages::{
     encode_rle_bits, encode_uleb128, encode_v1_def_levels, encode_zigzag_i64, wrap_data_page_v1,
+    wrap_data_page_v2,
 };
 use common::thrift::{CompactType, CompactWriter};
 use parqour::{CompressionCodec, Encoding, PhysicalType, Repetition, Stage};
@@ -267,13 +268,46 @@ fn issue_99_all_null_page_validation_and_rle_value_bit_width() {
 }
 
 #[test]
+fn issue_144_v2_delta_int32_signed_and_unsigned_first_values() {
+    for (first, expected) in [
+        (i64::from(i32::MIN), i32::MIN),
+        (1 << 31, i32::MIN),
+        (3_000_000_000, -1_294_967_296),
+        (i64::from(u32::MAX), -1),
+    ] {
+        let mut raw = vec![0x80, 1, 4, 3];
+        encode_zigzag_i64(first, &mut raw);
+        encode_zigzag_i64(1, &mut raw);
+        raw.extend_from_slice(&[0; 4]); // Two +1 deltas, including UINT32_MAX -> 0.
+        let encoding = Encoding::DeltaBinaryPacked;
+        let page = wrap_data_page_v2(3, 0, 3, encoding, &[], &raw, raw.len(), false);
+        let file = single_col_file(
+            PhysicalType::Int32,
+            Repetition::Required,
+            CompressionCodec::Uncompressed,
+            encoding,
+            &page,
+            page.len(),
+            3,
+            3,
+        );
+        let col = common::decode_path(&file, 0, &["x"]).unwrap();
+        assert_eq!(
+            col.into_flat_i32().unwrap(),
+            [Some(expected), Some(expected + 1), Some(expected + 2)],
+            "first = {first}"
+        );
+    }
+}
+
+#[test]
 fn issue_100_delta_binary_packed_int32_overflow_and_error_stage() {
-    // Part 1: INT32 DELTA_BINARY_PACKED with out-of-range i64 first_value (i32::MAX + 1).
+    // Part 1: INT32 DELTA_BINARY_PACKED with out-of-range i64 first_value (u32::MAX + 1).
     let mut payload = Vec::new();
     encode_uleb128(128, &mut payload); // block_size
     encode_uleb128(4, &mut payload); // miniblocks_per_block
     encode_uleb128(1, &mut payload); // total_value_count
-    encode_zigzag_i64(i64::from(i32::MAX) + 1, &mut payload); // overflows i32!
+    encode_zigzag_i64(i64::from(u32::MAX) + 1, &mut payload);
 
     let (page, uncomp, _) =
         wrap_data_page_v1(payload.len(), &payload, 1, Encoding::DeltaBinaryPacked);
@@ -288,7 +322,7 @@ fn issue_100_delta_binary_packed_int32_overflow_and_error_stage() {
         1,
     );
     common::decode_path(&file, 0, &["x"])
-        .expect_err("INT32 DELTA_BINARY_PACKED with first_value > i32::MAX must be rejected");
+        .expect_err("INT32 DELTA_BINARY_PACKED with first_value > u32::MAX must be rejected");
 
     // Part 2: Truncated DELTA_BINARY_PACKED header must report Stage::Encoding, not Stage::Footer.
     let trunc = [0x80u8];
