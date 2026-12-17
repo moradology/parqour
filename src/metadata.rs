@@ -1168,7 +1168,7 @@ pub struct FileMetaData {
 }
 
 impl FileMetaData {
-    /// Writer identification string from the footer.
+    /// Writer identification string from the footer, with invalid UTF-8 replaced by U+FFFD.
     #[inline]
     pub fn created_by(&self) -> Option<&str> {
         self.created_by.as_deref()
@@ -1442,7 +1442,9 @@ pub(crate) fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetE
                     kv_raw.push((k, v));
                 }
             }
-            (6, CompactType::Binary) => created_by = Some(r.read_string()?),
+            (6, CompactType::Binary) => {
+                created_by = Some(String::from_utf8_lossy(r.read_binary()?).into_owned())
+            }
             (7, CompactType::List) => {
                 if seen_column_orders {
                     return Err(ParquetError::footer(
