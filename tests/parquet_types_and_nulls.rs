@@ -317,6 +317,28 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
 
 #[cfg(feature = "snappy")]
 #[test]
+fn double_ignores_stray_unsigned_annotation() {
+    let value = -12.5_f64;
+    let (bytes, _, file) = single_required_int_file(
+        PhysicalType::Double,
+        64,
+        14,
+        value.to_le_bytes().to_vec(),
+        1,
+    );
+    assert!(
+        file.metadata()
+            .leaf_by_path(&["v"])
+            .unwrap()
+            .is_unsigned_int()
+    );
+    let decoded = decode_path(&bytes, 0, &["v"]).unwrap();
+    let (parts, _) = decoded.into_parts();
+    assert_eq!(parts.values, parqour::TypedValues::Double(vec![value]));
+    assert!(!parts.unsigned);
+}
+
+#[test]
 fn uint64_within_i64_range_reads_as_i64_and_u64() {
     let vals = [0u64, 5, i64::MAX as u64];
     let (bytes, leaf_idx, file) = single_required_int_file(

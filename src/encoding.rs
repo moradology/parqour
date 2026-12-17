@@ -939,6 +939,27 @@ pub struct ColumnValues {
     pub unsigned: bool,
 }
 
+impl ColumnValues {
+    /// Interpret INT32 or INT64 bits as unsigned. Other physical types return an error.
+    pub fn unsigned(values: TypedValues) -> Result<Self, ParquetError> {
+        let column = Self {
+            values,
+            unsigned: true,
+        };
+        column.validate()?;
+        Ok(column)
+    }
+
+    fn validate(&self) -> Result<(), ParquetError> {
+        if self.unsigned && !matches!(self.values, TypedValues::Int32(_) | TypedValues::Int64(_)) {
+            return Err(bad_input(
+                "unsigned annotation requires INT32 or INT64".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl From<TypedValues> for ColumnValues {
     fn from(values: TypedValues) -> Self {
         Self {
@@ -1287,12 +1308,9 @@ impl DecodedColumn {
         levels: Levels,
         counted: Option<usize>,
     ) -> Result<Self, ParquetError> {
-        let ColumnValues { values, unsigned } = values.into();
-        if unsigned && !matches!(values, TypedValues::Int32(_) | TypedValues::Int64(_)) {
-            return Err(bad_input(
-                "unsigned annotation requires INT32 or INT64".into(),
-            ));
-        }
+        let values = values.into();
+        values.validate()?;
+        let ColumnValues { values, unsigned } = values;
         let defined = match &levels {
             Levels::Required => values.len(),
             Levels::Optional { max_def, def } => {
@@ -2002,7 +2020,11 @@ pub(crate) fn decode_column_chunk(
     let levels = Levels::for_leaf(leaf, def_levels, rep_levels);
     let values = ColumnValues {
         values,
-        unsigned: leaf.is_unsigned_int(),
+        unsigned: leaf.is_unsigned_int()
+            && matches!(
+                leaf.physical_type,
+                PhysicalType::Int32 | PhysicalType::Int64
+            ),
     };
     DecodedColumn::assemble(values, levels, Some(defined)).map_err(|e| match e {
         ParquetError::InvalidInput(msg) => ParquetError::encoding(msg),

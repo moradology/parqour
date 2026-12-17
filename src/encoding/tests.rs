@@ -1004,12 +1004,26 @@ fn repeated_threshold_must_match_depth_and_continuations() {
 
 #[test]
 fn unsigned_annotation_requires_integer_values() {
-    let values = ColumnValues {
-        values: TypedValues::Boolean(vec![true]),
-        unsigned: true,
-    };
-    let err = DecodedColumn::new(values, Levels::Required).unwrap_err();
-    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    for values in [
+        TypedValues::Boolean(vec![true]),
+        TypedValues::Double(vec![1.5]),
+        TypedValues::ByteArray(ByteArrayBuffer::default()),
+    ] {
+        let err = ColumnValues::unsigned(values.clone()).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+        let err = DecodedColumn::new(
+            ColumnValues {
+                values,
+                unsigned: true,
+            },
+            Levels::Required,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    }
+    for values in [TypedValues::Int32(vec![-1]), TypedValues::Int64(vec![-1])] {
+        assert!(ColumnValues::unsigned(values).unwrap().unsigned);
+    }
 }
 
 #[test]
