@@ -43,13 +43,39 @@ pub struct RowGroupWave<'f> {
 
 impl ParquetFile {
     /// Greedily batch [`Self::plan`] results for a selection such as
-    /// `spatial.intersecting_row_groups(query)`. Preserves order and duplicates.
+    /// `spatial.candidate_row_groups(query)`. Preserves order and duplicates.
     ///
     /// Holds at most one additional plan ahead of the returned wave. An invalid
     /// plan terminates iteration with an error after any preceding valid wave.
     /// Empty selections yield nothing. Groups with no bytes are emitted alone
     /// and require no fetch. Consume one wave at a time to bound in-flight I/O.
     /// Decode memory is independently limited by the pool in [`RowGroupWave::decode_with`].
+    ///
+    /// Process and drop each wave before advancing to keep one wave in flight.
+    ///
+    /// ```rust,no_run
+    /// # use parqour::{BoundedPool, DecodeOptions, ParquetFile};
+    /// # async fn fetch(_: Vec<std::ops::Range<u64>>) -> std::io::Result<Vec<Vec<u8>>> { todo!() }
+    /// # async fn run(file: ParquetFile, groups: Vec<usize>, id: usize, pool: BoundedPool) -> Result<(), Box<dyn std::error::Error>> {
+    /// use parqour::WaveBudget;
+    ///
+    /// let budget = WaveBudget::new(4 << 20, 16).with_max_gap_bytes(1024);
+    /// for wave in file.plan_waves(groups, &[id], budget) {
+    ///     let wave = wave?;
+    ///     for mut rows in wave.decode_with(&pool, fetch, &DecodeOptions::default()).await? {
+    ///         let ids = rows.read::<Vec<i64>>(id)?;
+    ///         # let _ = ids;
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The limits cover compressed fetch bytes and range count after merging nearby
+    /// chunks within each group. Gap bytes count toward both the byte limit and the
+    /// pool. An indivisible group exceeding either limit travels alone. Check
+    /// `wave.is_oversized()` before fetching if the transport has a hard limit.
+    /// `decode_with` reserves the entire wave before I/O and returns an error if
+    /// the pool cannot admit it. Use smaller waves when decode memory is tight.
     pub fn plan_waves<'f>(
         &'f self,
         row_groups: impl IntoIterator<Item = usize>,

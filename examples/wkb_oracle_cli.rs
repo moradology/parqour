@@ -3,6 +3,9 @@
 #[path = "../tests/oracle/wkb_corpus.rs"]
 mod corpus;
 
+#[path = "../src/test_support/encode.rs"]
+mod encode;
+use encode::*;
 use parqour::wkb::*;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};

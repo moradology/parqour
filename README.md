@@ -1,8 +1,6 @@
 # `parqour`
 
-**Zero Arrow. Typed `Vec`s. Memory admitted before decode. CRS-aware GeoParquet pruning.**
-
-`parqour` is a small, pure-Rust, sans-IO Parquet reader. It does not depend on `arrow`, `parquet`, or `thrift`: columns decode straight into plain `Vec<i64>`, `Vec<f64>`, `Vec<Option<_>>`, and friends. Every read follows `plan → admit → decode`, so memory is reserved against a pool *before* any bytes are fetched or allocated, and GeoParquet row groups are pruned by bbox with the file's CRS taken into account.
+`parqour` is a pure-Rust Parquet reader with no Arrow, Parquet crate, or Thrift dependency. Read flat columns into typed vectors, or supply a range fetcher to load only the columns and row groups you need. GeoParquet pruning accounts for the geometry column’s coordinate reference system.
 
 ### In memory
 
@@ -13,74 +11,40 @@ let bytes = std::fs::read("example.parquet")?;
 let file = ParquetFile::from_slice(&bytes)?;
 let id = file.leaf_index(&["id"])?;
 let mut rows = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
-let ids: Vec<i64> = rows.read::<Vec<i64>>(id)?;
+let ids = rows.read::<Vec<i64>>(id)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
+Use `rows.read::<Vec<Option<String>>>(name)?` to keep nulls. A plain `Vec<String>` reports the first unexpected null row. For pruning, `file.min_max::<i64>(0, id)` returns bounds when the schema and column order support them.
+
 ### Ranged GeoParquet, bbox-pruned
 
-Bring any transport: `fetch` takes the byte ranges parqour needs and returns the bytes (this shape matches `object_store`'s `get_ranges`). Only row groups that can intersect the bbox are planned, admitted, and fetched.
+Supply the file length, a suffix of up to `ParquetFile::TAIL_HINT` bytes, and an async `fetch` function that returns one buffer per requested range in order. The reader requests more footer bytes only if needed. The pool limits decode memory before each column fetch.
 
 ```rust,no_run
 use parqour::geoparquet::GeoParquetSpatialIndex;
 use parqour::{BoundedPool, DecodeOptions, ParquetFile};
-use std::ops::Range;
-
-async fn fetch(ranges: Vec<Range<u64>>) -> Result<Vec<Vec<u8>>, std::io::Error> {
-    // Issue HTTP range requests / object-store `get_ranges` here.
-    # let _ = ranges; Ok(Vec::new())
-}
-
+# async fn fetch(_: Vec<std::ops::Range<u64>>) -> std::io::Result<Vec<Vec<u8>>> { todo!() }
 # async fn run(tail: Vec<u8>, len: u64) -> Result<(), Box<dyn std::error::Error>> {
-// `tail` holds the last `ParquetFile::TAIL_HINT` bytes; a short tail triggers one footer fetch.
 let file = ParquetFile::open_with(&tail, len, fetch).await?;
 let spatial = GeoParquetSpatialIndex::from_meta(file.metadata())?;
 let id = file.leaf_index(&["id"])?;
 let pool = BoundedPool::new(64 << 20);
 
-for rg in spatial.intersecting_row_groups([-10.0, 40.0, 10.0, 60.0]) {
-    let admitted = file.plan(rg, &[id])?.admit(&pool)?; // fails before any fetch if over budget
+for rg in spatial.candidate_row_groups([-10.0, 40.0, 10.0, 60.0]) {
+    let admitted = file.plan(rg, &[id])?.admit(&pool)?;
     let mut rows = admitted.decode_with(fetch, &DecodeOptions::default()).await?;
     let ids = rows.read::<Vec<i64>>(id)?;
-    # let _ = ids;
+    println!("group {rg} has {} candidate IDs", ids.len());
 }
 # Ok(()) }
 ```
 
-### Bounded multi-group fetches
-
-For wide queries, replace the loop above with one fetch per wave. The iterator
-accepts any sequence of row group indices and preserves its order. Process and
-drop each wave before advancing to keep only one wave in flight.
-
-```rust,no_run
-# use parqour::{BoundedPool, DecodeOptions, ParquetFile, geoparquet::GeoParquetSpatialIndex};
-# async fn fetch(_: Vec<std::ops::Range<u64>>) -> std::io::Result<Vec<Vec<u8>>> { todo!() }
-# async fn run(file: ParquetFile, spatial: GeoParquetSpatialIndex, id: usize, pool: BoundedPool) -> Result<(), Box<dyn std::error::Error>> {
-use parqour::WaveBudget;
-
-let groups = spatial.intersecting_row_groups([-10.0, 40.0, 10.0, 60.0]);
-let budget = WaveBudget::new(4 << 20, 16).with_max_gap_bytes(1024);
-for wave in file.plan_waves(groups, &[id], budget) {
-    let wave = wave?;
-    for mut rows in wave.decode_with(&pool, fetch, &DecodeOptions::default()).await? {
-        let ids = rows.read::<Vec<i64>>(id)?;
-        # let _ = ids;
-    }
-}
-# Ok(()) }
-```
-
-The limits cover compressed fetch bytes and range count after merging nearby
-chunks within each group. Gap bytes count toward both the byte limit and the
-pool. An indivisible group exceeding either limit travels alone. Check
-`wave.is_oversized()` before fetching if the transport has a hard limit.
-`decode_with` reserves the entire wave before I/O and returns an error if
-the pool cannot admit it. Use smaller waves when decode memory is tight.
+Groups with unknown bounds stay in the result. For exact matches, also fetch the geometry column and filter individual rows. To batch multiple groups into one request, pass the candidates to `file.plan_waves` with a `WaveBudget`.
 
 Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-Status: pre-release, not yet published to crates.io. The API may change before the first release.
+Version 0.2 replaces the `into_flat_*` conversions with typed reads. Use `decode_slice` for complete file buffers on both `ParquetFile` and `AdmittedRowGroup`. The per-column byte limit defaults to 512 MiB.
 
 ## Why
 
@@ -117,7 +81,7 @@ LZO is opt-in. The other features are enabled by default and can be disabled wit
 | Nesting | Optional/required leaves, `STRUCT`, `MAP`, repeated leaves | Full Dremel record assembly into row objects |
 | Encryption | — | Parquet modular encryption |
 
-The reader exposes legacy `INT96` values in wire order. Use `DecodedColumn::into_flat_int96` to preserve null positions and `int96_to_unix_nanos` for checked timestamp conversion.
+The reader exposes legacy `INT96` values in wire order. Use `rows.read::<Vec<Option<[u8; 12]>>>(leaf)` to preserve null positions and `int96_to_unix_nanos` for checked timestamp conversion.
 
 ## Verification
 

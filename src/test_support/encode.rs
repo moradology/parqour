@@ -1,4 +1,5 @@
-use super::{MAX_WKB_DEPTH, WkbCoord, WkbDims, WkbKind};
+#![allow(dead_code)]
+use parqour::wkb::{MAX_WKB_DEPTH, WkbCoord, WkbDims, WkbKind};
 
 /// Append an ISO little-endian WKB `Point` (`wkbType = 1`) into `out`.
 pub fn encode_wkb_point_into(x: f64, y: f64, out: &mut Vec<u8>) {
@@ -106,8 +107,8 @@ where
 
 /// Append an axis-aligned bounding box as a CCW WKB `Polygon` into `out`.
 ///
-/// Accepts either a typed [`crate::Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
-pub fn encode_wkb_bbox_polygon_into(bbox: impl Into<crate::Bbox2D>, out: &mut Vec<u8>) {
+/// Accepts either a typed [`parqour::Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
+pub fn encode_wkb_bbox_polygon_into(bbox: impl Into<parqour::Bbox2D>, out: &mut Vec<u8>) {
     let [xmin, ymin, xmax, ymax] = bbox.into().to_xy_array();
     let ring = [
         [xmin, ymin],
@@ -121,8 +122,8 @@ pub fn encode_wkb_bbox_polygon_into(bbox: impl Into<crate::Bbox2D>, out: &mut Ve
 
 /// Encode an axis-aligned bounding box as a CCW WKB `Polygon`.
 ///
-/// Accepts either a typed [`crate::Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
-pub fn encode_wkb_bbox_polygon(bbox: impl Into<crate::Bbox2D>) -> Vec<u8> {
+/// Accepts either a typed [`parqour::Bbox2D`] or `[xmin, ymin, xmax, ymax]`.
+pub fn encode_wkb_bbox_polygon(bbox: impl Into<parqour::Bbox2D>) -> Vec<u8> {
     let mut out = Vec::with_capacity(9 + 4 + 5 * 16);
     encode_wkb_bbox_polygon_into(bbox, &mut out);
     out
@@ -233,8 +234,8 @@ impl Encoder<'_> {
     fn header(&mut self, kind: WkbKind, srid: Option<u32>) -> Result<(), WkbEncodeError> {
         let code = if self.ewkb {
             kind as u32
-                | (u32::from(self.dims.has_z()) << 31)
-                | (u32::from(self.dims.has_m()) << 30)
+                | (u32::from(matches!(self.dims, WkbDims::Xyz | WkbDims::Xyzm)) << 31)
+                | (u32::from(matches!(self.dims, WkbDims::Xym | WkbDims::Xyzm)) << 30)
                 | (u32::from(srid.is_some()) << 29)
         } else {
             kind.iso_type_code(self.dims)
@@ -245,6 +246,14 @@ impl Encoder<'_> {
             self.bytes(&id.to_le_bytes())?;
         }
         Ok(())
+    }
+
+    fn stride(&self) -> usize {
+        match self.dims {
+            WkbDims::Xy => 16,
+            WkbDims::Xyz | WkbDims::Xym => 24,
+            WkbDims::Xyzm => 32,
+        }
     }
 
     fn coord(&mut self, c: WkbCoord) -> Result<(), WkbEncodeError> {
@@ -259,15 +268,21 @@ impl Encoder<'_> {
                 out.extend_from_slice(&m.to_le_bytes());
             }
         } else {
-            if self.dims.has_z() != c.z.is_some() || self.dims.has_m() != c.m.is_some() {
+            if matches!(self.dims, WkbDims::Xyz | WkbDims::Xyzm) != c.z.is_some()
+                || matches!(self.dims, WkbDims::Xym | WkbDims::Xyzm) != c.m.is_some()
+            {
                 return Err(WkbEncodeError::DimensionMismatch);
             }
-            if !c.finite() {
+            if !c.x.is_finite()
+                || !c.y.is_finite()
+                || c.z.is_some_and(|v| !v.is_finite())
+                || c.m.is_some_and(|v| !v.is_finite())
+            {
                 return Err(WkbEncodeError::NonFinite);
             }
             self.size = self
                 .size
-                .checked_add(self.dims.stride())
+                .checked_add(self.stride())
                 .ok_or(WkbEncodeError::Overflow)?;
         }
         Ok(())
@@ -277,7 +292,7 @@ impl Encoder<'_> {
         if let Some(c) = point {
             self.coord(c)
         } else {
-            for _ in 0..self.dims.stride() / 8 {
+            for _ in 0..self.stride() / 8 {
                 self.bytes(&f64::NAN.to_le_bytes())?;
             }
             Ok(())

@@ -293,7 +293,7 @@ fn issue_144_v2_delta_int32_signed_and_unsigned_first_values() {
         );
         let col = common::decode_path(&file, 0, &["x"]).unwrap();
         assert_eq!(
-            col.into_flat_i32().unwrap(),
+            col.read::<Vec<Option<i32>>>().unwrap(),
             [Some(expected), Some(expected + 1), Some(expected + 2)],
             "first = {first}"
         );

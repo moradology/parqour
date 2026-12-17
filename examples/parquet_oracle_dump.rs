@@ -57,7 +57,7 @@ fn dump_leaf(file: &ParquetFile, bytes: &[u8], rg: usize, leaf: &LeafColumn) -> 
         let plan = file.plan(rg, &[index]).map_err(|e| ("plan", e))?;
         let admitted = plan.admit(&Unbounded).map_err(|e| ("admit", e))?;
         let group = admitted
-            .decode_file_bytes(bytes, &DecodeOptions::default())
+            .decode_slice(bytes, &DecodeOptions::default())
             .map_err(|e| ("decode", e))?;
         let col = group.column(index).ok_or_else(|| {
             (

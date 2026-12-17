@@ -36,7 +36,7 @@ pub fn decode_leaves(
     let file = ParquetFile::from_slice(bytes)?;
     file.plan(row_group, leaves)?
         .admit(&Unbounded)?
-        .decode_file_bytes(bytes, &DecodeOptions::default())
+        .decode_slice(bytes, &DecodeOptions::default())
 }
 
 /// Decode the column at `path` of `row_group` from complete file bytes.

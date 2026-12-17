@@ -71,7 +71,7 @@ impl fmt::Display for Unsupported {
     }
 }
 
-/// Errors returned by Parquet parsing, decoding and writing.
+/// Errors returned by Parquet parsing and decoding.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParquetError {

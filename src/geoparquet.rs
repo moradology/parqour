@@ -8,10 +8,8 @@
 //! let file = ParquetFile::from_slice(&bytes)?;
 //! let index = GeoParquetSpatialIndex::from_meta(file.metadata())?;
 //! let query = Bbox2D::new(-123.0, 37.0, -122.0, 38.0);
-//! for rg in 0..file.num_row_groups() {
-//!     if !index.can_prune_row_group(rg, query) {
-//!         println!("row group {rg} may intersect query");
-//!     }
+//! for rg in index.candidate_row_groups(query) {
+//!     println!("row group {rg} may intersect query");
 //! }
 //! # Ok::<(), parqour::ParquetError>(())
 //! ```
@@ -1653,13 +1651,13 @@ impl GeoParquetSpatialIndex {
     /// let bytes = std::fs::read("example.parquet").unwrap();
     /// let file = ParquetFile::from_slice(&bytes)?;
     /// let index = GeoParquetSpatialIndex::from_meta(file.metadata())?;
-    /// for rg in index.intersecting_row_groups([-10.0, 40.0, 10.0, 60.0]) {
+    /// for rg in index.candidate_row_groups([-10.0, 40.0, 10.0, 60.0]) {
     ///     // plan and decode only `rg`
     ///     # let _ = rg;
     /// }
     /// # Ok::<(), parqour::ParquetError>(())
     /// ```
-    pub fn intersecting_row_groups(&self, query: impl Into<Bbox2D>) -> Vec<usize> {
+    pub fn candidate_row_groups(&self, query: impl Into<Bbox2D>) -> Vec<usize> {
         let query = query.into();
         (0..self.rg_bounds.len())
             .filter(|&rg| !self.can_prune_row_group(rg, query))

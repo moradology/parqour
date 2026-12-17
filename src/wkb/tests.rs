@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::writer::encode::*;
 
 #[derive(Default)]
 struct Counter {

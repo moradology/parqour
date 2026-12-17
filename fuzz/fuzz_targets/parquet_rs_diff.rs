@@ -52,7 +52,7 @@ struct DiffInput {
     dict_enabled: bool,
     small_pages: bool,
     enc_sel: u8,
-    rg_size: u8,
+    _rg_size: u8,
     i32s: Vec<i32>,
     opt_i64s: Vec<Option<i64>>,
     opt_f64s: Vec<Option<f64>>,
@@ -263,18 +263,18 @@ fn run_direction_a(inp: &DiffInput) {
         assert_decoded_invariants(&pf.metadata().leaves()[leaf_idx], &col, n as u64);
         match leaf_idx {
             0 => assert_eq!(
-                col.into_flat_i32().unwrap(),
+                col.read::<Vec<Option<i32>>>().unwrap(),
                 req_i32.iter().copied().map(Some).collect::<Vec<_>>()
             ),
-            1 => assert_eq!(col.into_flat_i64().unwrap(), opt_i64),
+            1 => assert_eq!(col.read::<Vec<Option<i64>>>().unwrap(), opt_i64),
             2 => {
-                let got = col.into_flat_f64().unwrap();
+                let got = col.read::<Vec<Option<f64>>>().unwrap();
                 assert_eq!(got.len(), opt_f64.len());
                 for (a, b) in got.iter().zip(&opt_f64) {
                     assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits));
                 }
             }
-            3 => assert_eq!(col.into_flat_bool().unwrap(), opt_bool),
+            3 => assert_eq!(col.read::<Vec<Option<bool>>>().unwrap(), opt_bool),
             4 => {
                 let got: Vec<Option<Vec<u8>>> = col
                     .iter_flat_bytes()

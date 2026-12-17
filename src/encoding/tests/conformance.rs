@@ -70,7 +70,10 @@ fn byte_stream_split_fixed_widths_and_column_budget() {
             Some((0..width as u8).collect()),
             Some((100..100 + width as u8).collect()),
         ];
-        assert_eq!(decode(cap).unwrap().into_flat_bytes().unwrap(), expected);
+        assert_eq!(
+            decode(cap).unwrap().read::<Vec<Option<Vec<u8>>>>().unwrap(),
+            expected
+        );
         assert!(matches!(decode(cap - 1), Err(ParquetError::Memory(_))));
     }
 }
@@ -85,7 +88,7 @@ fn byte_stream_split_checks_exact_length_and_type_even_when_all_null() {
     assert_eq!(
         decode_page(spec, &[&levels[..], &(-17i32).to_le_bytes()].concat())
             .unwrap()
-            .into_flat_i64()
+            .read::<Vec<Option<i64>>>()
             .unwrap(),
         [Some(-17), None]
     );
@@ -96,7 +99,7 @@ fn byte_stream_split_checks_exact_length_and_type_even_when_all_null() {
     assert_eq!(
         decode_page(spec, &all_null)
             .unwrap()
-            .into_flat_i64()
+            .read::<Vec<Option<i64>>>()
             .unwrap(),
         [None; 2]
     );
@@ -169,7 +172,7 @@ fn decode_v2(
 fn v2_empty_streams_and_header_counts() {
     for flag in [None, Some(true), Some(false)] {
         let col = decode_v2(CompressionCodec::Snappy, flag, &[], 0, 1, 1).unwrap();
-        assert_eq!(col.into_flat_i64().unwrap(), [None]);
+        assert_eq!(col.read::<Vec<Option<i64>>>().unwrap(), [None]);
     }
     let col = decode_v2(
         CompressionCodec::Snappy,
@@ -180,7 +183,7 @@ fn v2_empty_streams_and_header_counts() {
         1,
     )
     .unwrap();
-    assert_eq!(col.into_flat_i64().unwrap(), [Some(42)]);
+    assert_eq!(col.read::<Vec<Option<i64>>>().unwrap(), [Some(42)]);
     for (nulls, rows) in [(2, 1), (-1, 1), (1, -1), (1, 2)] {
         assert!(matches!(
             decode_v2(CompressionCodec::Uncompressed, None, &[], 0, nulls, rows),
@@ -250,7 +253,10 @@ fn v2_counts_are_advisory_and_pages_may_split_rows() {
         let page = build_v2_page(2, nulls, rows, &[], &[], &two_vals);
         let col = decode_with_cap(&req_leaf, &req_cm, &page, usize::MAX)
             .unwrap_or_else(|e| panic!("required page nulls={nulls}, rows={rows}: {e}"));
-        assert_eq!(col.into_flat_i64().unwrap(), [Some(10), Some(20)]);
+        assert_eq!(
+            col.read::<Vec<Option<i64>>>().unwrap(),
+            [Some(10), Some(20)]
+        );
     }
     for (nulls, rows) in [(3, 2), (0, 3)] {
         let bad = build_v2_page(2, nulls, rows, &[], &[], &two_vals);
@@ -269,7 +275,7 @@ fn v2_counts_are_advisory_and_pages_may_split_rows() {
     for (nulls, rows) in [(1, 2), (0, 2), (2, 2), (1, 1)] {
         let page = build_v2_page(2, nulls, rows, &[], &def_1_0, &i32s(&[10]));
         let col = decode_with_cap(&opt_leaf, &opt_cm, &page, usize::MAX).unwrap();
-        assert_eq!(col.into_flat_i64().unwrap(), [Some(10), None]);
+        assert_eq!(col.read::<Vec<Option<i64>>>().unwrap(), [Some(10), None]);
     }
     // Declared counts never stand in for missing payload: a page with two defined slots and
     // one value is still truncated even if the header claims one null.
@@ -344,7 +350,7 @@ fn v2_counts_are_advisory_and_pages_may_split_rows() {
     assert_eq!(
         decode_with_cap(&req_leaf, &req_cm, &zero_then_two, usize::MAX)
             .unwrap()
-            .into_flat_i64()
+            .read::<Vec<Option<i64>>>()
             .unwrap(),
         [Some(10), Some(20)]
     );
@@ -378,7 +384,13 @@ fn v2_empty_zstd_frame_and_truncated_streams() {
         ruzstd::encoding::compress_to_vec(&[][..], ruzstd::encoding::CompressionLevel::Fastest);
     for flag in [None, Some(true)] {
         let decode = |bytes: &[u8], len| decode_v2(CompressionCodec::Zstd, flag, bytes, len, 1, 1);
-        assert_eq!(decode(&frame, 0).unwrap().into_flat_i64().unwrap(), [None]);
+        assert_eq!(
+            decode(&frame, 0)
+                .unwrap()
+                .read::<Vec<Option<i64>>>()
+                .unwrap(),
+            [None]
+        );
         assert!(decode(&frame[..3], 0).is_err());
         assert!(decode(&frame, 4).is_err());
         assert!(decode(&[], 4).is_err());
@@ -461,7 +473,7 @@ fn int96_nullable_dictionary_to_plain_fallback() {
         );
         let col = decode_leaves(&file, 0, &[0]).unwrap().take(0).unwrap();
         assert_eq!(
-            col.into_flat_int96().unwrap(),
+            col.read::<Vec<Option<[u8; 12]>>>().unwrap(),
             [Some(early), Some(early), Some(far), None]
         );
     }
@@ -514,7 +526,10 @@ fn delta_array_type_and_reconstructed_width() {
     ];
     raw.extend(b"abcd");
     assert_eq!(
-        decode_page(spec, &raw).unwrap().into_flat_bytes().unwrap(),
+        decode_page(spec, &raw)
+            .unwrap()
+            .read::<Vec<Option<Vec<u8>>>>()
+            .unwrap(),
         [Some(b"abc".to_vec()), Some(b"abd".to_vec())]
     );
     raw[5] = 2; // Only the second reconstructed entry now has the wrong length.
@@ -706,7 +721,7 @@ fn delta_trailing_bytes_int32_bounds_and_encoding_stage() {
     )
     .unwrap();
     assert_eq!(
-        col.into_flat_i32().unwrap(),
+        col.read::<Vec<Option<i32>>>().unwrap(),
         [Some(i32::MAX), Some(i32::MIN)]
     );
 
@@ -742,7 +757,7 @@ fn delta_trailing_bytes_int32_bounds_and_encoding_stage() {
         &bw32,
     )
     .unwrap();
-    assert_eq!(col.into_flat_i32().unwrap(), [Some(0), Some(7)]);
+    assert_eq!(col.read::<Vec<Option<i32>>>().unwrap(), [Some(0), Some(7)]);
 
     // 4. Truncated DELTA header and miniblock report Stage::Encoding (not Stage::Footer).
     for trunc in [&[0x80u8][..], &[0x80, 1, 4, 2, 0, 0, 8, 0, 0, 0][..]] {
@@ -1068,13 +1083,13 @@ fn repeated_level_structural_validation_and_v1_v2_page_boundaries() {
 fn plain_data_pages_must_consume_their_whole_payload() {
     let int32 = spec(1, PhysicalType::Int32, Encoding::Plain);
     let col = decode_page(int32, &5i32.to_le_bytes()).unwrap();
-    assert_eq!(col.into_flat_i64().unwrap(), [Some(5)]);
+    assert_eq!(col.read::<Vec<Option<i64>>>().unwrap(), [Some(5)]);
     // Nullable PLAIN data pages may carry trailing padding bytes (e.g. fastparquet writes
     // full-length buffers including null slots), so data-page trailing bytes are tolerated.
     for extra in [&6i32.to_le_bytes()[..], &[0]] {
         let payload = [&5i32.to_le_bytes()[..], extra].concat();
         let col = decode_page(int32, &payload).unwrap();
-        assert_eq!(col.into_flat_i64().unwrap(), [Some(5)]);
+        assert_eq!(col.read::<Vec<Option<i64>>>().unwrap(), [Some(5)]);
     }
 
     // Booleans occupy whole bytes: 3 values in 1 byte (with 5 padding bits) is exact.
@@ -1103,14 +1118,14 @@ fn plain_data_pages_must_consume_their_whole_payload() {
     assert_eq!(
         decode_page(optional, &payload)
             .unwrap()
-            .into_flat_i64()
+            .read::<Vec<Option<i64>>>()
             .unwrap(),
         [Some(9), None]
     );
     assert_eq!(
         decode_page(optional, &[&payload[..], &[0; 4]].concat())
             .unwrap()
-            .into_flat_i64()
+            .read::<Vec<Option<i64>>>()
             .unwrap(),
         [Some(9), None]
     );
@@ -1152,7 +1167,7 @@ fn plain_dictionary_pages_must_consume_their_whole_payload() {
         decode_leaves(&b.finish().0, 0, &[0]).map(|mut c| c.take(0).unwrap())
     };
     let col = make(PhysicalType::Int32, &7i32.to_le_bytes(), 1).unwrap();
-    assert_eq!(col.into_flat_i64().unwrap(), [Some(7)]);
+    assert_eq!(col.read::<Vec<Option<i64>>>().unwrap(), [Some(7)]);
     let surplus = [7i32.to_le_bytes(), 8i32.to_le_bytes()].concat();
     let err = make(PhysicalType::Int32, &surplus, 1).unwrap_err();
     assert!(err.to_string().contains("unused trailing bytes"), "{err}");

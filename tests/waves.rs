@@ -246,7 +246,7 @@ fn spatial_selection_batches_four_or_eight_groups_per_fetch() {
     .unwrap();
     let file = ParquetFile::from_slice(&bytes).unwrap();
     let index = parqour::geoparquet::GeoParquetSpatialIndex::from_meta(file.metadata()).unwrap();
-    let selected = index.intersecting_row_groups([8., -1., 55., 1.]);
+    let selected = index.candidate_row_groups([8., -1., 55., 1.]);
     assert_eq!(selected, (8..56).collect::<Vec<_>>());
     let size = file.plan(8, &[0]).unwrap().ranges().next().unwrap().len();
     for batch in [1, 4, 8] {

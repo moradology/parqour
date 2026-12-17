@@ -1,5 +1,6 @@
 //! Source geometries and expected vertex order, independent of either WKB codec.
-use parqour::wkb::{WkbCoord, WkbDims, WkbGeometry as G};
+use crate::encode::WkbGeometry as G;
+use parqour::wkb::{WkbCoord, WkbDims};
 
 pub struct Case {
     pub name: String,

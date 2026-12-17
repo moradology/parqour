@@ -48,7 +48,7 @@ fn envelopes(file: &ParquetFile, bytes: &[u8], column: &str) -> Value {
         let decoded = file
             .plan(rg, &[index])
             .and_then(|p| p.admit(&Unbounded))
-            .and_then(|p| p.decode_file_bytes(bytes, &DecodeOptions::default()));
+            .and_then(|p| p.decode_slice(bytes, &DecodeOptions::default()));
         let group = match decoded {
             Ok(g) => g,
             Err(e) => {

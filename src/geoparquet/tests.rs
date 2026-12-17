@@ -1127,8 +1127,9 @@ fn covering_with_a_wrapping_feature_retains_both_dateline_endpoints() {
 
 #[test]
 fn disconnected_features_may_have_a_wrapped_extent_inside_an_ordinary_file_bbox() {
+    use crate::test_support::writer::encode::{WkbGeometry, encode_wkb};
     use crate::test_support::writer::*;
-    use crate::wkb::{WkbCoord, WkbDims, WkbGeometry, encode_wkb};
+    use crate::wkb::{WkbCoord, WkbDims};
     let multi = WkbGeometry::MultiPoint(vec![
         Some(WkbCoord::xy(179., 4.)),
         Some(WkbCoord::xy(-179., 4.)),
@@ -1430,7 +1431,7 @@ fn geo_bbox_float_roundtrip_preserves_exact_f64_bits() {
 }
 
 #[test]
-fn intersecting_row_groups_matches_can_prune_row_group() {
+fn candidate_row_groups_matches_can_prune_row_group() {
     use crate::test_support::writer::*;
     // Three single-row row groups at x = -50, 0, 50 (all y = 5).
     let wkb: Vec<Vec<u8>> = [-50., 0., 50.]
@@ -1452,22 +1453,14 @@ fn intersecting_row_groups_matches_can_prune_row_group() {
     let index = GeoParquetSpatialIndex::from_meta(file.metadata()).unwrap();
     assert_eq!(index.row_group_bounds().len(), 3);
 
-    assert_eq!(index.intersecting_row_groups([-1., 0., 1., 10.]), [1]);
-    assert_eq!(index.intersecting_row_groups([-60., 0., 10., 10.]), [0, 1]);
+    assert_eq!(index.candidate_row_groups([-1., 0., 1., 10.]), [1]);
+    assert_eq!(index.candidate_row_groups([-60., 0., 10., 10.]), [0, 1]);
     assert_eq!(
-        index.intersecting_row_groups([-100., -10., 100., 10.]),
+        index.candidate_row_groups([-100., -10., 100., 10.]),
         [0, 1, 2]
     );
-    assert!(
-        index
-            .intersecting_row_groups([20., 0., 30., 10.])
-            .is_empty()
-    );
-    assert!(
-        index
-            .intersecting_row_groups([-1., 50., 1., 60.])
-            .is_empty()
-    );
+    assert!(index.candidate_row_groups([20., 0., 30., 10.]).is_empty());
+    assert!(index.candidate_row_groups([-1., 50., 1., 60.]).is_empty());
     for q in [
         [-1., 0., 1., 10.],
         [40., 0., 60., 10.],
@@ -1476,7 +1469,7 @@ fn intersecting_row_groups_matches_can_prune_row_group() {
         let expected: Vec<usize> = (0..3)
             .filter(|&rg| !index.can_prune_row_group(rg, q))
             .collect();
-        assert_eq!(index.intersecting_row_groups(q), expected);
+        assert_eq!(index.candidate_row_groups(q), expected);
     }
 }
 

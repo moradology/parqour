@@ -511,7 +511,7 @@ fuzz_target!(|input: Input| {
     let all_leaves: Vec<usize> = (0..meta.leaves().len()).collect();
     let (result, peak) = measure_peak_growth(|| {
         let admitted = pf.plan(0, &all_leaves)?.admit(&pool)?;
-        admitted.decode_file_bytes(&file, &DecodeOptions::default())
+        admitted.decode_slice(&file, &DecodeOptions::default())
     });
     assert!(pool.peak_bytes() <= limit);
     assert!(

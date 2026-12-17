@@ -137,7 +137,7 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     assert_eq!(
         crate::test_support::decode_path(&file, 0, &["path"])
             .unwrap()
-            .into_flat_strings()
+            .read::<Vec<Option<String>>>()
             .unwrap(),
         vec![
             Some("https://cdn/granule.nc".to_string()),
@@ -147,7 +147,7 @@ fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
     assert_eq!(
         crate::test_support::decode_path(&file, 0, &["offset"])
             .unwrap()
-            .into_flat_i64()
+            .read::<Vec<Option<i64>>>()
             .unwrap(),
         vec![Some(100), None]
     );

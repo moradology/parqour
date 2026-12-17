@@ -21,7 +21,7 @@
 //! let file = ParquetFile::from_slice(&bytes)?;
 //! let id = file.leaf_index(&["id"])?;
 //! let mut rg = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
-//! assert_eq!(rg.take_required(id)?.into_flat_i64()?, [Some(1), Some(2)]);
+//! assert_eq!(rg.read::<Vec<Option<i64>>>(id)?, [Some(1), Some(2)]);
 //! # Ok::<(), parqour::ParquetError>(())
 //! ```
 
@@ -536,7 +536,10 @@ impl GeoParquetSpec {
 }
 
 #[cfg(feature = "geoparquet")]
-pub use parqour::wkb::{
+#[path = "encode.rs"]
+pub mod encode;
+#[cfg(feature = "geoparquet")]
+pub use encode::{
     encode_wkb_bbox_polygon, encode_wkb_bbox_polygon_into, encode_wkb_multipolygon,
     encode_wkb_multipolygon_into, encode_wkb_point, encode_wkb_point_into, encode_wkb_polygon,
     encode_wkb_polygon_into,

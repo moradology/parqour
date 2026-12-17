@@ -217,7 +217,7 @@ fn v1_bit_packed_levels_and_short_delta_count() {
         Encoding::Rle,
     ))
     .unwrap();
-    assert_eq!(cols.take(0).unwrap().into_flat_i64().unwrap(), [Some(0); 8]);
+    assert_eq!(cols.read::<Vec<Option<i64>>>(0).unwrap(), [Some(0); 8]);
 
     // Repeated pairs with BIT_PACKED repetition levels and RLE definition levels.
     let repeated = SinglePageSpec {
@@ -684,7 +684,7 @@ fn underreported_total_uncompressed_size_decodes_and_grows_reservation() {
         .unwrap()
         .admit(&tight)
         .unwrap()
-        .decode_file_bytes(&file, &DecodeOptions::default())
+        .decode_slice(&file, &DecodeOptions::default())
         .unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
     assert_eq!(tight.live_bytes(), 0);
@@ -696,7 +696,7 @@ fn underreported_total_uncompressed_size_decodes_and_grows_reservation() {
         .unwrap()
         .admit(&generous)
         .unwrap()
-        .decode_file_bytes(&file, &DecodeOptions::default())
+        .decode_slice(&file, &DecodeOptions::default())
         .unwrap();
     assert!(rg.reserved_bytes() > estimate);
 }
@@ -855,7 +855,7 @@ fn dictionary_bytes_count_against_column_cap() {
         .unwrap()
         .admit(&Unbounded)
         .unwrap()
-        .decode_file_bytes(&file, &DecodeOptions::new().with_max_column_bytes(1024))
+        .decode_slice(&file, &DecodeOptions::new().with_max_column_bytes(1024))
         .unwrap_err();
     assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded, "{err}");
 }
@@ -891,7 +891,7 @@ fn failed_decode_releases_reservation_and_growth() {
     let estimate = admitted.reserved_bytes();
     assert_eq!(pool.live_bytes(), estimate);
     admitted
-        .decode_file_bytes(&file, &DecodeOptions::default())
+        .decode_slice(&file, &DecodeOptions::default())
         .unwrap_err();
     assert!(
         pool.peak_bytes() > estimate,
@@ -915,7 +915,7 @@ fn decode_honours_cancellation() {
         .unwrap()
         .admit(&Unbounded)
         .unwrap()
-        .decode_file_bytes(&file, &DecodeOptions::new().with_cancel(&cancel))
+        .decode_slice(&file, &DecodeOptions::new().with_cancel(&cancel))
         .unwrap_err();
     assert_eq!(err, ParquetError::Cancelled);
 }
@@ -1036,7 +1036,7 @@ fn packed_dictionary_fits_estimated_headroom() {
         .unwrap()
         .admit(&pool)
         .unwrap()
-        .decode_file_bytes(&file, &DecodeOptions::default())
+        .decode_slice(&file, &DecodeOptions::default())
         .unwrap();
     assert_eq!(rg.reserved_bytes(), estimate);
     assert_eq!(
@@ -1434,7 +1434,7 @@ mod page_integrity {
                     let range = admitted.ranges().next().unwrap();
                     admitted.decode(&[range.slice(buf).unwrap()], opts)
                 } else {
-                    admitted.decode_file_bytes(buf, opts)
+                    admitted.decode_slice(buf, opts)
                 }
             };
             for ranged in [false, true] {
@@ -1442,9 +1442,7 @@ mod page_integrity {
                 assert_eq!(
                     decode(&bytes, ranged, &opts)
                         .unwrap()
-                        .take(0)
-                        .unwrap()
-                        .into_flat_strings()
+                        .read::<Vec<Option<String>>>(0)
                         .unwrap(),
                     [Some("a".into()), Some("a".into())]
                 );
@@ -1544,10 +1542,8 @@ mod page_integrity {
         let file = ParquetFile::from_slice(bytes)?;
         file.plan(0, &[0])?
             .admit(&Unbounded)?
-            .decode_file_bytes(bytes, &DecodeOptions::default())?
-            .take(0)
-            .unwrap()
-            .into_flat_strings()
+            .decode_slice(bytes, &DecodeOptions::default())?
+            .read::<Vec<Option<String>>>(0)
     }
 
     /// Slots of `present`, filled from `indices` into `entries` in order.
@@ -1814,9 +1810,7 @@ mod page_integrity {
         assert_eq!(
             decode_leaves(&file, 0, &[0])
                 .unwrap()
-                .take(0)
-                .unwrap()
-                .into_flat_strings()
+                .read::<Vec<Option<String>>>(0)
                 .unwrap(),
             [Some("cat".into()), Some("dog".into())]
         );
@@ -1860,7 +1854,7 @@ mod page_integrity {
                 if prefix == 0 || legacy {
                     let second = if prefix == 0 { "r" } else { "car" };
                     assert_eq!(
-                        cols.unwrap().take(0).unwrap().into_flat_strings().unwrap(),
+                        cols.unwrap().read::<Vec<Option<String>>>(0).unwrap(),
                         [Some("cat".into()), Some(second.into())]
                     );
                 } else {
@@ -1995,15 +1989,15 @@ fn borrowing_flat_iterators_narrow_extractors_and_error_context() {
         vec![Some(-1), None, Some(42)]
     );
     assert_eq!(
-        i32_col.clone().into_flat_i32().unwrap(),
+        i32_col.clone().read::<Vec<Option<i32>>>().unwrap(),
         vec![Some(-1), None, Some(42)]
     );
     assert_eq!(
-        i32_col.clone().into_flat_u32().unwrap(),
+        i32_col.clone().read::<Vec<Option<u32>>>().unwrap(),
         vec![Some(u32::MAX), None, Some(42)]
     );
     assert_eq!(
-        i32_col.into_flat_u64().unwrap(),
+        i32_col.read::<Vec<Option<u64>>>().unwrap(),
         vec![Some(u64::from(u32::MAX)), None, Some(42)]
     );
 
@@ -2013,7 +2007,7 @@ fn borrowing_flat_iterators_narrow_extractors_and_error_context() {
         vec![Some(-1), Some(7)]
     );
     assert_eq!(
-        i64_col.into_flat_u64().unwrap(),
+        i64_col.read::<Vec<Option<u64>>>().unwrap(),
         vec![Some(u64::MAX), Some(7)]
     );
 
@@ -2030,7 +2024,7 @@ fn borrowing_flat_iterators_narrow_extractors_and_error_context() {
         vec![None, Some(1.5), Some(-2.5)]
     );
     assert_eq!(
-        f32_col.into_flat_f32().unwrap(),
+        f32_col.read::<Vec<Option<f32>>>().unwrap(),
         vec![None, Some(1.5), Some(-2.5)]
     );
 
@@ -2046,4 +2040,18 @@ fn borrowing_flat_iterators_narrow_extractors_and_error_context() {
         bool_col.iter_flat_bool().unwrap().collect::<Vec<_>>(),
         vec![Some(true), None, Some(false)]
     );
+}
+
+#[test]
+fn required_reads_reuse_dense_storage() {
+    let values = vec![3_i64, 5, 8];
+    let ptr = values.as_ptr();
+    let column = DecodedColumn::new(TypedValues::Int64(values), Levels::Required).unwrap();
+    let result = column.read::<Vec<i64>>().unwrap();
+    assert_eq!(result, [3, 5, 8]);
+    assert_eq!(result.as_ptr(), ptr);
+
+    let raw = [[1; 12], [2; 12]];
+    let column = DecodedColumn::new(TypedValues::Int96(raw.to_vec()), Levels::Required).unwrap();
+    assert_eq!(column.read::<Vec<[u8; 12]>>().unwrap(), raw);
 }
