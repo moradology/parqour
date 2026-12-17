@@ -865,6 +865,9 @@ pub enum Levels {
         max_def: u16,
         /// Schema maximum repetition level.
         max_rep: u16,
+        /// Minimum definition level for the innermost repeated entry to exist.
+        /// Must be in `max_rep..=max_def`. Use `None` if the schema is unknown.
+        repeated_def_level: Option<u16>,
         /// Definition level per slot.
         def: Vec<u16>,
         /// Repetition level per slot; `0` starts a new row.
@@ -915,6 +918,7 @@ impl Levels {
             Self::Repeated {
                 max_def,
                 max_rep,
+                repeated_def_level: leaf.repeated_def_level(),
                 def,
                 rep,
             }
@@ -926,6 +930,24 @@ impl Levels {
     }
 }
 
+/// Physical values and their integer interpretation, returned by [`DecodedColumn::into_parts`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnValues {
+    /// Non-null physical values in slot order.
+    pub values: TypedValues,
+    /// Whether the schema interprets INT32 or INT64 bits as unsigned.
+    pub unsigned: bool,
+}
+
+impl From<TypedValues> for ColumnValues {
+    fn from(values: TypedValues) -> Self {
+        Self {
+            values,
+            unsigned: false,
+        }
+    }
+}
+
 /// A decoded column chunk: non-null values plus the levels that place them in rows.
 ///
 /// The fields are private so the levels always agree with the values: every definition level
@@ -933,7 +955,6 @@ impl Levels {
 /// repetition level per definition level, and there is exactly one value per defined slot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedColumn {
-    repeated_def_level: Option<u16>,
     /// The leaf's schema marks it as an unsigned integer (`UINT_*`); set by the chunk decoder.
     unsigned: bool,
     values: TypedValues,
@@ -1248,20 +1269,30 @@ impl DecodedColumn {
 
     /// Assemble a column from values and levels, validating that they agree.
     ///
-    /// Returns [`ParquetError::InvalidInput`] when a level exceeds its maximum, the maximums are
-    /// inconsistent with the [`Levels`] variant, repetition and definition levels differ in
-    /// length, or the number of defined slots differs from `values.len()`.
-    pub fn new(values: TypedValues, levels: Levels) -> Result<Self, ParquetError> {
+    /// Plain [`TypedValues`] use signed integer semantics. Pass [`ColumnValues`] to preserve
+    /// an unsigned annotation. A known repeated threshold must be in `max_rep..=max_def`
+    /// and both sides of an innermost continuation must reach it.
+    ///
+    /// Returns [`ParquetError::InvalidInput`] for invalid annotations, thresholds or level
+    /// ranges, mismatched level lengths, or a value count that differs from the number
+    /// of defined slots.
+    pub fn new(values: impl Into<ColumnValues>, levels: Levels) -> Result<Self, ParquetError> {
         Self::assemble(values, levels, None)
     }
 
     /// [`Self::new`], except that `counted` may supply the number of defined slots when the
     /// page decoders already range-checked every level, skipping the rescan of the levels.
     fn assemble(
-        values: TypedValues,
+        values: impl Into<ColumnValues>,
         levels: Levels,
         counted: Option<usize>,
     ) -> Result<Self, ParquetError> {
+        let ColumnValues { values, unsigned } = values.into();
+        if unsigned && !matches!(values, TypedValues::Int32(_) | TypedValues::Int64(_)) {
+            return Err(bad_input(
+                "unsigned annotation requires INT32 or INT64".into(),
+            ));
+        }
         let defined = match &levels {
             Levels::Required => values.len(),
             Levels::Optional { max_def, def } => {
@@ -1273,12 +1304,20 @@ impl DecodedColumn {
             Levels::Repeated {
                 max_def,
                 max_rep,
+                repeated_def_level,
                 def,
                 rep,
             } => {
                 if *max_rep == 0 || max_def < max_rep {
                     return Err(bad_input(format!(
                         "repeated levels need 0 < max_rep <= max_def, got max_rep {max_rep}, max_def {max_def}"
+                    )));
+                }
+                if let Some(entry) = *repeated_def_level
+                    && !(*max_rep..=*max_def).contains(&entry)
+                {
+                    return Err(bad_input(format!(
+                        "repeated_def_level {entry} must be in {max_rep}..={max_def}"
                     )));
                 }
                 if def.len() != rep.len() {
@@ -1289,6 +1328,9 @@ impl DecodedColumn {
                     )));
                 }
                 if counted.is_none() {
+                    if repeated_def_level.is_some() && rep.first().is_some_and(|&r| r != 0) {
+                        return Err(bad_input("repeated column must start a row".into()));
+                    }
                     let mut prev_def: Option<u16> = None;
                     for (&r, &d) in rep.iter().zip(def) {
                         if r > *max_rep {
@@ -1297,16 +1339,22 @@ impl DecodedColumn {
                             )));
                         }
                         if r > 0 {
-                            if d < r {
+                            // Outer ancestors may exist even when the innermost entry is absent.
+                            let threshold = if r == *max_rep {
+                                repeated_def_level.unwrap_or(r)
+                            } else {
+                                r
+                            };
+                            if d < threshold {
                                 return Err(bad_input(format!(
-                                    "repetition level {r} has definition level {d} below minimum threshold {r}"
+                                    "repetition level {r} has definition level {d} below minimum threshold {threshold}"
                                 )));
                             }
                             if let Some(prev_d) = prev_def
-                                && prev_d < r
+                                && prev_d < threshold
                             {
                                 return Err(bad_input(format!(
-                                    "repetition level {r} continues an absent repeated ancestor (previous definition level {prev_d} < minimum threshold {r})"
+                                    "repetition level {r} continues an absent repeated ancestor (previous definition level {prev_d} < minimum threshold {threshold})"
                                 )));
                             }
                         }
@@ -1325,8 +1373,7 @@ impl DecodedColumn {
         Ok(Self {
             values,
             levels,
-            repeated_def_level: None,
-            unsigned: false,
+            unsigned,
         })
     }
 
@@ -1342,10 +1389,17 @@ impl DecodedColumn {
         &self.levels
     }
 
-    /// Split into values and levels.
+    /// Split into values and levels, preserving all schema information needed by
+    /// [`Self::new`] to reconstruct this column without copying the buffers.
     #[inline]
-    pub fn into_parts(self) -> (TypedValues, Levels) {
-        (self.values, self.levels)
+    pub fn into_parts(self) -> (ColumnValues, Levels) {
+        (
+            ColumnValues {
+                values: self.values,
+                unsigned: self.unsigned,
+            },
+            self.levels,
+        )
     }
 
     /// Number of level slots (rows for non-repeated columns).
@@ -1485,29 +1539,31 @@ impl DecodedColumn {
     /// Group a repeated leaf column (`max_rep_level == 1`, e.g. `MAP` key or value leaf) into
     /// one `Vec<Option<String>>` per top-level row.
     ///
-    /// Columns assembled with [`Self::new`] lack schema information. For ambiguous
-    /// definition levels, use [`Self::into_row_grouped_strings_at`] with the entry level.
+    /// If [`Levels::Repeated`] omits the entry threshold and intermediate definition
+    /// levels occur, use [`Self::into_row_grouped_strings_at`] with the entry level.
     /// Errors unless the repetition levels encode exactly `num_rows` rows.
     pub fn into_row_grouped_strings(
         self,
         num_rows: usize,
     ) -> Result<Vec<Vec<Option<String>>>, ParquetError> {
-        // For manually assembled columns, levels 0 and max_def have the same meaning
-        // for every possible entry threshold. Intermediate levels need the schema.
-        if self.repeated_def_level.is_none()
-            && let Levels::Repeated {
+        let entry_level = match &self.levels {
+            Levels::Repeated {
+                repeated_def_level: Some(entry),
+                ..
+            } => *entry,
+            // Without a threshold only 0 and max_def are unambiguous.
+            Levels::Repeated {
                 max_rep: 1,
                 max_def,
                 def,
                 ..
-            } = &self.levels
-            && def.iter().any(|&d| d > 0 && d < *max_def)
-        {
-            return Err(bad_input(
-                "ambiguous repeated entry level; use into_row_grouped_strings_at".into(),
-            ));
-        }
-        let entry_level = self.repeated_def_level.unwrap_or(1);
+            } if def.iter().any(|&d| d > 0 && d < *max_def) => {
+                return Err(bad_input(
+                    "ambiguous repeated entry level; use into_row_grouped_strings_at".into(),
+                ));
+            }
+            _ => 1,
+        };
         self.into_row_grouped_strings_at(num_rows, entry_level)
     }
 
@@ -1526,6 +1582,7 @@ impl DecodedColumn {
             max_rep,
             def,
             rep,
+            ..
         } = self.levels
         else {
             return Err(bad_input("row grouping needs a repeated column".into()));
@@ -1943,14 +2000,14 @@ pub(crate) fn decode_column_chunk(
 
     // Every level was range-checked as its page was decoded.
     let levels = Levels::for_leaf(leaf, def_levels, rep_levels);
-    let mut column =
-        DecodedColumn::assemble(values, levels, Some(defined)).map_err(|e| match e {
-            ParquetError::InvalidInput(msg) => ParquetError::encoding(msg),
-            other => other,
-        })?;
-    column.repeated_def_level = leaf.repeated_def_level();
-    column.unsigned = leaf.is_unsigned_int();
-    Ok(column)
+    let values = ColumnValues {
+        values,
+        unsigned: leaf.is_unsigned_int(),
+    };
+    DecodedColumn::assemble(values, levels, Some(defined)).map_err(|e| match e {
+        ParquetError::InvalidInput(msg) => ParquetError::encoding(msg),
+        other => other,
+    })
 }
 
 /// Sizes the level and fixed-width value vectors for the column's declared `total_target`

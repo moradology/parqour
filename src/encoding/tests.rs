@@ -946,18 +946,21 @@ fn decoded_column_new_validates_levels_against_values() {
             def: vec![0, 0],
         },
         Levels::Repeated {
+            repeated_def_level: None,
             max_def: 1,
             max_rep: 1,
             def: vec![1, 1],
             rep: vec![0],
         },
         Levels::Repeated {
+            repeated_def_level: None,
             max_def: 1,
             max_rep: 1,
             def: vec![1, 1],
             rep: vec![0, 2],
         },
         Levels::Repeated {
+            repeated_def_level: None,
             max_def: 0,
             max_rep: 1,
             def: vec![0, 0],
@@ -967,6 +970,46 @@ fn decoded_column_new_validates_levels_against_values() {
         let err = DecodedColumn::new(vals(), bad.clone()).unwrap_err();
         assert_eq!(err.kind(), crate::ErrorKind::InvalidInput, "{bad:?}");
     }
+}
+
+#[test]
+fn repeated_threshold_must_match_depth_and_continuations() {
+    let build = |max_rep, entry, rep, def| {
+        DecodedColumn::new(
+            TypedValues::Int32(vec![]),
+            Levels::Repeated {
+                max_def: 4,
+                max_rep,
+                repeated_def_level: Some(entry),
+                rep,
+                def,
+            },
+        )
+    };
+    for (depth, entry, rep, def) in [
+        (1, 0, vec![0], vec![0]),
+        (1, 5, vec![0], vec![0]),
+        (2, 1, vec![0], vec![0]),
+        (1, 2, vec![1], vec![2]),
+        (1, 2, vec![0, 1], vec![1, 2]),
+        (1, 2, vec![0, 1], vec![2, 1]),
+        (2, 3, vec![0, 2], vec![2, 3]),
+    ] {
+        let err = build(depth, entry, rep, def).unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
+    }
+    // The outer group can continue after an empty inner list.
+    build(2, 3, vec![0, 1, 2], vec![1, 3, 3]).unwrap();
+}
+
+#[test]
+fn unsigned_annotation_requires_integer_values() {
+    let values = ColumnValues {
+        values: TypedValues::Boolean(vec![true]),
+        unsigned: true,
+    };
+    let err = DecodedColumn::new(values, Levels::Required).unwrap_err();
+    assert_eq!(err.kind(), crate::ErrorKind::InvalidInput);
 }
 
 #[test]

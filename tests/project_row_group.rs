@@ -112,6 +112,7 @@ fn nested_path_is_preserved_and_levels_distinguish_null_empty_and_populated_list
     assert!(list_decoded.is_repeated());
     // row 0: [12, 13] -> def 3, 3; row 1: null list -> def 0; row 2: [] -> def 1; row 3: [19] -> def 3
     let Levels::Repeated {
+        repeated_def_level,
         max_def,
         max_rep,
         def,
@@ -120,6 +121,7 @@ fn nested_path_is_preserved_and_levels_distinguish_null_empty_and_populated_list
     else {
         panic!("list leaf decodes with repetition levels");
     };
+    assert_eq!(*repeated_def_level, Some(2));
     assert_eq!((*max_def, *max_rep), (3, 1));
     assert_eq!(rep, &[0, 1, 0, 0, 0]);
     assert_eq!(def, &[3, 3, 0, 1, 3]);
@@ -131,6 +133,7 @@ fn nested_path_is_preserved_and_levels_distinguish_null_empty_and_populated_list
 fn scalar_conversions_reject_repeated_schema_even_when_all_observed_rep_levels_are_zero() {
     // Schema max_rep_level = 1, but every observed rep_level is 0 (single-element / empty / null lists).
     let levels = Levels::Repeated {
+        repeated_def_level: None,
         max_def: 3,
         max_rep: 1,
         def: vec![3, 0, 1, 3],
@@ -559,10 +562,15 @@ mod repeated_strings {
                     &rep,
                     entry,
                 );
-                assert_eq!(
-                    col.into_row_grouped_strings(expected.len()).unwrap(),
-                    expected
-                );
+                let (values, levels) = col.clone().into_parts();
+                let rebuilt = DecodedColumn::new(values, levels).unwrap();
+                assert_eq!(rebuilt, col);
+                for column in [col, rebuilt] {
+                    assert_eq!(
+                        column.into_row_grouped_strings(expected.len()).unwrap(),
+                        expected
+                    );
+                }
             }
         }
     }
@@ -606,6 +614,7 @@ mod repeated_strings {
             DecodedColumn::new(
                 TypedValues::ByteArray(parqour::ByteArrayBuffer::from_slices([b"a"]).unwrap()),
                 Levels::Repeated {
+                    repeated_def_level: None,
                     max_def: 2,
                     max_rep: 1,
                     rep: vec![0, 0],

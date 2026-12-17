@@ -292,6 +292,10 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
         decoded.levels().def_levels(),
         Some(&[1u16, 1, 0, 1, 1, 1][..])
     );
+    let (values, levels) = decoded.clone().into_parts();
+    let rebuilt = parqour::DecodedColumn::new(values, levels).unwrap();
+    assert!(rebuilt.iter_flat_i64().is_err());
+    assert_eq!(rebuilt, decoded);
     let flat_u64 = decoded
         .clone()
         .read::<Vec<Option<u64>>>()

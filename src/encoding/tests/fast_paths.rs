@@ -226,6 +226,7 @@ fn counted_assembly_still_checks_value_count_and_shape() {
     );
 
     let repeated = Levels::Repeated {
+        repeated_def_level: None,
         max_def: 1,
         max_rep: 1,
         def: vec![1, 1],

@@ -67,8 +67,8 @@ pub mod geoparquet;
 pub mod wkb;
 
 pub use encoding::{
-    ByteArrayBuffer, ByteArrayIter, DecodedColumn, FromDecodedColumn, Levels, TypedValues,
-    int96_to_unix_nanos,
+    ByteArrayBuffer, ByteArrayIter, ColumnValues, DecodedColumn, FromDecodedColumn, Levels,
+    TypedValues, int96_to_unix_nanos,
 };
 pub use error::{ErrorKind, ParquetError, ReadError, Stage, Unsupported};
 pub use file::{
