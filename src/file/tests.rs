@@ -187,20 +187,20 @@ fn plan_admit_decode_scalar_and_nested_columns() {
 
     assert_eq!(rg.column(xmax).unwrap().levels(), &crate::Levels::Required);
     assert_eq!(
-        rg.take(xmax).unwrap().into_flat_f64().unwrap(),
+        rg.read::<Vec<Option<f64>>>(xmax).unwrap(),
         vec![Some(-9.0), Some(3.0)]
     );
     assert!(rg.take(xmax).is_none(), "taken columns are gone");
     assert_eq!(rg.column(label).unwrap().levels().max_def_level(), 1);
     assert_eq!(
-        rg.take(label).unwrap().into_flat_strings().unwrap(),
+        rg.read::<Vec<Option<String>>>(label).unwrap(),
         vec![Some("alpha".to_string()), None]
     );
     let (rest, reservation) = rg.into_parts();
     assert_eq!(rest.len(), 1);
     assert_eq!(rest[0].0, id);
     assert_eq!(
-        rest[0].1.clone().into_flat_i64().unwrap(),
+        rest[0].1.clone().read::<Vec<Option<i64>>>().unwrap(),
         vec![Some(10), Some(20)]
     );
     assert!(
@@ -235,13 +235,9 @@ fn decode_rejects_mismatched_chunk_count_and_lengths() {
     );
 
     let admitted = file.plan(0, &[0]).unwrap().admit(&Unbounded).unwrap();
-    assert_eq!(
-        admitted
-            .decode_file_bytes(&bytes[1..], &opts)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidInput
-    );
+    let err = admitted.decode_slice(&bytes[1..], &opts).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("truncated"), "{err}");
 }
 
 #[test]
@@ -361,7 +357,7 @@ fn large_row_group_reserves_before_reading_and_releases_on_drop() {
     let mut decoded = plan
         .admit(&pool)
         .unwrap()
-        .decode_file_bytes(&bytes, &DecodeOptions::default())
+        .decode_slice(&bytes, &DecodeOptions::default())
         .unwrap();
     assert!(pool.live_bytes() >= estimate);
 
@@ -370,7 +366,7 @@ fn large_row_group_reserves_before_reading_and_releases_on_drop() {
     assert_eq!(busy.kind(), ErrorKind::Busy);
 
     let geom = file.leaf_index(&["geometry"]).unwrap();
-    let geometry = decoded.take(geom).unwrap().into_flat_bytes().unwrap();
+    let geometry = decoded.read::<Vec<Option<Vec<u8>>>>(geom).unwrap();
     assert_eq!(geometry.len(), rows);
     assert_eq!(geometry.last().unwrap().as_deref(), Some(point.as_slice()));
     drop((geometry, decoded));
@@ -428,7 +424,7 @@ fn one_call_decode_slice_decode_with_and_decoded_row_group_ergonomics() {
     let seen: Vec<usize> = (&rg).into_iter().map(|(l, _)| l).collect();
     assert_eq!(seen, vec![id, label]);
     assert_eq!(
-        rg.take_required(id).unwrap().into_flat_i64().unwrap(),
+        rg.read::<Vec<Option<i64>>>(id).unwrap(),
         vec![Some(10), Some(20)]
     );
     assert_eq!(rg.len(), 1);
@@ -761,6 +757,15 @@ fn file_min_max_is_bound_to_schema_and_row_group() {
     let b = file.leaf_index(&["b"]).unwrap();
     assert_eq!(file.min_max::<bool>(0, b), Some((false, true)));
 
+    let f = file.leaf_index(&["f"]).unwrap();
+    let bin = file.leaf_index(&["bin"]).unwrap();
+    assert_eq!(file.min_max::<i32>(1, small), Some((3, 4)));
+    assert_eq!(file.min_max::<f32>(1, f), Some((2., 3.)));
+    assert_eq!(file.min_max::<Vec<u8>>(0, bin), Some((vec![1], vec![2, 3])));
+    assert_eq!(file.min_max::<i32>(0, id), None);
+    assert_eq!(file.min_max::<f32>(0, d), None);
+    assert_eq!(file.min_max::<Vec<u8>>(0, tag), None);
+    assert_eq!(file.min_max::<String>(0, bin), None);
     // Type mismatch, out-of-range row group, and out-of-range leaf yield None.
     assert_eq!(file.min_max::<String>(0, id), None);
     assert_eq!(file.min_max::<f64>(0, id), None);

@@ -77,7 +77,7 @@ fn pyarrow_empty_row_groups_from_slice_and_ranged_open() {
             }
             let mut rg = decoded.unwrap();
             assert_eq!(rg.num_rows(), 0);
-            assert!(rg.take(id).unwrap().into_flat_i64().unwrap().is_empty());
+            assert!(rg.read::<Vec<Option<i64>>>(id).unwrap().is_empty());
         }
     }
 }

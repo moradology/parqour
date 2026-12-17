@@ -8,7 +8,7 @@
 //!   multiple row groups and across multi-page column chunks
 //! - Supported encodings (`PLAIN`, `RLE_DICTIONARY`, `RLE`, `DELTA_BINARY_PACKED`,
 //!   `DataPageV2`) and compression codecs (`UNCOMPRESSED`, `SNAPPY`, `GZIP`, `ZSTD`, `BROTLI`)
-//! - Exact schema metadata, definition/repetition levels, and `into_flat_*` / `into_flat_bytes`
+//! - Exact schema metadata, definition/repetition levels, and typed reads
 //!   validity and type-checking semantics.
 
 #[path = "../src/test_support/mod.rs"]
@@ -180,12 +180,12 @@ fn wide_int64_above_2_53_preserves_bit_exact_values_and_stats() {
         let req_dec = decoded.take(req_leaf).expect("req_i64 decoded");
         assert_eq!(req_dec.levels().max_def_level(), 0);
         assert_eq!(req_dec.levels().max_rep_level(), 0);
-        got_req.extend(req_dec.into_flat_i64().expect("into_flat_i64 req"));
+        got_req.extend(req_dec.read::<Vec<Option<i64>>>().expect("read i64 req"));
 
         let opt_dec = decoded.take(opt_leaf).expect("opt_i64 decoded");
         assert_eq!(opt_dec.levels().max_def_level(), 1);
         assert_eq!(opt_dec.levels().max_rep_level(), 0);
-        got_opt.extend(opt_dec.into_flat_i64().expect("into_flat_i64 opt"));
+        got_opt.extend(opt_dec.read::<Vec<Option<i64>>>().expect("read i64 opt"));
     }
 
     let expected_some: Vec<Option<i64>> = expected.iter().copied().map(Some).collect();
@@ -201,22 +201,14 @@ fn wide_int64_above_2_53_preserves_bit_exact_values_and_stats() {
     // Verify row-group 0 and row-group 2 statistics retain exact i64::MIN / i64::MAX bounds.
     let meta = file.metadata();
     let leaf_req = meta.leaf_by_path(&["req_i64"]).unwrap();
-    let stats_rg0 = meta.row_groups()[0]
-        .column(leaf_req.leaf_index())
-        .unwrap()
-        .statistics()
-        .unwrap();
+
     assert_eq!(
-        stats_rg0.min_max_i64(leaf_req, meta.column_order(leaf_req.leaf_index())),
+        file.min_max::<i64>(0, leaf_req.leaf_index()),
         Some((i64::MIN, -TWO_53))
     );
-    let stats_rg2 = meta.row_groups()[2]
-        .column(leaf_req.leaf_index())
-        .unwrap()
-        .statistics()
-        .unwrap();
+
     assert_eq!(
-        stats_rg2.min_max_i64(leaf_req, meta.column_order(leaf_req.leaf_index())),
+        file.min_max::<i64>(2, leaf_req.leaf_index()),
         Some((TWO_53 + 3, i64::MAX))
     );
 }
@@ -289,7 +281,7 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
         .statistics()
         .unwrap();
     assert_eq!(
-        stats.min_max_i64(leaf, file.metadata().column_order(0)),
+        file.min_max::<i64>(0, 0),
         None,
         "min_max_i64 must not reinterpret unsigned UINT64 stats as signed"
     );
@@ -300,11 +292,14 @@ fn wide_uint64_preserves_bit_exact_values_and_logical_unsigned_metadata() {
         decoded.levels().def_levels(),
         Some(&[1u16, 1, 0, 1, 1, 1][..])
     );
-    let flat_u64 = decoded.clone().into_flat_u64().expect("into_flat_u64");
+    let flat_u64 = decoded
+        .clone()
+        .read::<Vec<Option<u64>>>()
+        .expect("read u64");
     assert_eq!(flat_u64, u64_vals);
     // Values above i64::MAX must not silently wrap to negative i64.
     assert!(decoded.iter_flat_i64().is_err());
-    let err = decoded.into_flat_i64().unwrap_err();
+    let err = decoded.read::<Vec<Option<i64>>>().unwrap_err();
     assert!(err.to_string().contains("UINT_64"), "{err}");
 
     // Same through `DecodedRowGroup::read`.
@@ -378,17 +373,7 @@ fn uint32_above_i32_max_reads_zero_extended_as_i64_and_as_u32() {
         vals.iter().map(|v| Some(*v)).collect::<Vec<_>>()
     );
 
-    // Agrees with the statistics path.
-    let stats = file.metadata().row_groups()[0]
-        .column(0)
-        .unwrap()
-        .statistics()
-        .unwrap();
-    let leaf = file.metadata().leaf_by_path(&["v"]).unwrap();
-    assert_eq!(
-        stats.min_max_i64(leaf, file.metadata().column_order(0)),
-        Some((0, u32::MAX as i64))
-    );
+    assert_eq!(file.min_max::<i64>(0, 0), Some((0, u32::MAX as i64)));
 }
 
 /// Build a one-column REQUIRED unsigned-integer file with a single PLAIN uncompressed page.
@@ -613,17 +598,32 @@ fn nullable_columns_interleaved_all_null_and_non_null_across_row_groups() {
             dc
         };
 
-        assert_eq!(decode(0).into_flat_bool().unwrap(), bools[lo..hi]);
+        assert_eq!(
+            decode(0).read::<Vec<Option<bool>>>().unwrap(),
+            bools[lo..hi]
+        );
         let expected_i32_as_i64: Vec<Option<i64>> =
             i32s[lo..hi].iter().map(|v| v.map(i64::from)).collect();
-        assert_eq!(decode(1).into_flat_i64().unwrap(), expected_i32_as_i64);
-        assert_eq!(decode(2).into_flat_i64().unwrap(), i64s[lo..hi]);
+        assert_eq!(
+            decode(1).read::<Vec<Option<i64>>>().unwrap(),
+            expected_i32_as_i64
+        );
+        assert_eq!(decode(2).read::<Vec<Option<i64>>>().unwrap(), i64s[lo..hi]);
         let expected_f32_as_f64: Vec<Option<f64>> =
             f32s[lo..hi].iter().map(|v| v.map(f64::from)).collect();
-        assert_eq!(decode(3).into_flat_f64().unwrap(), expected_f32_as_f64);
-        assert_eq!(decode(4).into_flat_f64().unwrap(), f64s[lo..hi]);
-        assert_eq!(decode(5).into_flat_strings().unwrap(), strs[lo..hi]);
-        assert_eq!(decode(6).into_flat_bytes().unwrap(), bins[lo..hi]);
+        assert_eq!(
+            decode(3).read::<Vec<Option<f64>>>().unwrap(),
+            expected_f32_as_f64
+        );
+        assert_eq!(decode(4).read::<Vec<Option<f64>>>().unwrap(), f64s[lo..hi]);
+        assert_eq!(
+            decode(5).read::<Vec<Option<String>>>().unwrap(),
+            strs[lo..hi]
+        );
+        assert_eq!(
+            decode(6).read::<Vec<Option<Vec<u8>>>>().unwrap(),
+            bins[lo..hi]
+        );
     }
 }
 
@@ -685,7 +685,7 @@ fn single_row_group_multi_page_chunk_concatenates_interleaved_all_null_and_dense
         Some(&[1u16, 0, 1, 0, 0, 1, 1][..])
     );
     assert_eq!(
-        dec.into_flat_i64().unwrap(),
+        dec.read::<Vec<Option<i64>>>().unwrap(),
         vec![
             Some(10),
             None,
@@ -776,15 +776,9 @@ fn all_supported_compression_codecs_roundtrip_identically() {
         for rg in 0..3 {
             let mut decoded = decode_leaves(&bytes, rg, &[id, collection, coord])
                 .unwrap_or_else(|e| panic!("decode failed for codec {codec}: {e}"));
-            got_id.extend(decoded.take(id).unwrap().into_flat_i64().unwrap());
-            got_col.extend(
-                decoded
-                    .take(collection)
-                    .unwrap()
-                    .into_flat_strings()
-                    .unwrap(),
-            );
-            got_coord.extend(decoded.take(coord).unwrap().into_flat_f64().unwrap());
+            got_id.extend(decoded.read::<Vec<Option<i64>>>(id).unwrap());
+            got_col.extend(decoded.read::<Vec<Option<String>>>(collection).unwrap());
+            got_coord.extend(decoded.read::<Vec<Option<f64>>>(coord).unwrap());
         }
 
         assert_eq!(got_id, i64_vals, "id mismatch for codec {codec}");
@@ -861,7 +855,7 @@ fn rle_dictionary_encoding_with_nulls_and_wide_int64() {
     let dec = decode_path(&bytes, 0, &["dict_i64"]).expect("decode RLE_DICTIONARY column");
     assert_eq!(dec.levels().def_levels(), Some(&[1u16, 0, 1, 1, 0, 1][..]));
     assert_eq!(
-        dec.into_flat_i64().unwrap(),
+        dec.read::<Vec<Option<i64>>>().unwrap(),
         vec![
             Some(9_007_199_254_740_993),
             None,
@@ -908,7 +902,7 @@ fn delta_binary_packed_and_rle_bool_and_datapage_v2_roundtrip() {
     );
     let vals = decode_path(&delta_file, 0, &["delta_i64"])
         .unwrap()
-        .into_flat_i64()
+        .read::<Vec<Option<i64>>>()
         .unwrap();
     assert_eq!(
         vals,
@@ -940,7 +934,7 @@ fn delta_binary_packed_and_rle_bool_and_datapage_v2_roundtrip() {
     );
     let bvals = decode_path(&bool_file, 0, &["flags"])
         .unwrap()
-        .into_flat_bool()
+        .read::<Vec<Option<bool>>>()
         .unwrap();
     assert_eq!(
         bvals,
@@ -998,7 +992,7 @@ fn delta_binary_packed_and_rle_bool_and_datapage_v2_roundtrip() {
         let dec = decode_path(&v2_file, 0, &["v2_i64"]).unwrap();
         assert_eq!(dec.levels().def_levels(), Some(&[0u16, 1, 0, 1][..]));
         assert_eq!(
-            dec.into_flat_i64().unwrap(),
+            dec.read::<Vec<Option<i64>>>().unwrap(),
             vec![None, Some(9_007_199_254_740_993), None, Some(i64::MIN)]
         );
     }
@@ -1048,33 +1042,41 @@ fn typed_column_conversions_enforce_type_and_utf8_validity() {
 
     let raw_col = decoded.take(raw_bin).unwrap();
     assert!(matches!(raw_col.values(), TypedValues::ByteArray(v) if v.len() == 1));
-    // Invalid UTF-8 bytes must fail `into_flat_strings` while succeeding via `into_flat_bytes`.
-    let err = raw_col.clone().into_flat_strings().unwrap_err();
+    // Invalid UTF-8 bytes must fail `read strings` while succeeding via `read bytes`.
+    let err = raw_col.clone().read::<Vec<Option<String>>>().unwrap_err();
     assert_eq!(err.kind(), ErrorKind::Corrupt);
     assert_eq!(err.stage(), Some(Stage::Encoding));
     assert_eq!(
-        raw_col.into_flat_bytes().unwrap(),
+        raw_col.read::<Vec<Option<Vec<u8>>>>().unwrap(),
         vec![Some(vec![0xff, 0xfe]), None]
     );
 
     // Cross-type mismatches must return `ErrorKind::InvalidInput`.
     let f64_col = decoded.take(f64_leaf).unwrap();
     assert_eq!(
-        f64_col.clone().into_flat_i64().unwrap_err().kind(),
+        f64_col
+            .clone()
+            .read::<Vec<Option<i64>>>()
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidInput
     );
     assert_eq!(
-        f64_col.into_flat_bool().unwrap_err().kind(),
+        f64_col.read::<Vec<Option<bool>>>().unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
 
     let i64_col = decoded.take(i64_leaf).unwrap();
     assert_eq!(
-        i64_col.clone().into_flat_f64().unwrap_err().kind(),
+        i64_col
+            .clone()
+            .read::<Vec<Option<f64>>>()
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidInput
     );
     assert_eq!(
-        i64_col.into_flat_strings().unwrap_err().kind(),
+        i64_col.read::<Vec<Option<String>>>().unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
 

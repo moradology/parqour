@@ -17,7 +17,7 @@ use parqour::geoparquet::{
     Edges, GeoParquetSpatialIndex, SpatialBoundEvidence, aggregate_spatial_bounds,
     parse_geo_metadata, validate_geo_schema,
 };
-use parqour::wkb::encode_wkb_point;
+use parqour_fuzz::writer::encode_wkb_point;
 use parqour_fuzz::writer::{
     Column, GeoParquetSpec, GeoParquetWriteMode, WriterOptions, write_geoparquet,
 };
@@ -254,6 +254,7 @@ fuzz_target!(|data: &[u8]| {
             let q = Bbox2D::new(inp.q[0], inp.q[1], inp.q[2], inp.q[3]);
             // Verify ZERO false pruning: if any finite point in row group `rg` lies inside `q`,
             // neither `can_prune_row_group(rg, q)` nor `can_prune_file(q)` may return true!
+            let candidates = idx.candidate_row_groups(q);
             let mut any_hit = false;
             for (rg_idx, chunk) in pts.chunks(rg_size).enumerate() {
                 let rg_hit = chunk.iter().flatten().any(|&(x, y)| {
@@ -262,7 +263,7 @@ fuzz_target!(|data: &[u8]| {
                 if rg_hit {
                     any_hit = true;
                     assert!(
-                        !idx.can_prune_row_group(rg_idx, q),
+                        candidates.binary_search(&rg_idx).is_ok(),
                         "FALSE PRUNE on rg {rg_idx}: mode={write_mode:?} spherical={} bbox_col={} q={q:?} pts={chunk:?} rg_bounds={:?}",
                         inp.spherical,
                         inp.with_bbox_col,

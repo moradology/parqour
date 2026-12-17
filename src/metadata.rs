@@ -829,8 +829,40 @@ impl ColumnStats {
 
     /// Decode signed `i64` enclosing bounds (`INT32`, `INT64`, `DATE`, `TIMESTAMP`) when modern
     /// bounds and `ColumnOrder::TypeDefinedOrder` guarantee valid ordering.
-    pub fn min_max_i64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(i64, i64)> {
-        if leaf.is_decimal() {
+    pub(crate) fn min_max_i64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(i64, i64)> {
+        // Only interpret integer bits for annotations with a defined integer order.
+        let compatible = match leaf.physical_type {
+            PhysicalType::Int32 => {
+                matches!(
+                    leaf.logical_type,
+                    None | Some(
+                        LogicalType::Integer {
+                            bit_width: 8 | 16 | 32,
+                            ..
+                        } | LogicalType::Date
+                            | LogicalType::Time {
+                                unit: TimeUnit::Millis,
+                                ..
+                            }
+                    )
+                ) && matches!(leaf.converted_type, None | Some(6 | 7 | 11..=13 | 15..=17))
+            }
+            PhysicalType::Int64 => {
+                matches!(
+                    leaf.logical_type,
+                    None | Some(
+                        LogicalType::Integer { bit_width: 64, .. }
+                            | LogicalType::Timestamp { .. }
+                            | LogicalType::Time {
+                                unit: TimeUnit::Micros | TimeUnit::Nanos,
+                                ..
+                            }
+                    )
+                ) && matches!(leaf.converted_type, None | Some(8..=10 | 14 | 18))
+            }
+            _ => false,
+        };
+        if !compatible {
             return None;
         }
         let (min_b, max_b) = self.modern_bounds(order)?;
@@ -860,9 +892,12 @@ impl ColumnStats {
         (lo <= hi).then_some((lo, hi))
     }
 
-    /// Decode finite IEEE-754 `f64` bounds (`FLOAT`, `DOUBLE`) when exact bounds and
+    /// Decode finite IEEE-754 `f64` bounds (`FLOAT`, `DOUBLE`) when modern bounds and
     /// `ColumnOrder::TypeDefinedOrder` guarantee valid ordering and neither bound is `NaN`/infinite.
-    pub fn min_max_f64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(f64, f64)> {
+    pub(crate) fn min_max_f64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(f64, f64)> {
+        if leaf.logical_type.is_some() || leaf.converted_type.is_some() {
+            return None;
+        }
         let (min_b, max_b) = self.modern_bounds(order)?;
         let decode = |raw: &[u8]| -> Option<f64> {
             match leaf.physical_type {
@@ -876,9 +911,36 @@ impl ColumnStats {
         (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
     }
 
-    /// Decode UTF-8 string bounds (`BYTE_ARRAY`) only when exact bounds and explicit
+    pub(crate) fn min_max_bytes(
+        &self,
+        leaf: &LeafColumn,
+        order: ColumnOrder,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        // Annotated binary types (e.g. DECIMAL and FLOAT16) may use a different order.
+        if leaf.logical_type.is_some() || leaf.converted_type.is_some() {
+            return None;
+        }
+        let (lo, hi) = self.modern_bounds(order)?;
+        match leaf.physical_type {
+            PhysicalType::ByteArray => {}
+            PhysicalType::FixedLenByteArray => {
+                let len = usize::try_from(leaf.type_length?).ok()?;
+                if len == 0 || lo.len() != len || hi.len() != len {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        (lo <= hi).then(|| (lo.to_vec(), hi.to_vec()))
+    }
+
+    /// Decode UTF-8 string bounds (`BYTE_ARRAY`) only when modern bounds and explicit
     /// `ColumnOrder::TypeDefinedOrder` guarantee valid UTF-8 lexicographic ordering.
-    pub fn min_max_str(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(&str, &str)> {
+    pub(crate) fn min_max_str(
+        &self,
+        leaf: &LeafColumn,
+        order: ColumnOrder,
+    ) -> Option<(&str, &str)> {
         if leaf.physical_type != PhysicalType::ByteArray || !leaf.is_string() {
             return None;
         }
@@ -888,15 +950,25 @@ impl ColumnStats {
         (lo <= hi).then_some((lo, hi))
     }
 
-    /// Decode `BOOLEAN` bounds when exact bounds and `ColumnOrder::TypeDefinedOrder` guarantee
+    /// Decode `BOOLEAN` bounds when modern bounds and `ColumnOrder::TypeDefinedOrder` guarantee
     /// valid ordering.
-    pub fn min_max_bool(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(bool, bool)> {
-        if leaf.physical_type != PhysicalType::Boolean {
+    pub(crate) fn min_max_bool(
+        &self,
+        leaf: &LeafColumn,
+        order: ColumnOrder,
+    ) -> Option<(bool, bool)> {
+        if leaf.physical_type != PhysicalType::Boolean
+            || leaf.logical_type.is_some()
+            || leaf.converted_type.is_some()
+        {
             return None;
         }
         let (&[lo], &[hi]) = self.modern_bounds(order)? else {
             return None;
         };
+        if lo > 1 || hi > 1 {
+            return None;
+        }
         let (lo, hi) = (lo != 0, hi != 0);
         (lo <= hi).then_some((lo, hi))
     }

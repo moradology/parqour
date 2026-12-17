@@ -73,7 +73,7 @@ fn auto_metadata_and_covering_survive_a_read_of_the_data_pages() {
                 .collect();
             let mut decoded = admitted.decode(&chunks, &DecodeOptions::default()).unwrap();
             assert_eq!(
-                decoded.take(0).unwrap().into_flat_bytes().unwrap(),
+                decoded.read::<Vec<Option<Vec<u8>>>>(0).unwrap(),
                 [Some(rows[i].clone())]
             );
             for (idx, value) in [
@@ -83,7 +83,7 @@ fn auto_metadata_and_covering_survive_a_read_of_the_data_pages() {
                 (bbox.ymax, y),
             ] {
                 assert_eq!(
-                    decoded.take(idx).unwrap().into_flat_f64().unwrap(),
+                    decoded.read::<Vec<Option<f64>>>(idx).unwrap(),
                     [Some(value)]
                 );
             }

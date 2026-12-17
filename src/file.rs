@@ -7,7 +7,7 @@
 //! let file = ParquetFile::from_slice(&bytes)?;
 //! let id = file.leaf_index(&["id"])?;
 //! let mut rg = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
-//! let ids = rg.take_required(id)?.into_flat_i64()?;
+//! let ids = rg.read::<Vec<Option<i64>>>(id)?;
 //! println!("read {} rows", ids.len());
 //! # Ok::<(), parqour::ParquetError>(())
 //! ```
@@ -176,14 +176,16 @@ impl ParquetFile {
             })
     }
 
-    /// Exact `(min, max)` statistics of `leaf` in `row_group`, decoded as `T`.
+    /// Enclosing `(min, max)` statistics of `leaf` in `row_group`, decoded as `T`.
     ///
     /// The leaf's physical/logical type and effective [`ColumnOrder`](crate::ColumnOrder) come
     /// from this file's own schema, so they cannot be mismatched with the statistics. Returns
     /// `None` when the row group or leaf does not exist, statistics are missing, legacy or
-    /// inexact, the column order is not `TypeDefinedOrder`, or the column is not of a type
+    /// unordered, the column order is not `TypeDefinedOrder`, or the column is not of a type
     /// `T` can represent (`i64`: `INT32`/`INT64`-backed non-decimal columns; `f64`: finite
     /// `FLOAT`/`DOUBLE` bounds; `bool`: `BOOLEAN`; `String`: UTF-8 strings).
+    /// `i32` and `f32` require INT32 and FLOAT respectively. `Vec<u8>` reads unannotated
+    /// binary bounds in unsigned byte order. Bounds may enclose the actual extrema.
     ///
     /// ```no_run
     /// use parqour::ParquetFile;
@@ -197,14 +199,7 @@ impl ParquetFile {
     /// # Ok::<(), parqour::ParquetError>(())
     /// ```
     pub fn min_max<T: StatsValue>(&self, row_group: usize, leaf: usize) -> Option<(T, T)> {
-        let stats = self
-            .meta
-            .row_groups
-            .get(row_group)?
-            .column(leaf)?
-            .statistics()?;
-        let col = self.meta.leaves.get(leaf)?;
-        T::min_max(stats, col, self.meta.column_order(leaf))
+        T::min_max(self, row_group, leaf)
     }
 
     /// [`Self::min_max::<i64>`](Self::min_max).
@@ -282,7 +277,7 @@ impl ParquetFile {
     /// One-call sync decode of `leaves` in `row_group` from the complete file bytes (under
     /// [`Unbounded`] admission).
     ///
-    /// Equivalent to `self.plan(row_group, leaves)?.admit(&Unbounded)?.decode_file_bytes(file, opts)`.
+    /// Equivalent to `self.plan(row_group, leaves)?.admit(&Unbounded)?.decode_slice(file, opts)`.
     /// Use [`Self::plan`] + [`RowGroupPlan::admit`] directly when enforcing a bounded [`MemoryPool`].
     pub fn decode_slice(
         &self,
@@ -293,7 +288,7 @@ impl ParquetFile {
     ) -> Result<DecodedRowGroup, ParquetError> {
         self.plan(row_group, leaves)?
             .admit(&Unbounded)?
-            .decode_file_bytes(file, opts)
+            .decode_slice(file, opts)
     }
 
     fn plan_chunk(&self, rg: &RowGroupMetaData, li: usize) -> Result<PlannedChunk, ParquetError> {
@@ -508,14 +503,14 @@ impl AdmittedRowGroup<'_> {
     }
 
     /// [`Self::decode`], slicing each chunk out of the complete file bytes.
-    pub fn decode_file_bytes(
+    pub fn decode_slice(
         self,
         file: &[u8],
         opts: &DecodeOptions<'_>,
     ) -> Result<DecodedRowGroup, ParquetError> {
         if file.len() as u64 != self.plan.file.file_len {
             return Err(ParquetError::invalid(format!(
-                "file buffer is {} bytes, but the file was opened with length {}",
+                "file buffer length mismatch (truncated or wrong file): got {} bytes, but the file was opened with length {}",
                 file.len(),
                 self.plan.file.file_len
             )));
@@ -597,22 +592,22 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Value types [`ParquetFile::min_max`] can decode statistics into: `i64`, `f64`, `bool` and
-/// `String`. Sealed.
+/// Supported statistics targets are `i32`, `i64`, `f32`, `f64`, `bool`, `String` and `Vec<u8>`.
+/// See [`ParquetFile::min_max`] for the ordering and type checks.
 pub trait StatsValue: sealed::Sealed + Sized {
     #[doc(hidden)]
-    fn min_max(
-        stats: &crate::ColumnStats,
-        leaf: &LeafColumn,
-        order: crate::ColumnOrder,
-    ) -> Option<(Self, Self)>;
+    fn min_max(file: &ParquetFile, row_group: usize, leaf: usize) -> Option<(Self, Self)>;
 }
 
 macro_rules! impl_stats_value {
     ($($t:ty => |$s:ident, $l:ident, $o:ident| $e:expr),* $(,)?) => {$(
         impl sealed::Sealed for $t {}
         impl StatsValue for $t {
-            fn min_max($s: &crate::ColumnStats, $l: &LeafColumn, $o: crate::ColumnOrder) -> Option<(Self, Self)> {
+            fn min_max(file: &ParquetFile, row_group: usize, leaf: usize) -> Option<(Self, Self)> {
+                let meta = file.metadata();
+                let $l = meta.leaves.get(leaf)?;
+                let $s = meta.row_groups.get(row_group)?.column(leaf)?.statistics()?;
+                let $o = meta.column_order(leaf);
                 $e
             }
         }
@@ -620,6 +615,17 @@ macro_rules! impl_stats_value {
 }
 
 impl_stats_value! {
+    i32 => |s, l, o| {
+        if l.physical_type != crate::PhysicalType::Int32 { return None; }
+        let (lo, hi) = s.min_max_i64(l, o)?;
+        Some((lo.try_into().ok()?, hi.try_into().ok()?))
+    },
+    f32 => |s, l, o| {
+        if l.physical_type != crate::PhysicalType::Float { return None; }
+        let (lo, hi) = s.min_max_f64(l, o)?;
+        Some((lo as f32, hi as f32))
+    },
+    Vec<u8> => |s, l, o| s.min_max_bytes(l, o),
     i64 => |s, l, o| s.min_max_i64(l, o),
     f64 => |s, l, o| s.min_max_f64(l, o),
     bool => |s, l, o| s.min_max_bool(l, o),
@@ -698,7 +704,7 @@ impl DecodedRowGroup {
     /// (see [`FromDecodedColumn`] for every supported target and its null behaviour).
     ///
     /// Errors with [`ParquetError::InvalidInput`] when `leaf` was not planned or was already
-    /// taken, the column's type does not match `T`, or `T` is not an `Option` type and the
+    /// taken, the column's type does not match `T`, or the target requires non-null values and the
     /// column contains a null. The column is consumed even when conversion fails.
     ///
     /// ```no_run
@@ -806,9 +812,8 @@ impl<'a> IntoIterator for &'a DecodedRowGroup {
 pub struct DecodeOptions<'a> {
     /// Verify any page checksum over its serialized payload before decoding (default true).
     pub verify_crc: bool,
-    /// Cap on cumulative decoded value bytes per column chunk; `None` means the default of
-    /// 512 MiB. Always enforced.
-    pub max_column_bytes: Option<usize>,
+    /// Cap on cumulative decoded value bytes per column chunk (default 512 MiB).
+    pub max_column_bytes: usize,
     /// Polled before each column and each page; return `true` to stop with
     /// [`ParquetError::Cancelled`].
     pub cancel: Option<&'a (dyn Fn() -> bool + Sync)>,
@@ -818,7 +823,7 @@ impl Default for DecodeOptions<'_> {
     fn default() -> Self {
         Self {
             verify_crc: true,
-            max_column_bytes: None,
+            max_column_bytes: crate::limits::DEFAULT_MAX_COLUMN_BYTES,
             cancel: None,
         }
     }
@@ -838,7 +843,7 @@ impl<'a> DecodeOptions<'a> {
 
     /// Set [`Self::max_column_bytes`].
     pub fn with_max_column_bytes(mut self, bytes: usize) -> Self {
-        self.max_column_bytes = Some(bytes);
+        self.max_column_bytes = bytes;
         self
     }
 

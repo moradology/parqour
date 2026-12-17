@@ -42,10 +42,10 @@ fn plan_nullable_columns_by_path_from_an_opened_file() {
     let mut rg = plan
         .admit(&Unbounded)
         .unwrap()
-        .decode_file_bytes(&bytes, &DecodeOptions::default())
+        .decode_slice(&bytes, &DecodeOptions::default())
         .unwrap();
     assert_eq!(
-        rg.take(elevation).unwrap().into_flat_i64().unwrap(),
+        rg.read::<Vec<Option<i64>>>(elevation).unwrap(),
         vec![Some(12), None, Some(19)]
     );
 
@@ -62,12 +62,12 @@ fn scalar_conversion_rejects_a_repeated_leaf() {
     let repeated = file.leaf_index(LIST).unwrap();
     let mut rg = common::decode_leaves(REPEATED, 0, &[scalar, repeated]).unwrap();
     assert_eq!(
-        rg.take(scalar).unwrap().into_flat_i64().unwrap(),
+        rg.read::<Vec<Option<i64>>>(scalar).unwrap(),
         [Some(12), None, None, Some(19)]
     );
     let list_leaf = rg.take(repeated).unwrap();
     assert_eq!(list_leaf.levels().rep_levels(), Some(&[0, 1, 0, 0, 0][..]));
-    let err = list_leaf.into_flat_i64().unwrap_err();
+    let err = list_leaf.read::<Vec<Option<i64>>>().unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
 }
 
@@ -98,12 +98,12 @@ fn nested_path_is_preserved_and_levels_distinguish_null_empty_and_populated_list
     let mut rg = plan
         .admit(&Unbounded)
         .unwrap()
-        .decode_file_bytes(REPEATED, &DecodeOptions::default())
+        .decode_slice(REPEATED, &DecodeOptions::default())
         .unwrap();
     assert_eq!(
         rg.take(scalar.leaf_index())
             .unwrap()
-            .into_flat_i64()
+            .read::<Vec<Option<i64>>>()
             .unwrap(),
         vec![Some(12), None, None, Some(19)]
     );
@@ -124,7 +124,7 @@ fn nested_path_is_preserved_and_levels_distinguish_null_empty_and_populated_list
     assert_eq!(rep, &[0, 1, 0, 0, 0]);
     assert_eq!(def, &[3, 3, 0, 1, 3]);
     assert_eq!(list_decoded.values(), &TypedValues::Int32(vec![12, 13, 19]));
-    assert!(list_decoded.into_flat_i64().is_err());
+    assert!(list_decoded.read::<Vec<Option<i64>>>().is_err());
 }
 
 #[test]
@@ -140,22 +140,22 @@ fn scalar_conversions_reject_repeated_schema_even_when_all_observed_rep_levels_a
 
     let int_col = col(TypedValues::Int32(vec![12, 19]));
     assert!(int_col.is_repeated());
-    assert!(int_col.into_flat_i64().is_err());
+    assert!(int_col.read::<Vec<Option<i64>>>().is_err());
     assert!(
         col(TypedValues::Double(vec![1.5, 2.5]))
-            .into_flat_f64()
+            .read::<Vec<Option<f64>>>()
             .is_err()
     );
     assert!(
         col(TypedValues::Boolean(vec![true, false]))
-            .into_flat_bool()
+            .read::<Vec<Option<bool>>>()
             .is_err()
     );
     let str_col = col(TypedValues::ByteArray(
         parqour::ByteArrayBuffer::from_slices([b"a", b"b"]).unwrap(),
     ));
-    assert!(str_col.clone().into_flat_strings().is_err());
-    assert!(str_col.into_flat_bytes().is_err());
+    assert!(str_col.clone().read::<Vec<Option<String>>>().is_err());
+    assert!(str_col.read::<Vec<Option<Vec<u8>>>>().is_err());
 }
 
 #[test]
@@ -197,7 +197,7 @@ fn ranged_footer_open_binds_authoritative_file_len_and_plans_ranges() {
         .collect();
     let mut rg = admitted.decode(&chunks, &DecodeOptions::default()).unwrap();
     assert_eq!(
-        rg.take(elevation).unwrap().into_flat_i64().unwrap(),
+        rg.read::<Vec<Option<i64>>>(elevation).unwrap(),
         vec![Some(12), None, Some(19)]
     );
 
@@ -365,7 +365,7 @@ fn unsupported_wire_ids_are_local_to_the_selected_leaf_or_page() {
         assert_eq!(
             common::decode_path(&bytes, 0, &["id"])
                 .unwrap()
-                .into_flat_i64()
+                .read::<Vec<Option<i64>>>()
                 .unwrap(),
             [Some(7), Some(8)]
         );
@@ -391,7 +391,7 @@ fn projects_hadoop_lzo_page() {
     assert_eq!(
         common::decode_path(&bytes, 0, &["sibling"])
             .unwrap()
-            .into_flat_i64()
+            .read::<Vec<Option<i64>>>()
             .unwrap(),
         [Some(7), Some(8)]
     );
@@ -424,7 +424,7 @@ fn opaque_footer_metadata_preserves_bytes_and_integer_projection() {
     assert_eq!(
         common::decode_path(&bytes, 0, &["id"])
             .unwrap()
-            .into_flat_i64()
+            .read::<Vec<Option<i64>>>()
             .unwrap(),
         [Some(7), Some(8)]
     );

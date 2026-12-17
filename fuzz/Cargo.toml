@@ -10,8 +10,10 @@ cargo-fuzz = true
 [features]
 default = ["geoparquet"]
 geoparquet = []
+snappy = ["parqour/snappy"]
 
 [dependencies]
+thiserror = "2"
 libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 parqour = { path = "..", features = ["lzo"] }

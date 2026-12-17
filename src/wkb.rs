@@ -1,9 +1,11 @@
-//! Pure-Rust, zero-`unsafe`, bounds-checked ISO WKB / EWKB streaming decoder and LE encoders.
+//! Pure-Rust, zero-`unsafe`, bounds-checked ISO WKB / EWKB streaming decoder.
 //!
 //! ```
-//! use parqour::wkb::{WkbDecodeError, WkbValidation, WkbVisitor, encode_wkb_point, walk_wkb, wkb_row_summary};
+//! use parqour::wkb::{WkbDecodeError, WkbValidation, WkbVisitor, walk_wkb, wkb_row_summary};
 //!
-//! let bytes = encode_wkb_point(12.5, -34.25);
+//! let mut bytes = vec![1, 1, 0, 0, 0]; // little-endian POINT
+//! bytes.extend(12.5_f64.to_le_bytes());
+//! bytes.extend((-34.25_f64).to_le_bytes());
 //! let summary = wkb_row_summary(&bytes)?;
 //! assert_eq!(summary.iso_type_code, 1);
 //! assert_eq!(summary.bounds.unwrap().to_xy_array(), [12.5, -34.25, 12.5, -34.25]);
@@ -22,9 +24,9 @@
 //! ```
 
 use std::fmt;
-mod encode;
+
 mod summary;
-pub use encode::*;
+
 pub use summary::*;
 
 /// Maximum nesting depth for recursive WKB collections (`Multi*` / `GeometryCollection`).

@@ -36,7 +36,7 @@
 //!
 //! let id = file.leaf_index(&["id"])?;
 //! let mut decoded = file.decode_slice(0, &[id], &bytes, &DecodeOptions::default())?;
-//! let ids = decoded.take_required(id)?.into_flat_i64()?;
+//! let ids = decoded.read::<Vec<i64>>(id)?;
 //! println!("read {} rows", ids.len());
 //! # Ok::<(), parqour::ParquetError>(())
 //! ```

@@ -9,6 +9,9 @@ use geo_types::{
     Geometry, GeometryCollection, LineString, MultiLineString, MultiPoint, MultiPolygon, Point,
     Polygon,
 };
+#[path = "../src/test_support/encode.rs"]
+mod encode;
+use encode::*;
 use parqour::wkb::*;
 use wkb::Endianness;
 use wkb::writer::{WriteOptions, write_geometry};

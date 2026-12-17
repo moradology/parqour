@@ -1,4 +1,7 @@
 //! Deterministic WKB baseline. Run with cargo run --release --example wkb_bench --all-features.
+#[path = "../src/test_support/encode.rs"]
+mod encode;
+use encode::*;
 use parqour::wkb::*;
 use std::{error::Error, hint::black_box, time::Instant};
 

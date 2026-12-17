@@ -16,9 +16,10 @@ use geo_traits::{
 };
 use libfuzzer_sys::fuzz_target;
 use parqour::wkb::{
-    WkbCoordIter, WkbDecodeError, WkbDims, WkbKind, WkbValidation, WkbVisitor, encode_wkb_point,
-    encode_wkb_multipolygon, encode_wkb_polygon, walk_wkb, wkb_row_summary, wkb_summary,
+    WkbCoordIter, WkbDecodeError, WkbDims, WkbKind, WkbValidation, WkbVisitor, walk_wkb,
+    wkb_row_summary, wkb_summary,
 };
+use parqour_fuzz::writer::{encode_wkb_multipolygon, encode_wkb_polygon, encode_wkb_point};
 
 #[derive(Default)]
 struct OurCollector {

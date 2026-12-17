@@ -958,6 +958,7 @@ mod sealed {
 /// | `Vec<u64>` / `Vec<Option<u64>>` | `INT64`, or `INT32` (bit pattern reinterpreted as unsigned) | error / preserved |
 /// | `Vec<f64>` / `Vec<Option<f64>>` | `DOUBLE`, or `FLOAT` widened | error / preserved |
 /// | `Vec<f32>` / `Vec<Option<f32>>` | `FLOAT` | error / preserved |
+/// | `Vec<[u8; 12]>` / `Vec<Option<[u8; 12]>>` | `INT96` in wire order | error / preserved |
 /// | `Vec<bool>` / `Vec<Option<bool>>` | `BOOLEAN` | error / preserved |
 /// | `Vec<String>` / `Vec<Option<String>>` | UTF-8 `BYTE_ARRAY` | error / preserved |
 /// | `Vec<Vec<u8>>` / `Vec<Option<Vec<u8>>>` | `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` | error / preserved |
@@ -971,41 +972,161 @@ pub trait FromDecodedColumn: sealed::Sealed + Sized {
     fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError>;
 }
 
-fn require_non_null<T>(values: Vec<Option<T>>) -> Result<Vec<T>, ParquetError> {
-    let mut out = Vec::with_capacity(values.len());
-    for (row, v) in values.into_iter().enumerate() {
-        out.push(v.ok_or_else(|| bad_input(format!("unexpected null at row {row}")))?);
+// Column construction checks the number of defined slots against the dense values.
+// Keep those values in their original buffer whenever the target type matches.
+fn check_required(column: &DecodedColumn) -> Result<(), ParquetError> {
+    column.ensure_scalar("read")?;
+    if let Levels::Optional { max_def, def } = &column.levels
+        && let Some(row) = def.iter().position(|d| d != max_def)
+    {
+        return Err(bad_input(format!("unexpected null at row {row}")));
     }
-    Ok(out)
+    Ok(())
 }
 
 macro_rules! impl_from_decoded {
-    ($($t:ty => $m:ident),* $(,)?) => {$(
+    ($($t:ty => $convert:ident $(($flag:ident))?),* $(,)?) => {$(
         impl sealed::Sealed for Vec<Option<$t>> {}
         impl FromDecodedColumn for Vec<Option<$t>> {
             fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError> {
-                column.$m()
+                column.ensure_scalar("read")?;
+                let values = column.values.$convert($(column.$flag)?)?;
+                Ok(FlatIter {
+                    def: column.levels.def_levels().map(<[u16]>::iter),
+                    max_def: column.levels.max_def_level(),
+                    values: values.into_iter(),
+                }.collect())
             }
         }
         impl sealed::Sealed for Vec<$t> {}
         impl FromDecodedColumn for Vec<$t> {
             fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError> {
-                require_non_null(column.$m()?)
+                check_required(&column)?;
+                column.values.$convert($(column.$flag)?)
             }
         }
     )*};
 }
 
+impl TypedValues {
+    fn as_target_error(&self, expected: &str) -> ParquetError {
+        bad_input(format!(
+            "expected {expected} column, got {}",
+            self.type_name()
+        ))
+    }
+
+    fn into_i64(self, unsigned: bool) -> Result<Vec<i64>, ParquetError> {
+        match self {
+            Self::Int64(values) => {
+                if unsigned {
+                    for &v in &values {
+                        checked_uint64(v)?;
+                    }
+                }
+                Ok(values)
+            }
+            Self::Int32(values) if unsigned => {
+                Ok(values.into_iter().map(|v| i64::from(v as u32)).collect())
+            }
+            Self::Int32(values) => Ok(values.into_iter().map(i64::from).collect()),
+            _ => Err(self.as_target_error("INT32 or INT64")),
+        }
+    }
+
+    fn into_u64(self) -> Result<Vec<u64>, ParquetError> {
+        match self {
+            Self::Int64(values) => Ok(values.into_iter().map(|v| v as u64).collect()),
+            Self::Int32(values) => Ok(values.into_iter().map(|v| u64::from(v as u32)).collect()),
+            _ => Err(self.as_target_error("INT32 or INT64")),
+        }
+    }
+
+    fn into_f64(self) -> Result<Vec<f64>, ParquetError> {
+        match self {
+            Self::Double(values) => Ok(values),
+            Self::Float(values) => Ok(values.into_iter().map(f64::from).collect()),
+            _ => Err(self.as_target_error("FLOAT or DOUBLE")),
+        }
+    }
+
+    fn into_i32(self) -> Result<Vec<i32>, ParquetError> {
+        match self {
+            Self::Int32(values) => Ok(values),
+            _ => Err(self.as_target_error("INT32")),
+        }
+    }
+
+    fn into_u32(self) -> Result<Vec<u32>, ParquetError> {
+        Ok(self.into_i32()?.into_iter().map(|v| v as u32).collect())
+    }
+
+    fn into_bool(self) -> Result<Vec<bool>, ParquetError> {
+        match self {
+            Self::Boolean(values) => Ok(values),
+            _ => Err(self.as_target_error("BOOLEAN")),
+        }
+    }
+
+    fn into_f32(self) -> Result<Vec<f32>, ParquetError> {
+        match self {
+            Self::Float(values) => Ok(values),
+            _ => Err(self.as_target_error("FLOAT")),
+        }
+    }
+}
+
 impl_from_decoded! {
-    i64 => into_flat_i64,
-    i32 => into_flat_i32,
-    u32 => into_flat_u32,
-    u64 => into_flat_u64,
-    f64 => into_flat_f64,
-    f32 => into_flat_f32,
-    bool => into_flat_bool,
-    String => into_flat_strings,
-    Vec<u8> => into_flat_bytes,
+    [u8; 12] => into_int96,
+    i64 => into_i64(unsigned),
+    i32 => into_i32,
+    u32 => into_u32,
+    u64 => into_u64,
+    f64 => into_f64,
+    f32 => into_f32,
+    bool => into_bool,
+}
+
+impl sealed::Sealed for Vec<Option<String>> {}
+impl FromDecodedColumn for Vec<Option<String>> {
+    fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError> {
+        column
+            .iter_flat_str()?
+            .map(|v| v.map(|s| s.map(str::to_owned)))
+            .collect()
+    }
+}
+
+impl sealed::Sealed for Vec<String> {}
+impl FromDecodedColumn for Vec<String> {
+    fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError> {
+        check_required(&column)?;
+        column
+            .iter_flat_str()?
+            .map(|v| v?.map(str::to_owned).ok_or_else(cursor_oob))
+            .collect()
+    }
+}
+
+impl sealed::Sealed for Vec<Option<Vec<u8>>> {}
+impl FromDecodedColumn for Vec<Option<Vec<u8>>> {
+    fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError> {
+        Ok(column
+            .iter_flat_bytes()?
+            .map(|v| v.map(<[u8]>::to_vec))
+            .collect())
+    }
+}
+
+impl sealed::Sealed for Vec<Vec<u8>> {}
+impl FromDecodedColumn for Vec<Vec<u8>> {
+    fn from_decoded(column: DecodedColumn) -> Result<Self, ParquetError> {
+        check_required(&column)?;
+        column
+            .iter_flat_bytes()?
+            .map(|v| v.map(<[u8]>::to_vec).ok_or_else(cursor_oob))
+            .collect()
+    }
 }
 
 fn bad_input(msg: String) -> ParquetError {
@@ -1119,6 +1240,12 @@ impl ExactSizeIterator for FloatIter<'_> {}
 impl FusedIterator for FloatIter<'_> {}
 
 impl DecodedColumn {
+    /// Consume this flat column using the same targets and null handling as
+    /// [`crate::DecodedRowGroup::read`].
+    pub fn read<T: FromDecodedColumn>(self) -> Result<T, ParquetError> {
+        T::from_decoded(self)
+    }
+
     /// Assemble a column from values and levels, validating that they agree.
     ///
     /// Returns [`ParquetError::InvalidInput`] when a level exceeds its maximum, the maximums are
@@ -1254,29 +1381,6 @@ impl DecodedColumn {
         }
     }
 
-    #[inline]
-    fn scatter_flat<T, U>(
-        levels: &Levels,
-        vals: impl IntoIterator<Item = T>,
-        mut map: impl FnMut(T) -> Result<U, ParquetError>,
-    ) -> Result<Vec<Option<U>>, ParquetError> {
-        let mut iter = vals.into_iter();
-        let Some(def) = levels.def_levels() else {
-            return iter.map(|v| map(v).map(Some)).collect();
-        };
-        let max_def = levels.max_def_level();
-        let mut out = Vec::with_capacity(def.len());
-        for &d in def {
-            if d == max_def {
-                let v = iter.next().ok_or_else(cursor_oob)?;
-                out.push(Some(map(v)?));
-            } else {
-                out.push(None);
-            }
-        }
-        Ok(out)
-    }
-
     /// Borrows scalar UTF-8 strings in row order without allocating per row, preserving nulls.
     ///
     /// Yields `Err` (including the failing row index) if a non-null entry is not valid UTF-8.
@@ -1303,28 +1407,6 @@ impl DecodedColumn {
         }))
     }
 
-    /// Consume a scalar UTF-8 `BYTE_ARRAY` column into a row-aligned `Vec<Option<String>>`.
-    pub fn into_flat_strings(self) -> Result<Vec<Option<String>>, ParquetError> {
-        self.ensure_scalar("into_flat_strings")?;
-        let TypedValues::ByteArray(raw) = &self.values else {
-            return Err(bad_input(format!(
-                "expected BYTE_ARRAY column for strings, got {}",
-                self.values.type_name()
-            )));
-        };
-        self.flat_iter(raw.iter())
-            .enumerate()
-            .map(|(row, opt)| {
-                opt.map(|b| {
-                    std::str::from_utf8(b).map(str::to_owned).map_err(|e| {
-                        ParquetError::encoding(format!("invalid UTF-8 value at row {row}: {e}"))
-                    })
-                })
-                .transpose()
-            })
-            .collect()
-    }
-
     /// Borrows scalar binary values in row order, preserving nulls.
     pub fn iter_flat_bytes(
         &self,
@@ -1340,14 +1422,6 @@ impl DecodedColumn {
         Ok(self.flat_iter(raw.iter()))
     }
 
-    /// Copies scalar binary values into owned, row-aligned buffers.
-    pub fn into_flat_bytes(self) -> Result<Vec<Option<Vec<u8>>>, ParquetError> {
-        Ok(self
-            .iter_flat_bytes()?
-            .map(|v| v.map(<[u8]>::to_vec))
-            .collect())
-    }
-
     /// Iterates scalar `BOOLEAN` values in row order without allocating, preserving nulls.
     pub fn iter_flat_bool(
         &self,
@@ -1361,24 +1435,6 @@ impl DecodedColumn {
             )));
         };
         Ok(self.flat_iter(vals.iter().copied()))
-    }
-
-    /// Consume a `BOOLEAN` column chunk into a flat row-aligned `Vec<Option<bool>>`.
-    pub fn into_flat_bool(self) -> Result<Vec<Option<bool>>, ParquetError> {
-        self.ensure_scalar("into_flat_bool")?;
-        let TypedValues::Boolean(vals) = self.values else {
-            return Err(bad_input(format!(
-                "expected BOOLEAN column, got {}",
-                self.values.type_name()
-            )));
-        };
-        Self::scatter_flat(&self.levels, vals, Ok)
-    }
-
-    /// Consume a scalar INT96 column, preserving raw bytes and null positions.
-    pub fn into_flat_int96(self) -> Result<Vec<Option<[u8; 12]>>, ParquetError> {
-        self.ensure_scalar("into_flat_int96")?;
-        Self::scatter_flat(&self.levels, self.values.into_int96()?, Ok)
     }
 
     /// Iterates scalar `INT64` or `INT32` values widened to `i64` in row order without allocating.
@@ -1408,73 +1464,6 @@ impl DecodedColumn {
         Ok(self.flat_iter(iter))
     }
 
-    /// Consume a scalar `INT64` or `INT32` column into a row-aligned `Vec<Option<i64>>`.
-    ///
-    /// When the column's schema type is unsigned, `UINT_32` values are zero-extended and a
-    /// `UINT_64` value above `i64::MAX` is an error (use [`Self::into_flat_u64`] instead).
-    pub fn into_flat_i64(self) -> Result<Vec<Option<i64>>, ParquetError> {
-        self.ensure_scalar("into_flat_i64")?;
-        let unsigned = self.unsigned;
-        match self.values {
-            TypedValues::Int64(vals) if unsigned => {
-                Self::scatter_flat(&self.levels, vals, checked_uint64)
-            }
-            TypedValues::Int64(vals) => Self::scatter_flat(&self.levels, vals, Ok),
-            TypedValues::Int32(vals) if unsigned => {
-                Self::scatter_flat(&self.levels, vals, |v| Ok(i64::from(v as u32)))
-            }
-            TypedValues::Int32(vals) => {
-                Self::scatter_flat(&self.levels, vals, |v| Ok(i64::from(v)))
-            }
-            other => Err(bad_input(format!(
-                "expected INT32 or INT64 column, got {}",
-                other.type_name()
-            ))),
-        }
-    }
-
-    /// Consume a scalar `INT32` column into a row-aligned `Vec<Option<i32>>`.
-    pub fn into_flat_i32(self) -> Result<Vec<Option<i32>>, ParquetError> {
-        self.ensure_scalar("into_flat_i32")?;
-        let TypedValues::Int32(vals) = self.values else {
-            return Err(bad_input(format!(
-                "expected INT32 column, got {}",
-                self.values.type_name()
-            )));
-        };
-        Self::scatter_flat(&self.levels, vals, Ok)
-    }
-
-    /// Consume a scalar `INT32` column into a row-aligned `Vec<Option<u32>>`, reinterpreting
-    /// each 32-bit value's bit pattern as unsigned (Parquet's `UINT_32` physical layout).
-    pub fn into_flat_u32(self) -> Result<Vec<Option<u32>>, ParquetError> {
-        self.ensure_scalar("into_flat_u32")?;
-        let TypedValues::Int32(vals) = self.values else {
-            return Err(bad_input(format!(
-                "expected INT32 column for u32, got {}",
-                self.values.type_name()
-            )));
-        };
-        Self::scatter_flat(&self.levels, vals, |v| Ok(v as u32))
-    }
-
-    /// Consume a scalar `INT64` or `INT32` column into a row-aligned `Vec<Option<u64>>`,
-    /// reinterpreting each value's bit pattern as unsigned (Parquet's `UINT_64` / `UINT_32`
-    /// physical layout).
-    pub fn into_flat_u64(self) -> Result<Vec<Option<u64>>, ParquetError> {
-        self.ensure_scalar("into_flat_u64")?;
-        match self.values {
-            TypedValues::Int64(vals) => Self::scatter_flat(&self.levels, vals, |v| Ok(v as u64)),
-            TypedValues::Int32(vals) => {
-                Self::scatter_flat(&self.levels, vals, |v| Ok(u64::from(v as u32)))
-            }
-            other => Err(bad_input(format!(
-                "expected INT32 or INT64 column for u64, got {}",
-                other.type_name()
-            ))),
-        }
-    }
-
     /// Iterates scalar `DOUBLE` or `FLOAT` values widened to `f64` in row order without allocating.
     pub fn iter_flat_f64(
         &self,
@@ -1491,33 +1480,6 @@ impl DecodedColumn {
             }
         };
         Ok(self.flat_iter(iter))
-    }
-
-    /// Consume a scalar `DOUBLE` or `FLOAT` column into a row-aligned `Vec<Option<f64>>`.
-    pub fn into_flat_f64(self) -> Result<Vec<Option<f64>>, ParquetError> {
-        self.ensure_scalar("into_flat_f64")?;
-        match self.values {
-            TypedValues::Double(vals) => Self::scatter_flat(&self.levels, vals, Ok),
-            TypedValues::Float(vals) => {
-                Self::scatter_flat(&self.levels, vals, |v| Ok(f64::from(v)))
-            }
-            other => Err(bad_input(format!(
-                "expected FLOAT or DOUBLE column, got {}",
-                other.type_name()
-            ))),
-        }
-    }
-
-    /// Consume a scalar `FLOAT` column into a row-aligned `Vec<Option<f32>>`.
-    pub fn into_flat_f32(self) -> Result<Vec<Option<f32>>, ParquetError> {
-        self.ensure_scalar("into_flat_f32")?;
-        let TypedValues::Float(vals) = self.values else {
-            return Err(bad_input(format!(
-                "expected FLOAT column, got {}",
-                self.values.type_name()
-            )));
-        };
-        Self::scatter_flat(&self.levels, vals, Ok)
     }
 
     /// Group a repeated leaf column (`max_rep_level == 1`, e.g. `MAP` key or value leaf) into
@@ -1718,7 +1680,7 @@ pub(crate) fn decode_column_chunk(
     created_by: Option<&str>,
     pages: &mut PageDecompressor,
 ) -> Result<DecodedColumn, ParquetError> {
-    let max_column_bytes = opts.max_column_bytes.unwrap_or(DEFAULT_MAX_COLUMN_BYTES);
+    let max_column_bytes = opts.max_column_bytes;
     let mut admission = Admission {
         reservation,
         reserved: col_meta.total_uncompressed_size.saturating_mul(2),
