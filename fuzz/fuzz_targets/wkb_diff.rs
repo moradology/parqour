@@ -228,7 +228,7 @@ fn check_wkb_bytes(bytes: &[u8]) {
     // Differential check against `wkb 0.9.3` when both succeed.
     if let (Ok(consumed), Ok(ref_geom)) = (&strict_res, wkb::reader::read_wkb(bytes)) {
         assert_eq!(*consumed, bytes.len());
-        if !ref_has_unsafe_multipoint(&ref_geom) {
+        if !ref_has_known_divergence(&ref_geom) {
             let mut ref_xy = Vec::new();
             let mut ref_non_finite = false;
             collect_ref_xy(&ref_geom, &mut ref_xy, &mut ref_non_finite);
@@ -252,18 +252,38 @@ fn check_wkb_bytes(bytes: &[u8]) {
     }
 }
 
-/// `wkb 0.9.3`'s `MultiPoint::try_new` computes child offsets assuming every child `Point`
-/// omits an EWKB SRID and matches the parent's byte order, and `MultiPoint::point_unchecked`
-/// panics via `Point::new(...).unwrap()` when a child `Point` sets `0x2000_0000` (SRID)
-/// or disagrees on byte order. Skip the differential check against `wkb 0.9.3` on such inputs.
-fn ref_has_unsafe_multipoint(geom: &wkb::reader::Wkb<'_>) -> bool {
+fn header_mixes_ewkb_and_iso_band(buf: &[u8]) -> bool {
+    let Some(&[order, b0, b1, b2, b3]) = buf.first_chunk::<5>() else {
+        return true;
+    };
+    let code = match order {
+        0 => u32::from_be_bytes([b0, b1, b2, b3]),
+        1 => u32::from_le_bytes([b0, b1, b2, b3]),
+        _ => return true,
+    };
+    (code & 0xe000_0000) != 0 && (code & 0x1fff_ffff) >= 1000
+}
+
+/// Skip the differential check against `wkb 0.9.3` on inputs where `wkb 0.9.3` is known to
+/// misparse or panic:
+/// 1. `WkbGeometryCode::get_type` computes `code / 1000` before stripping EWKB flags (`0xe000_0000`),
+///    dropping any ISO dimensional band (`1000`/`2000`/`3000`) combined with EWKB Z/M/SRID flags,
+///    whereas `parqour::wkb` unions ISO bands and EWKB flags.
+/// 2. `MultiPoint::try_new` assumes every child `Point` omits an EWKB SRID (`0x2000_0000`) and
+///    matches the parent's byte order, panicking in `MultiPoint::point_unchecked` otherwise.
+/// 3. `MultiLineString::try_new` and `MultiPolygon::try_new` reuse the parent's byte order instead
+///    of reading each child's byte-order tag.
+fn ref_has_known_divergence(geom: &wkb::reader::Wkb<'_>) -> bool {
+    let buf = geom.buf();
+    if header_mixes_ewkb_and_iso_band(buf) {
+        return true;
+    }
+    let Some(&parent_order) = buf.first() else {
+        return true;
+    };
+    let parent_be = parent_order == 0;
     match geom.as_type() {
         GeometryType::MultiPoint(mp) => {
-            let buf = mp.buf();
-            let Some(&parent_order) = buf.first() else {
-                return true;
-            };
-            let parent_be = parent_order == 0;
             for i in 0..mp.num_points() {
                 let off = mp.point_offset(i as u64) as usize;
                 let Some(&[order, b0, b1, b2, b3]) =
@@ -285,8 +305,14 @@ fn ref_has_unsafe_multipoint(geom: &wkb::reader::Wkb<'_>) -> bool {
             }
             false
         }
+        GeometryType::MultiLineString(mls) => mls
+            .line_strings()
+            .any(|ls| ls.buf().first() != Some(&parent_order)),
+        GeometryType::MultiPolygon(mpoly) => mpoly
+            .polygons()
+            .any(|poly| poly.buf().first() != Some(&parent_order)),
         GeometryType::GeometryCollection(gc) => {
-            gc.geometries().any(|g| ref_has_unsafe_multipoint(g))
+            gc.geometries().any(|g| ref_has_known_divergence(g))
         }
         _ => false,
     }
